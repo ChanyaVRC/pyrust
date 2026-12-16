@@ -206,7 +206,9 @@ macro_rules! dispatch_insn_operands {
             | CountCmpJumpFalse(..)
             | CallInlineBinOp(..)
             | TypeIsGlobal { .. }
-            | TypeIsGlobalJump { .. } => {}
+            | TypeIsGlobalJump { .. }
+            | CallGlobalUnary { .. }
+            | IsInstanceGlobal { .. } => {}
 
             RaiseAssert(s) => {
                 if *s != NO_ASSERT_MSG {

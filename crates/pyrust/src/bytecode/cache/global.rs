@@ -319,6 +319,190 @@ impl GlobalCacheEntry {
         }
     }
 
+    /// Validate this entry against the root namespace snapshot and borrow the
+    /// live `Rc<RefCell<PyClass>>` with zero reference-count traffic (#4163).
+    ///
+    /// Returns `None` on a cache miss, stale generation, expired weak slot, or
+    /// non-class binding so the caller falls back to full resolution.
+    #[inline]
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn with_py_class<R>(
+        &self,
+        namespace_id: u64,
+        environment_version: u64,
+        structure_version: u64,
+        current_mirror_epoch: u64,
+        script_lookup: impl FnOnce(u64, &Weak<HashMap<String, u32>>, u32) -> Option<Value>,
+        slot_lookup: impl FnOnce(u32, &Rc<str>) -> Option<Value>,
+        f: impl FnOnce(&Rc<std::cell::RefCell<pyrust_core::PyClass>>) -> Option<R>,
+    ) -> Option<R> {
+        match self {
+            Self::Empty => None,
+            Self::BuiltinModule {
+                namespace_id: cached_namespace_id,
+                structure_version: cached_structure_version,
+                provider_state,
+                provider_version,
+                value,
+            } => {
+                if *cached_namespace_id == namespace_id
+                    && *cached_structure_version == structure_version
+                    && provider_state.matches_cache_version(*provider_version)
+                {
+                    value.with_py_class(f)
+                } else {
+                    None
+                }
+            }
+            Self::Environment {
+                namespace_id: cached_namespace_id,
+                environment_version: cached_environment_version,
+                value,
+            } => {
+                if *cached_namespace_id == namespace_id
+                    && *cached_environment_version == environment_version
+                {
+                    value.with_py_class(f)
+                } else {
+                    None
+                }
+            }
+            Self::EnvironmentSlot {
+                namespace_id: cached_namespace_id,
+                structure_version: cached_structure_version,
+                index,
+                key,
+            } => {
+                if *cached_namespace_id == namespace_id
+                    && *cached_structure_version == structure_version
+                {
+                    let val = slot_lookup(*index, key)?;
+                    match val.kind() {
+                        crate::value::ValueKind::PyClass(class) => f(class),
+                        _ => None,
+                    }
+                } else {
+                    None
+                }
+            }
+            Self::ScriptFastLocal {
+                namespace_id: cached_namespace_id,
+                environment_version: cached_environment_version,
+                mirror_epoch,
+                local_index,
+                register,
+                value,
+            } => {
+                if *cached_namespace_id == namespace_id
+                    && *cached_environment_version == environment_version
+                    && *mirror_epoch == current_mirror_epoch
+                {
+                    if let Some(cached) = value.as_ref() {
+                        cached.with_py_class(f)
+                    } else {
+                        let val = script_lookup(*mirror_epoch, local_index, *register)?;
+                        match val.kind() {
+                            crate::value::ValueKind::PyClass(class) => f(class),
+                            _ => None,
+                        }
+                    }
+                } else {
+                    None
+                }
+            }
+        }
+    }
+
+    /// Validate this entry against the root namespace snapshot and return the
+    /// static builtin registry name with zero reference-count traffic (#4163).
+    ///
+    /// Returns `None` on a cache miss, stale generation, expired weak slot, or
+    /// non-builtin binding so the caller falls back to full resolution.
+    #[inline]
+    pub(crate) fn lookup_builtin_name(
+        &self,
+        namespace_id: u64,
+        environment_version: u64,
+        structure_version: u64,
+        current_mirror_epoch: u64,
+        script_lookup: impl FnOnce(u64, &Weak<HashMap<String, u32>>, u32) -> Option<Value>,
+        slot_lookup: impl FnOnce(u32, &Rc<str>) -> Option<Value>,
+    ) -> Option<&'static str> {
+        let value_builtin_name = |val: Value| match val.kind() {
+            crate::value::ValueKind::BuiltinFunction(name) => Some(name),
+            _ => None,
+        };
+        match self {
+            Self::Empty => None,
+            Self::BuiltinModule {
+                namespace_id: cached_namespace_id,
+                structure_version: cached_structure_version,
+                provider_state,
+                provider_version,
+                value,
+            } => {
+                if *cached_namespace_id == namespace_id
+                    && *cached_structure_version == structure_version
+                    && provider_state.matches_cache_version(*provider_version)
+                {
+                    value.builtin_name()
+                } else {
+                    None
+                }
+            }
+            Self::Environment {
+                namespace_id: cached_namespace_id,
+                environment_version: cached_environment_version,
+                value,
+            } => {
+                if *cached_namespace_id == namespace_id
+                    && *cached_environment_version == environment_version
+                {
+                    value.builtin_name()
+                } else {
+                    None
+                }
+            }
+            Self::EnvironmentSlot {
+                namespace_id: cached_namespace_id,
+                structure_version: cached_structure_version,
+                index,
+                key,
+            } => {
+                if *cached_namespace_id == namespace_id
+                    && *cached_structure_version == structure_version
+                {
+                    slot_lookup(*index, key).and_then(value_builtin_name)
+                } else {
+                    None
+                }
+            }
+            Self::ScriptFastLocal {
+                namespace_id: cached_namespace_id,
+                environment_version: cached_environment_version,
+                mirror_epoch,
+                local_index,
+                register,
+                value,
+            } => {
+                if *cached_namespace_id == namespace_id
+                    && *cached_environment_version == environment_version
+                    && *mirror_epoch == current_mirror_epoch
+                {
+                    value
+                        .as_ref()
+                        .and_then(pyrust_core::WeakValueCache::builtin_name)
+                        .or_else(|| {
+                            script_lookup(*mirror_epoch, local_index, *register)
+                                .and_then(value_builtin_name)
+                        })
+                } else {
+                    None
+                }
+            }
+        }
+    }
+
     pub(crate) fn environment(namespace_id: u64, environment_version: u64, value: &Value) -> Self {
         if namespace_id == u64::MAX || environment_version == u64::MAX {
             return Self::Empty;

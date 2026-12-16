@@ -323,7 +323,7 @@ pub(crate) fn isinstance_fast(obj: &Value, cls: &Value) -> Option<bool> {
 }
 
 #[inline]
-fn isinstance_fast_class(obj: &Value, cls_rc: &Rc<RefCell<PyClass>>) -> Option<bool> {
+pub(crate) fn isinstance_fast_class(obj: &Value, cls_rc: &Rc<RefCell<PyClass>>) -> Option<bool> {
     if obj.as_inline_int().is_some() {
         return isinstance_fast_inline_int_class(cls_rc);
     }
@@ -331,6 +331,38 @@ fn isinstance_fast_class(obj: &Value, cls_rc: &Rc<RefCell<PyClass>>) -> Option<b
         return isinstance_fast_instance_class(inst, cls_rc);
     }
     isinstance_fast_other_class(obj, &obj.kind(), cls_rc)
+}
+
+/// Zero-allocation two-class `isinstance(obj, (t0, t1))` fast path (#4163).
+///
+/// Mirrors `isinstance_fast_tuple` for a 2-element class tuple without
+/// materializing a `SmallTuple2` or cloning either `Rc<RefCell<PyClass>>`.
+/// Short-circuits to `Some(true)` on a `t0` match and returns `None` on any
+/// uncached/hook-bearing class or custom `__class__` receiver so the caller
+/// falls back to canonical `isinstance`.
+#[inline]
+pub(crate) fn isinstance_fast_pair(
+    obj: &Value,
+    t0: &Rc<RefCell<PyClass>>,
+    t1: &Rc<RefCell<PyClass>>,
+) -> Option<bool> {
+    if obj.as_inline_int().is_some() {
+        return match isinstance_fast_inline_int_class(t0)? {
+            true => Some(true),
+            false => isinstance_fast_inline_int_class(t1),
+        };
+    }
+    if let Some(inst) = obj.as_py_instance_rc() {
+        return match isinstance_fast_instance_class(inst, t0)? {
+            true => Some(true),
+            false => isinstance_fast_instance_class(inst, t1),
+        };
+    }
+    let obj_kind = obj.kind();
+    match isinstance_fast_other_class(obj, &obj_kind, t0)? {
+        true => Some(true),
+        false => isinstance_fast_other_class(obj, &obj_kind, t1),
+    }
 }
 
 #[inline]

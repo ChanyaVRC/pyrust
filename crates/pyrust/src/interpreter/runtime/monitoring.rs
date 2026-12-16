@@ -1058,6 +1058,16 @@ impl Interpreter {
             }
             | Insn::TypeIsGlobalJump {
                 arg, type_name_idx, ..
+            }
+            | Insn::CallGlobalUnary {
+                arg,
+                name_idx: type_name_idx,
+                ..
+            }
+            | Insn::IsInstanceGlobal {
+                arg,
+                fn_name_idx: type_name_idx,
+                ..
             } => {
                 let arg_val = reg(*arg)?;
                 if arg_val.is_unset() {

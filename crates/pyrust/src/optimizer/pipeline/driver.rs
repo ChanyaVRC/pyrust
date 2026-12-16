@@ -144,7 +144,19 @@ fn optimize_fn_code(code: FnCode) -> FnCode {
     // Fuse `type(arg) is T` / `type(arg) is not T` global checks (#4154) right
     // after source/exception tables are finalized and before `for` loop
     // rotation so enclosing loops still rotate cleanly to `ForIterBack`.
-    let mut insns = pass_type_is_fusion(
+    let insns = pass_type_is_fusion(
+        insns,
+        &descs,
+        &names,
+        num_locals,
+        &mut exc_table,
+        &mut lineno_table,
+        &mut col_table,
+    );
+    // Fuse global unary builtin calls (`abs`, `len`, `id`, `bool`, `ord`,
+    // `chr`, `str`) and `isinstance(x, T0)` / `isinstance(x, (T0, T1))` (#4163)
+    // right after `pass_type_is_fusion` and before `for` loop rotation.
+    let mut insns = pass_builtin_call_fusion(
         insns,
         &descs,
         &names,

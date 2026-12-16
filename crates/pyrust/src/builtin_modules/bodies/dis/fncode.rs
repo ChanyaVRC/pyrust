@@ -1433,6 +1433,46 @@ pub(super) fn decode_insn(
                 argrepr: format!("{type_name}(r{arg}) {op} {target_name} to {t}"),
             }
         }
+        Insn::CallGlobalUnary {
+            dst, arg, name_idx, ..
+        } => {
+            let name = lookup_name(fncode, *name_idx);
+            DecodedInsn {
+                opname: "CALL_GLOBAL_UNARY",
+                opcode: 122,
+                arg: Some(i64::from(*name_idx)),
+                argval: Value::string(&name),
+                argrepr: format!("{name}(r{arg}) -> r{dst}"),
+            }
+        }
+        Insn::IsInstanceGlobal {
+            dst,
+            arg,
+            fn_name_idx,
+            t0_idx,
+            t1_idx,
+        } => {
+            let fn_name = lookup_name(fncode, *fn_name_idx);
+            let t0_name = lookup_name(fncode, *t0_idx);
+            if *t1_idx == u16::MAX {
+                DecodedInsn {
+                    opname: "ISINSTANCE_GLOBAL",
+                    opcode: 123,
+                    arg: Some(i64::from(*t0_idx)),
+                    argval: Value::string(&t0_name),
+                    argrepr: format!("{fn_name}(r{arg}, {t0_name}) -> r{dst}"),
+                }
+            } else {
+                let t1_name = lookup_name(fncode, *t1_idx);
+                DecodedInsn {
+                    opname: "ISINSTANCE_GLOBAL",
+                    opcode: 123,
+                    arg: Some(i64::from(*t0_idx)),
+                    argval: Value::tuple(vec![Value::string(&t0_name), Value::string(&t1_name)]),
+                    argrepr: format!("{fn_name}(r{arg}, ({t0_name}, {t1_name})) -> r{dst}"),
+                }
+            }
+        }
     }
 }
 
