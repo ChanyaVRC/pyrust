@@ -32,6 +32,7 @@ fn value_gc_may_be_tracked_heap(value: &Value) -> bool {
                 Opaque::PyBigInt(_)
                 | Opaque::PyInt64(_)
                 | Opaque::Bytes(_)
+                | Opaque::SmallBytes { .. }
                 | Opaque::Complex(_, _)
                 | Opaque::Range { .. }
                 | Opaque::BigRange(_) => false,

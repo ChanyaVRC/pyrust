@@ -169,6 +169,7 @@ impl WeakValueCache {
                 | Opaque::PyModule(_)
                 | Opaque::Generator(_)
                 | Opaque::Bytes(_)
+                | Opaque::SmallBytes { .. }
                 | Opaque::BuiltinObject { .. } => {
                     WeakOpaqueSlot::downgrade(value).map(|slot| Self(Kind::Opaque(slot)))
                 }

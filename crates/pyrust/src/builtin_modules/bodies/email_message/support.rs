@@ -440,14 +440,11 @@ pub(super) fn is_tuple(value: &Value) -> bool {
 
 /// `isinstance(value, bytes)`.
 pub(super) fn bytes_of(value: &Value) -> Option<Rc<Vec<u8>>> {
-    if let ValueKind::Bytes(data) = value.kind() {
-        return Some(Rc::clone(data));
+    if let Some(data) = value.as_bytes_rc() {
+        return Some(data);
     }
     let backing = builtin_data_backing(value)?;
-    match backing.kind() {
-        ValueKind::Bytes(data) => Some(Rc::clone(data)),
-        _ => None,
-    }
+    backing.as_bytes_rc()
 }
 
 /// The items of `iterable` for a `for` loop over it.  An exact list is

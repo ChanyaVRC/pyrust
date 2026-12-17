@@ -927,7 +927,7 @@ fn code_type_ctor(interp: &mut Interpreter, args: &[ExpandedCallArg]) -> Result<
     };
     let require_bytes = |v: &Value, pos: usize| -> Result<Vec<u8>> {
         match v.kind() {
-            ValueKind::Bytes(b) => Ok((**b).clone()),
+            ValueKind::Bytes(b) => Ok(b.to_vec()),
             _ => Err(pyrust_core::type_err!(
                 "code() argument {pos} must be bytes, not {}",
                 value_type_name_str(v)

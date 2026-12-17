@@ -37,6 +37,7 @@ fn for_each_edge_opaque(opaque: &Opaque, visitor: &mut GcVisitor<'_>) {
         | Opaque::Range { .. }
         | Opaque::BigRange(_)
         | Opaque::Bytes(_)
+        | Opaque::SmallBytes { .. }
         | Opaque::Complex(_, _) => {}
         Opaque::Dict(rc) => visitor.dict(rc),
         Opaque::Set(rc) => visitor.set(rc),
@@ -155,6 +156,7 @@ pub fn gc_traverse_value_referents(value: &Value, visitor: &mut GcVisitor<'_>) -
                 | Opaque::Range { .. }
                 | Opaque::BigRange(_)
                 | Opaque::Bytes(_)
+                | Opaque::SmallBytes { .. }
                 | Opaque::Complex(_, _) => {
                     for_each_edge_opaque(opaque, visitor);
                     GcTraverse::Complete

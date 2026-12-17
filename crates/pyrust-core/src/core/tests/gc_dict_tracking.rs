@@ -28,10 +28,7 @@ fn atomic_dicts_stay_untracked_while_accounting_young_count() {
             d.insert(PyKey::Bool(false), Value::bool_(true));
             d.insert(PyKey::None, Value::none());
             d.insert(PyKey::str_from("s"), Value::string("hello"));
-            d.insert(
-                PyKey::Bytes(Rc::new(b"bk".to_vec())),
-                Value::bytes(b"bv".to_vec()),
-            );
+            d.insert(PyKey::bytes_from(b"bk"), Value::bytes(b"bv".to_vec()));
             d.insert(PyKey::Complex(1.0, 2.0), Value::complex(3.0, 4.0));
             d.insert(PyKey::Ellipsis, Value::ellipsis());
             d.insert(PyKey::NotImplemented, Value::not_implemented());

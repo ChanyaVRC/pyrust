@@ -816,9 +816,9 @@ pub(crate) fn load(interp: &mut Interpreter, args: &[ExpandedCallArg]) -> Result
 pub(crate) fn loads(interp: &mut Interpreter, args: &[ExpandedCallArg]) -> Result<Value> {
     let mut slots = bind(&LOADS, args)?;
     let data = slots[0].take().unwrap_or_else(Value::none);
-    let data = match data.kind() {
-        ValueKind::Bytes(bytes) => Rc::clone(bytes),
-        _ => match super::buffer::buffer_parts(&data) {
+    let data = match data.as_bytes_rc() {
+        Some(bytes) => bytes,
+        None => match super::buffer::buffer_parts(&data) {
             Some(parts) => {
                 let (base, _) = parts?;
                 super::buffer::exporter_bytes(interp, &base)?

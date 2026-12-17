@@ -431,7 +431,7 @@ impl Interpreter {
             && pyrust_builtins::memoryview::is_memoryview(target)
             && let Ok(bytes) = pyrust_builtins::memoryview::to_bytes_checked(target)
         {
-            let probe = PyKey::Bytes(Rc::new(bytes));
+            let probe = PyKey::Bytes(Value::bytes(bytes));
             let hit = {
                 let set = receiver
                     .as_set()
@@ -475,7 +475,7 @@ impl Interpreter {
             && pyrust_builtins::memoryview::is_memoryview(target)
             && let Ok(bytes) = pyrust_builtins::memoryview::to_bytes_checked(target)
         {
-            let probe = PyKey::Bytes(Rc::new(bytes));
+            let probe = PyKey::Bytes(Value::bytes(bytes));
             if let Some(idx) = set.get_index_of(&probe) {
                 let bytes_val = crate::interpreter::key_to_value(probe);
                 if self.values_user_eq(&bytes_val, target)? {

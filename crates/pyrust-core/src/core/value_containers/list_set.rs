@@ -125,21 +125,38 @@ impl Value {
 
     /// Scoped mutable access to the set.
     pub fn set_with_mut<R>(&self, f: impl FnOnce(&mut PySet) -> R) -> Option<R> {
-        let inner = self.set_inner_rc()?;
-        let result = f(&mut inner.items.borrow_mut());
-        bump_collection_mutation_state(set_container_key(inner));
+        let rc = self.set_rc()?;
+        let (result, needs_track) = {
+            let mut items = rc.items.borrow_mut();
+            let result = f(&mut items);
+            let needs_track = rc.gc.needs_atomic_check() && items.may_have_dynamic_key();
+            (result, needs_track)
+        };
+        if needs_track {
+            gc_track_set_lazy(rc);
+        }
+        bump_collection_mutation_state(set_container_key(rc));
         Some(result)
     }
 
     /// `set.add(key)` — returns true if the key was newly inserted,
     /// false if it was already present.
     pub fn set_add(&self, key: PyKey) -> Result<bool> {
-        let inner = self.set_inner_rc().ok_or_else(|| {
+        let rc = self.set_rc().ok_or_else(|| {
             PyError::named("TypeError", "set_add receiver is not a set".to_string())
         })?;
-        let inserted = inner.items.borrow_mut().insert(key);
+        let (inserted, needs_track) = {
+            let mut items = rc.items.borrow_mut();
+            let inserted = items.insert(key);
+            let needs_track =
+                inserted && rc.gc.needs_atomic_check() && items.may_have_dynamic_key();
+            (inserted, needs_track)
+        };
+        if needs_track {
+            gc_track_set_lazy(rc);
+        }
         if inserted {
-            bump_collection_mutation_state(set_container_key(inner));
+            bump_collection_mutation_state(set_container_key(rc));
         }
         Ok(inserted)
     }
@@ -148,20 +165,39 @@ impl Value {
     /// could be Python-equal to `key` (see
     /// [`PySet::probe_may_cross_representation`]). Otherwise the set is left
     /// untouched and `key` is handed back so the caller can deduplicate with
-    /// Python equality first. Decides and inserts under one borrow (#3714).
+    /// Python equality first. Decides and inserts under one borrow (#3714, #4206).
+    #[inline]
     pub fn set_add_unless_crossing(&self, key: PyKey) -> Result<Option<PyKey>> {
-        let inner = self.set_inner_rc().ok_or_else(|| {
+        let rc = self.set_rc().ok_or_else(|| {
             PyError::named("TypeError", "set_add receiver is not a set".to_string())
         })?;
-        let inserted = {
-            let mut items = inner.items.borrow_mut();
-            if items.probe_may_cross_representation(&key) {
-                return Ok(Some(key));
+        let (inserted, needs_track) = {
+            let mut items = rc.items.borrow_mut();
+            if !may_be_dynamic_key(&key) {
+                if items.may_have_object_key() {
+                    return Ok(Some(key));
+                }
+                let inserted = if items.python_hash_index.get().is_none() {
+                    items.insert_plain_unchecked(key)
+                } else {
+                    items.insert(key)
+                };
+                (inserted, false)
+            } else {
+                if items.probe_may_cross_representation(&key) {
+                    return Ok(Some(key));
+                }
+                let inserted = items.insert(key);
+                let needs_track =
+                    inserted && rc.gc.needs_atomic_check() && items.may_have_dynamic_key();
+                (inserted, needs_track)
             }
-            items.insert(key)
         };
+        if needs_track {
+            gc_track_set_lazy(rc);
+        }
         if inserted {
-            bump_collection_mutation_state(set_container_key(inner));
+            bump_collection_mutation_state(set_container_key(rc));
         }
         Ok(None)
     }
@@ -180,17 +216,22 @@ impl Value {
 
     /// `set.update(snapshot)`.
     pub fn set_extend(&self, snapshot: Vec<PyKey>) -> Result<()> {
-        let inner = self.set_inner_rc().ok_or_else(|| {
+        let rc = self.set_rc().ok_or_else(|| {
             PyError::named("TypeError", "set_extend receiver is not a set".to_string())
         })?;
-        let changed = {
-            let mut items = inner.items.borrow_mut();
+        let (changed, needs_track) = {
+            let mut items = rc.items.borrow_mut();
             let old_len = items.len();
             items.extend(snapshot);
-            items.len() != old_len
+            let changed = items.len() != old_len;
+            let needs_track = changed && rc.gc.needs_atomic_check() && items.may_have_dynamic_key();
+            (changed, needs_track)
         };
+        if needs_track {
+            gc_track_set_lazy(rc);
+        }
         if changed {
-            bump_collection_mutation_state(set_container_key(inner));
+            bump_collection_mutation_state(set_container_key(rc));
         }
         Ok(())
     }
@@ -214,4 +255,12 @@ impl Value {
         }
         Ok(())
     }
+}
+
+/// Synchronously register a previously atomic-only set with the cyclic GC
+/// immediately after its mutable borrow ends (#4206).
+#[cold]
+#[inline(never)]
+fn gc_track_set_lazy(rc: &Rc<SetInner>) {
+    gc_track(rc);
 }

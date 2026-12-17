@@ -200,17 +200,109 @@ impl Value {
         let Some(rc) = self.dict_rc() else {
             return false;
         };
+        match top16(key.0) {
+            TAG_INT => {
+                let int_val = ((key.0 << 16) as i64) >> 16;
+                let may_track = value.may_hold_references();
+                let (replaced, module, needs_gc_check) = {
+                    let Ok(mut dict) = rc.try_borrow_mut() else {
+                        return false;
+                    };
+                    if dict.may_have_dynamic_key() {
+                        return false;
+                    }
+                    if active_collection_mutation_state(dict_container_key(rc)).is_some() {
+                        drop(dict);
+                        return self.dict_store_pure_key_tracked(rc, key, value);
+                    }
+                    dict.prepare_python_insert_is_str(false);
+                    let replaced = dict
+                        .insert_primitive_prepared_unchecked(PyKey::Int(int_val), value.clone());
+                    let needs_gc_check = may_track && dict.gc.needs_atomic_check();
+                    (replaced, dict.is_module_namespace(), needs_gc_check)
+                };
+                if needs_gc_check {
+                    maybe_track_dict_for_value(rc, value);
+                }
+                drop(replaced);
+                notify_module_namespace_if(rc, module);
+                true
+            }
+            TAG_STR => {
+                use indexmap::map::raw_entry_v1::{RawEntryApiV1, RawEntryMut};
+
+                let may_track = value.may_hold_references();
+                let (replaced, module, needs_gc_check) = {
+                    let Ok(mut dict) = rc.try_borrow_mut() else {
+                        return false;
+                    };
+                    if dict.may_have_dynamic_key() {
+                        return false;
+                    }
+                    if active_collection_mutation_state(dict_container_key(rc)).is_some() {
+                        drop(dict);
+                        return self.dict_store_pure_key_tracked(rc, key, value);
+                    }
+                    dict.prepare_python_insert_is_str(true);
+                    let hash = hash_str_value_one(key);
+                    let next_index = dict.entries.len();
+                    // Single hash + single probe: update existing entries in
+                    // place without cloning & dropping `PyKey::Str` (preserving
+                    // Python existing-key identity and eliminating heap `str`
+                    // refcount churn on updates, #4206).
+                    let replaced = match dict.entries.raw_entry_mut_v1().from_hash(
+                        hash,
+                        |existing| matches!(existing, PyKey::Str(s) if str_values_eq(key, s)),
+                    ) {
+                        RawEntryMut::Occupied(mut occ) => Some(occ.insert(value.clone())),
+                        RawEntryMut::Vacant(vac) => {
+                            vac.insert_hashed_nocheck(hash, PyKey::Str(key.clone()), value.clone());
+                            dict.record_inserted_index(next_index, false, false);
+                            None
+                        }
+                    };
+                    let needs_gc_check = may_track && dict.gc.needs_atomic_check();
+                    (replaced, dict.is_module_namespace(), needs_gc_check)
+                };
+                if needs_gc_check {
+                    maybe_track_dict_for_value(rc, value);
+                }
+                drop(replaced);
+                notify_module_namespace_if(rc, module);
+                if crate::environment::namespace_alias_tracking_active() {
+                    // The alias mirror writes interpreter registers, which may
+                    // hold `key` itself, and a short string's bytes live inside
+                    // its Value: name the key from an owned copy.
+                    let key = key.clone();
+                    if let Some(name) = key.as_str() {
+                        crate::environment::notify_namespace_dict_key_mutation(rc, name);
+                    }
+                }
+                true
+            }
+            _ => self.dict_store_pure_key_other(rc, key, value),
+        }
+    }
+
+    /// Out-of-line tail of [`Self::dict_store_pure_key`] for non-inline-int /
+    /// non-str pure keys (`bool`, `float`, `None`, `BigInt`, `bytes`, `tuple`,
+    /// `complex`, `frozenset`, boxed `PyInt64`).
+    #[cold]
+    #[inline(never)]
+    fn dict_store_pure_key_other(
+        &self,
+        rc: &Rc<RefCell<PyDict>>,
+        key: &Value,
+        value: &Value,
+    ) -> bool {
         let Some(probe) = ValueKeyRef::try_new(key) else {
             return false;
         };
-        let key_is_str = key.is_str();
         let may_track = key.may_hold_references() || value.may_hold_references();
         let (replaced, module, needs_gc_check) = {
             let Ok(mut dict) = rc.try_borrow_mut() else {
                 return false;
             };
-            // The table counter first: a declined store must not also pay the
-            // mutation-registry lookup that the caller's generic insert repeats.
             if dict.may_have_dynamic_key() {
                 return false;
             }
@@ -218,16 +310,10 @@ impl Value {
                 drop(dict);
                 return self.dict_store_pure_key_tracked(rc, key, value);
             }
-            dict.prepare_python_insert_is_str(key_is_str);
-            let replaced = if let Some(owned) = cheap_owned_key(key, key_is_str) {
-                // Owning the key costs at most a refcount bump, so one
-                // `insert_full` probe both inserts a new key and updates an
-                // equal stored one (which keeps its key object and position),
-                // as `dict[int] = v` always did.
+            dict.prepare_python_insert_is_str(false);
+            let replaced = if let Some(owned) = cheap_owned_key(key, false) {
                 dict.insert_primitive_prepared_unchecked(owned, value.clone())
             } else {
-                // A boxed key (a tuple or frozenset `PyKey` allocates): update
-                // in place when present and build the `PyKey` only on a miss.
                 match dict.replace_existing_value_unchecked(&probe, value.clone()) {
                     Ok(old) => Some(old),
                     Err(value) => {
@@ -247,15 +333,6 @@ impl Value {
         }
         drop(replaced);
         notify_module_namespace_if(rc, module);
-        if key_is_str && crate::environment::namespace_alias_tracking_active() {
-            // The alias mirror writes interpreter registers, which may hold
-            // `key` itself, and a short string's bytes live inside its Value:
-            // name the key from an owned copy.
-            let key = key.clone();
-            if let Some(name) = key.as_str() {
-                crate::environment::notify_namespace_dict_key_mutation(rc, name);
-            }
-        }
         true
     }
 
@@ -479,6 +556,14 @@ fn mutate_dict<R>(rc: &Rc<RefCell<PyDict>>, f: impl FnOnce(&mut PyDict) -> R) ->
 #[inline(never)]
 fn gc_track_dict_lazy(rc: &Rc<RefCell<PyDict>>) {
     gc_track(rc);
+}
+
+#[cold]
+#[inline(never)]
+fn maybe_track_dict_for_value(rc: &Rc<RefCell<PyDict>>, value: &Value) {
+    if value_gc_may_be_tracked(value) {
+        gc_track(rc);
+    }
 }
 
 /// Out-of-line `MAINTAIN_TRACKING` check for `dict_store_pure_key` when either

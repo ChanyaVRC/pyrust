@@ -3,7 +3,7 @@ use pyrust_derive::pyrust_module;
 fn builtin_subclass_bytes_snapshot(value: &Value) -> Option<Vec<u8>> {
     let backing = effective_builtin_receiver(value, &[])?;
     match backing.kind() {
-        ValueKind::Bytes(bytes) => Some((**bytes).clone()),
+        ValueKind::Bytes(bytes) => Some(bytes.to_vec()),
         _ => pyrust_builtins::bytearray::as_bytearray_snapshot(&backing),
     }
 }
@@ -11,7 +11,7 @@ fn builtin_subclass_bytes_snapshot(value: &Value) -> Option<Vec<u8>> {
 fn builtin_subclass_immutable_bytes_snapshot(value: &Value) -> Option<Vec<u8>> {
     let backing = effective_builtin_receiver(value, &[])?;
     match backing.kind() {
-        ValueKind::Bytes(bytes) => Some((**bytes).clone()),
+        ValueKind::Bytes(bytes) => Some(bytes.to_vec()),
         _ => None,
     }
 }
@@ -47,7 +47,7 @@ pyrust_module! {
                     // bool is a subclass of int; True == 1, False == 0
                     Ok(Value::bytes(vec![0u8; b as usize]))
                 }
-                ValueKind::Bytes(rc) => Ok(Value::bytes((**rc).clone())),
+                ValueKind::Bytes(rc) => Ok(Value::bytes_from_slice(rc.as_slice())),
                 ValueKind::BuiltinObject { ops, .. }
                     if pyrust_builtins::memoryview::is_memoryview_ops(ops) =>
                 {
@@ -271,7 +271,7 @@ pyrust_module! {
                     Ok(pyrust_builtins::bytearray::bytearray(vec![0u8; n as usize]))
                 }
                 ValueKind::Bool(b) => Ok(pyrust_builtins::bytearray::bytearray(vec![0u8; b as usize])),
-                ValueKind::Bytes(rc) => Ok(pyrust_builtins::bytearray::bytearray((**rc).clone())),
+                ValueKind::Bytes(rc) => Ok(pyrust_builtins::bytearray::bytearray(rc.to_vec())),
                 ValueKind::BuiltinObject { ops, .. }
                     if ops.canonical_class_tag()
                         == Some(pyrust_core::CanonicalClassTag::Bytearray) =>
@@ -375,7 +375,7 @@ pyrust_module! {
                 // Reuse the string encoding logic from bytes, then wrap as bytearray.
                 let bytes_val = _interp.encode_str_via_codecs(&source, &encoding, &errors)?;
                 let data = match bytes_val.kind() {
-                    ValueKind::Bytes(rc) => (**rc).clone(),
+                    ValueKind::Bytes(rc) => rc.to_vec(),
                     _ => unreachable!("encode_str_to_bytes returns bytes"),
                 };
                 Ok(pyrust_builtins::bytearray::bytearray(data))

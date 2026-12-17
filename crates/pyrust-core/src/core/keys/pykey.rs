@@ -83,9 +83,10 @@ pub enum PyKey {
     /// preserve element order.
     Tuple(Box<[PyKey]>),
     /// Bytes key.  `bytes` objects are immutable and therefore hashable in
-    /// CPython.  Holds the backing `Rc<Vec<u8>>` directly to avoid
-    /// re-allocation on the hot dict/set lookup path.
-    Bytes(Rc<Vec<u8>>),
+    /// CPython.  Holds a `Value` (O(1) slot strong-count bump across both
+    /// inline `Opaque::SmallBytes` and heap `Opaque::Bytes`) to avoid
+    /// re-allocation on the hot dict/set lookup path (#4206).
+    Bytes(Value),
     /// Complex key.  Used for *every* complex value, including one with a zero
     /// imaginary part: retaining `1+0j` as a complex key is what makes
     /// `list({1+0j: 'a'})` yield `[(1+0j)]` rather than `[1.0]` (#2900).
@@ -121,6 +122,13 @@ impl PyKey {
     #[inline]
     pub fn str_from(s: impl AsRef<str>) -> PyKey {
         PyKey::Str(Value::string(s.as_ref()))
+    }
+
+    /// Construct a bytes key from a byte slice (`SmallBytes` for `2..=31` B,
+    /// singletons for `0..=1` B, pooled/heap `Bytes` for `>= 32` B, #4206).
+    #[inline]
+    pub fn bytes_from(b: impl AsRef<[u8]>) -> PyKey {
+        PyKey::Bytes(Value::bytes_from_slice(b.as_ref()))
     }
 }
 
@@ -202,7 +210,7 @@ impl PyKey {
                 Rc::ptr_eq(a, b) || a.items() == b.items()
             }
             (PyKey::Tuple(a), PyKey::Tuple(b)) => a == b,
-            (PyKey::Bytes(a), PyKey::Bytes(b)) => a.as_ref() == b.as_ref(),
+            (PyKey::Bytes(a), PyKey::Bytes(b)) => a.0 == b.0 || a.as_bytes() == b.as_bytes(),
             // Complex equality: two complex keys are equal iff both components match.
             (PyKey::Complex(ar, ai), PyKey::Complex(br, bi)) => {
                 complex_key_components_eq(*ar, *ai, *br, *bi)
@@ -249,7 +257,7 @@ impl PyKey {
             }
             PyKey::Bytes(b) => {
                 6u8.hash(state);
-                b.as_ref().hash(state);
+                b.as_bytes().unwrap_or(&[]).hash(state);
             }
             PyKey::Complex(re, im) => hash_complex_key(*re, *im, state),
             PyKey::Object { hash, .. } => hash.hash(state),
@@ -267,7 +275,7 @@ impl PartialEq for PyKey {
         // compact (#2924).
         match (self, other) {
             (PyKey::Int(a), PyKey::Int(b)) => a == b,
-            (PyKey::Str(a), PyKey::Str(b)) => a.as_str() == b.as_str(),
+            (PyKey::Str(a), PyKey::Str(b)) => str_values_eq(a, b),
             _ => self.eq_slow(other),
         }
     }
@@ -283,10 +291,7 @@ impl Hash for PyKey {
         // collide in the same bucket (Hash + Eq contract).
         match self {
             PyKey::Int(v) => hash_i64_key(*v, state),
-            PyKey::Str(s) => {
-                2u8.hash(state);
-                s.as_str().unwrap_or("").hash(state);
-            }
+            PyKey::Str(s) => hash_str_value(s, state),
             _ => self.hash_slow(state),
         }
     }
@@ -315,14 +320,21 @@ pub struct StrKey<'a>(pub &'a str);
 impl Hash for StrKey<'_> {
     #[inline]
     fn hash<H: Hasher>(&self, state: &mut H) {
-        2u8.hash(state);
-        self.0.hash(state);
+        hash_str_slice(self.0, state);
     }
 }
 
 impl indexmap::Equivalent<PyKey> for StrKey<'_> {
     #[inline]
     fn equivalent(&self, key: &PyKey) -> bool {
-        matches!(key, PyKey::Str(s) if s.as_str() == Some(self.0))
+        let PyKey::Str(s) = key else {
+            return false;
+        };
+        let bytes = self.0.as_bytes();
+        if bytes.len() <= STR_INLINE_MAX {
+            s.0 == inline_str_bits_from_bytes(bytes)
+        } else {
+            !str_is_inline_bits(s.0) && s.as_str() == Some(self.0)
+        }
     }
 }

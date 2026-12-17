@@ -2,6 +2,90 @@
 // ValueKind — borrow-based view used for pattern matching
 // ─────────────────────────────────────────────────────────────────────────────
 
+/// Dynamically-sized borrowed view of immutable `bytes` content, backing
+/// [`ValueKind::Bytes`] uniformly across `Opaque::SmallBytes` (`2..=31` B) and
+/// heap `Opaque::Bytes(Rc<Vec<u8>>)` (#4206).
+#[repr(transparent)]
+#[derive(Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub struct BytesData([u8]);
+
+impl BytesData {
+    /// Wrap a byte slice as a `&BytesData` view (zero-cost transmute).
+    #[inline(always)]
+    pub const fn new(bytes: &[u8]) -> &Self {
+        // SAFETY: `BytesData` is `#[repr(transparent)]` over `[u8]`.
+        unsafe { &*(bytes as *const [u8] as *const Self) }
+    }
+
+    /// Return the underlying byte slice.
+    #[inline(always)]
+    pub const fn as_slice(&self) -> &[u8] {
+        &self.0
+    }
+
+    /// Return `&self` so `bytes.as_ref().clone()` / `bytes.as_ref().to_vec()`
+    /// call sites work seamlessly alongside `AsRef<[u8]>`.
+    #[allow(clippy::should_implement_trait)]
+    #[inline(always)]
+    pub const fn as_ref(&self) -> &Self {
+        self
+    }
+
+    /// Clone the byte contents into an owned `Vec<u8>`.
+    #[allow(clippy::should_implement_trait)]
+    #[inline]
+    pub fn clone(&self) -> Vec<u8> {
+        self.0.to_vec()
+    }
+}
+
+impl std::ops::Deref for BytesData {
+    type Target = [u8];
+
+    #[inline(always)]
+    fn deref(&self) -> &[u8] {
+        &self.0
+    }
+}
+
+impl AsRef<[u8]> for BytesData {
+    #[inline(always)]
+    fn as_ref(&self) -> &[u8] {
+        &self.0
+    }
+}
+
+impl PartialEq<[u8]> for BytesData {
+    #[inline(always)]
+    fn eq(&self, other: &[u8]) -> bool {
+        &self.0 == other
+    }
+}
+
+impl PartialEq<&[u8]> for BytesData {
+    #[inline(always)]
+    fn eq(&self, other: &&[u8]) -> bool {
+        &self.0 == *other
+    }
+}
+
+impl PartialEq<Vec<u8>> for BytesData {
+    #[inline(always)]
+    fn eq(&self, other: &Vec<u8>) -> bool {
+        &self.0 == other.as_slice()
+    }
+}
+
+impl<'a> IntoIterator for &'a BytesData {
+    type Item = &'a u8;
+    type IntoIter = std::slice::Iter<'a, u8>;
+
+    #[inline(always)]
+    fn into_iter(self) -> Self::IntoIter {
+        self.0.iter()
+    }
+}
+
 pub enum ValueKind<'a> {
     None,
     Bool(bool),
@@ -72,7 +156,7 @@ pub enum ValueKind<'a> {
     /// Synthesized view of the `Ellipsis` singleton (`...`).  Encoded as a
     /// reserved NaN-box bit pattern; no `Opaque` variant.
     Ellipsis,
-    Bytes(&'a Rc<Vec<u8>>),
+    Bytes(&'a BytesData),
     Complex(f64, f64),
     BuiltinObject {
         ops: &'static dyn BuiltinTypeOps,
@@ -149,3 +233,7 @@ impl Value {
         Self(bits, std::marker::PhantomData)
     }
 }
+
+const _: () = assert!(std::mem::size_of::<Value>() == 8);
+const _: () = assert!(std::mem::size_of::<Opaque>() == 40);
+const _: () = assert!(std::mem::size_of::<OpaqueSlot>() == 48);

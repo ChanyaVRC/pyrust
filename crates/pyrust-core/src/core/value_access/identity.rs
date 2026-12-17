@@ -250,6 +250,7 @@ impl Value {
                 // Bytes and PyModule share Rc backing across clones; use the
                 // Rc pointer address so `b = a; id(a) == id(b)` holds (#722).
                 Opaque::Bytes(rc) => Some(Rc::as_ptr(rc) as i64),
+                Opaque::SmallBytes { .. } => Some(unsafe { self.opaque_slot_ptr() } as i64),
                 Opaque::PyModule(rc) => Some(Rc::as_ptr(rc) as i64),
                 // Regular and builtin functions share the same
                 // Rc<UserFunction> representation. Builtin functions may now
@@ -326,6 +327,9 @@ impl Value {
                 | Opaque::SuperProxyUnbound { obj_id, .. } => ObjectIdentity::Counter(*obj_id),
                 Opaque::Generator(rc) => ObjectIdentity::allocation_from_ptr(Rc::as_ptr(rc)),
                 Opaque::Bytes(rc) => ObjectIdentity::allocation_from_ptr(Rc::as_ptr(rc)),
+                Opaque::SmallBytes { .. } => {
+                    ObjectIdentity::allocation_from_ptr(unsafe { self.opaque_slot_ptr() })
+                }
                 Opaque::Complex(re, im) => ObjectIdentity::Complex {
                     real: re.to_bits(),
                     imag: im.to_bits(),
@@ -455,7 +459,8 @@ impl Value {
                     | Opaque::Complex(_, _)
                     | Opaque::SmallTuple1 { .. }
                     | Opaque::SmallTuple2 { .. }
-                    | Opaque::SmallTuple3 { .. } => 0,
+                    | Opaque::SmallTuple3 { .. }
+                    | Opaque::SmallBytes { .. } => 0,
                 };
                 (slot_rc as usize).saturating_add(inner_extra)
             }

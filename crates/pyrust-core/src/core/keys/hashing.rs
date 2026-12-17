@@ -247,6 +247,83 @@ const fn int_key_bucket_hash(value: i64) -> u64 {
 #[derive(Clone, Copy, Debug, Default)]
 pub struct PyKeyHasher;
 
+/// Pack a `<= STR_INLINE_MAX` byte slice into the exact canonical NaN-boxed
+/// inline `TAG_STR` bit pattern produced by `make_inline_str_bytes` (#4206).
+#[inline(always)]
+fn inline_str_bits_from_bytes(bytes: &[u8]) -> u64 {
+    let len = bytes.len();
+    debug_assert!(len <= STR_INLINE_MAX);
+    let header: u64 = TAG_STR_BITS | STR_INLINE_MARK | ((len as u64) << 1);
+    let payload: u64 = match len {
+        0 => 0,
+        1 => (bytes[0] as u64) << 8,
+        2 => (u16::from_le_bytes([bytes[0], bytes[1]]) as u64) << 8,
+        3 => ((u16::from_le_bytes([bytes[0], bytes[1]]) as u64) | ((bytes[2] as u64) << 16)) << 8,
+        4 => (u32::from_le_bytes([bytes[0], bytes[1], bytes[2], bytes[3]]) as u64) << 8,
+        _ => {
+            ((u32::from_le_bytes([bytes[0], bytes[1], bytes[2], bytes[3]]) as u64)
+                | ((bytes[4] as u64) << 32))
+                << 8
+        }
+    };
+    header | payload
+}
+
+/// Hash a `TAG_STR` [`Value`] identically across [`PyKey::Str`],
+/// [`ValueKeyRef`], [`StrKey`], and [`PyKeyHasher::hash_str`] (#4206).
+///
+/// Inline strings (`<= 5` B) hash their canonical NaN-box `u64` in one
+/// `write_u64` call (zero stack spill); heap strings (`>= 6` B) hash `2u8`
+/// followed by the UTF-8 `&str`.
+#[inline(always)]
+fn hash_str_value<H: Hasher>(value: &Value, state: &mut H) {
+    debug_assert!(value.is_str());
+    if str_is_inline_bits(value.0) {
+        state.write_u64(value.0);
+    } else {
+        2u8.hash(state);
+        value.as_str().unwrap_or("").hash(state);
+    }
+}
+
+/// Hash a `&str` identically to [`hash_str_value`] (#4206).
+#[inline(always)]
+fn hash_str_slice<H: Hasher>(s: &str, state: &mut H) {
+    let bytes = s.as_bytes();
+    if bytes.len() <= STR_INLINE_MAX {
+        state.write_u64(inline_str_bits_from_bytes(bytes));
+    } else {
+        2u8.hash(state);
+        s.hash(state);
+    }
+}
+
+/// Precompute the exact [`PyKeyHasher`] bucket hash for a `TAG_STR` [`Value`]
+/// (#4206), matching [`PyKey::Str`], [`ValueKeyRef`], and [`StrKey`].
+#[inline(always)]
+fn hash_str_value_one(value: &Value) -> u64 {
+    use std::hash::BuildHasher;
+    let mut state = PyKeyHasher.build_hasher();
+    hash_str_value(value, &mut state);
+    state.finish()
+}
+
+/// Fast equality for two `TAG_STR` [`Value`]s (#4206).
+///
+/// Because every `<= 5`-byte string is canonically inline (`STR_INLINE_MARK`),
+/// equal bits immediately imply equality, and differing bits with either side
+/// inline immediately imply inequality without decoding slices.
+#[inline(always)]
+fn str_values_eq(a: &Value, b: &Value) -> bool {
+    if a.0 == b.0 {
+        return true;
+    }
+    if ((a.0 | b.0) & STR_INLINE_MARK) != 0 {
+        return false;
+    }
+    a.as_str() == b.as_str()
+}
+
 impl PyKeyHasher {
     /// Precompute the exact [`IndexMap`]/[`IndexSet`] bucket hash for a
     /// [`PyKey::Str`] holding `s`, matching `BuildHasher::hash_one(&PyKeyHasher, StrKey(s))`.
@@ -254,8 +331,7 @@ impl PyKeyHasher {
     pub fn hash_str(s: &str) -> u64 {
         use std::hash::BuildHasher;
         let mut state = PyKeyHasher.build_hasher();
-        2u8.hash(&mut state);
-        s.hash(&mut state);
+        hash_str_slice(s, &mut state);
         state.finish()
     }
 }
@@ -500,7 +576,7 @@ pub fn py_hash_pykey(key: &PyKey) -> i64 {
         PyKey::FrozenSet(key) => key.py_hash(),
         // Same keyed SipHash-1-3 as the `hash_value` Bytes arm, so that
         // `py_hash_pykey(key) == hash(value)`.
-        PyKey::Bytes(b) => py_hash_bytes(b.as_ref()),
+        PyKey::Bytes(b) => py_hash_bytes(b.as_bytes().unwrap_or(&[])),
         // A real-valued complex must report the *float* hash: CPython's
         // `hash(1+0j) == hash(1.0) == hash(1)`.  Delegating (rather than
         // relying on `py_hash_complex(re, 0.0)` reducing to the same number)

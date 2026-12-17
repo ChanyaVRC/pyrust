@@ -228,7 +228,7 @@ pub(crate) fn same_receiver_identity(left: &Value, right: &Value) -> bool {
             }
         }
         (ValueKind::Generator(a), ValueKind::Generator(b)) => Rc::ptr_eq(a, b),
-        (ValueKind::Bytes(a), ValueKind::Bytes(b)) => Rc::ptr_eq(a, b),
+        (ValueKind::Bytes(_), ValueKind::Bytes(_)) => left.is_identical_to(right),
         (ValueKind::PyModule(a), ValueKind::PyModule(b)) => Rc::ptr_eq(a, b),
         (ValueKind::Str(_), ValueKind::Str(_))
         | (ValueKind::BigInt(_), ValueKind::BigInt(_))

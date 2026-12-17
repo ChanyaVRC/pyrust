@@ -441,6 +441,18 @@ fn tracked_dict() -> crate::Value {
     crate::Value::dict(dict)
 }
 
+/// Build a `Value::set` that is immediately tracked in the GC slab without
+/// allocating a second tracked container: a `PyKey::Object` key arms lazy
+/// `SetInner` GC tracking (#4206) while `Value::none()` is untracked.
+fn tracked_set() -> crate::Value {
+    let mut set = crate::PySet::default();
+    set.insert(crate::PyKey::Object {
+        hash: 0,
+        value: crate::Value::none(),
+    });
+    crate::Value::set(set)
+}
+
 #[test]
 fn gc_track_untrack_lifecycle_leaves_no_entries() {
     on_fresh_registry(|| {
@@ -450,7 +462,7 @@ fn gc_track_untrack_lifecycle_leaves_no_entries() {
 
         let list = Value::list(vec![Value::int(1)]);
         let dict = tracked_dict();
-        let set = Value::set(crate::PySet::default());
+        let set = tracked_set();
         let class = finalizable_class();
         let instance = Value::py_instance(tracked_instance(&class));
         assert_eq!(gc_tracked_count(), 4);
@@ -472,11 +484,13 @@ fn gc_track_untrack_lifecycle_leaves_no_entries() {
         drop(aliases);
         assert_eq!(gc_tracked_count(), 4);
 
-        // Untracked kinds stay out of the registry.
+        // Untracked kinds (including empty/primitive-only sets) stay out of the registry.
         let tuple = Value::tuple(vec![Value::int(1)]);
         let text = Value::string("not tracked");
+        let empty_set = Value::set_empty();
+        empty_set.set_add(crate::PyKey::Int(7)).unwrap();
         assert_eq!(gc_tracked_count(), 4);
-        drop((tuple, text));
+        drop((tuple, text, empty_set));
 
         drop(list);
         drop(dict);

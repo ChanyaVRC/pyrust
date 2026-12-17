@@ -518,15 +518,90 @@ impl Value {
         Value::opaque(Opaque::Dict(d))
     }
 
+    /// Maximum byte length stored inline in `Opaque::SmallBytes` (#4206).
+    pub(crate) const SMALL_BYTES_MAX: usize = 31;
+
+    #[inline]
     pub fn set(s: PySet) -> Self {
-        let inner = Rc::new(SetInner {
-            items: RefCell::new(s),
-            obj_id: next_obj_id(),
-            mutation_state_memo: MutationStateMemo::default(),
-            gc: GcLink::new(),
-        });
-        gc_track(&inner);
+        let needs_gc_track = s.may_have_dynamic_key();
+        let inner = match crate::pool::pool_set_take() {
+            Some(mut inner) => {
+                let slot = Rc::get_mut(&mut inner).expect("recycled set is uniquely owned");
+                slot.obj_id = next_obj_id();
+                *slot.items.get_mut() = s;
+                inner
+            }
+            None => Rc::new(SetInner {
+                items: RefCell::new(s),
+                obj_id: next_obj_id(),
+                mutation_state_memo: MutationStateMemo::default(),
+                gc: GcLink::new(),
+            }),
+        };
+        debug_assert!(!inner.gc.is_tracked());
+        if needs_gc_track {
+            gc_track(&inner);
+        } else {
+            gc_note_untracked_alloc(&inner.gc);
+        }
         Value::opaque(Opaque::Set(inner))
+    }
+
+    /// Construct an empty `set`, reusing a parked `Rc<SetInner>` shell and its
+    /// retained `IndexSet` capacity from `POOL_SET` when available (#4206).
+    #[inline]
+    pub fn set_empty() -> Self {
+        let inner = match crate::pool::pool_set_take() {
+            Some(mut inner) => {
+                let slot = Rc::get_mut(&mut inner).expect("recycled set is uniquely owned");
+                slot.obj_id = next_obj_id();
+                inner
+            }
+            None => Rc::new(SetInner {
+                items: RefCell::new(PySet::default()),
+                obj_id: next_obj_id(),
+                mutation_state_memo: MutationStateMemo::default(),
+                gc: GcLink::new(),
+            }),
+        };
+        debug_assert!(!inner.gc.is_tracked());
+        gc_note_untracked_alloc(&inner.gc);
+        Value::opaque(Opaque::Set(inner))
+    }
+
+    /// Construct a `set` by populating a fresh or `POOL_SET`-recycled `PySet`
+    /// in place (reusing parked `IndexSet` capacity) and registering with cyclic
+    /// GC lazily only when a dynamic/object key was inserted (#4206).
+    #[inline]
+    pub fn set_build_with<R>(fill: impl FnOnce(&mut PySet) -> R) -> (Self, R) {
+        let mut inner = match crate::pool::pool_set_take() {
+            Some(mut inner) => {
+                let slot = Rc::get_mut(&mut inner).expect("recycled set is uniquely owned");
+                slot.obj_id = next_obj_id();
+                inner
+            }
+            None => Rc::new(SetInner {
+                items: RefCell::new(PySet::default()),
+                obj_id: next_obj_id(),
+                mutation_state_memo: MutationStateMemo::default(),
+                gc: GcLink::new(),
+            }),
+        };
+        let (result, needs_gc_track) = {
+            let items = Rc::get_mut(&mut inner)
+                .expect("fresh set is uniquely owned")
+                .items
+                .get_mut();
+            let result = fill(items);
+            (result, items.may_have_dynamic_key())
+        };
+        debug_assert!(!inner.gc.is_tracked());
+        if needs_gc_track {
+            gc_track(&inner);
+        } else {
+            gc_note_untracked_alloc(&inner.gc);
+        }
+        (Value::opaque(Opaque::Set(inner)), result)
     }
 
     pub fn set_shared(s: Rc<SetInner>) -> Self {
@@ -583,14 +658,24 @@ impl Value {
 
     /// Construct a `bytes` Value from an owned `Vec<u8>`.
     ///
-    /// Lengths 0 and 1 return the shared empty / 1-byte singletons (CPython
-    /// 3.12 parity). Short buffers (`2..=POOL_BYTES_MAX_CAP`) reuse a parked
-    /// `Rc<Vec<u8>>` shell from `POOL_BYTES` when available (#4166).
+    /// - Lengths 0 and 1 return the shared empty / 1-byte singletons (CPython
+    ///   3.12 parity).
+    /// - Lengths `2..=31` store inline in `Opaque::SmallBytes` (#4206).
+    /// - Lengths `32..=POOL_BYTES_MAX_CAP` reuse a parked `Rc<Vec<u8>>` shell
+    ///   from `POOL_BYTES` when available (#4166).
     #[inline]
     pub fn bytes(b: Vec<u8>) -> Self {
         match b.len() {
             0 => Self::bytes_empty(),
             1 => Self::bytes_single(b[0]),
+            len if len <= Self::SMALL_BYTES_MAX => {
+                let mut bytes = [0u8; Self::SMALL_BYTES_MAX];
+                bytes[..len].copy_from_slice(&b);
+                Value::opaque(Opaque::SmallBytes {
+                    len: len as u8,
+                    bytes,
+                })
+            }
             len if len <= crate::pool::POOL_BYTES_MAX_CAP => {
                 let rc = match crate::pool::pool_bytes_take() {
                     Some(mut rc) => {
@@ -608,10 +693,12 @@ impl Value {
     }
 
     /// Construct a `bytes` Value directly from a byte slice without an
-    /// intermediate `Vec<u8>` heap allocation (#4166).
+    /// intermediate `Vec<u8>` heap allocation (#4166, #4206).
     ///
     /// - Lengths 0 and 1 return the shared empty / 1-byte singletons.
-    /// - Lengths `2..=POOL_BYTES_MAX_CAP` reuse a parked `Rc<Vec<u8>>` and its
+    /// - Lengths `2..=31` store inline in `Opaque::SmallBytes` (1 `OpaqueSlot`
+    ///   allocation, or 0 allocations on `POOL_OPAQUE` hit).
+    /// - Lengths `32..=POOL_BYTES_MAX_CAP` reuse a parked `Rc<Vec<u8>>` and its
     ///   retained buffer from `POOL_BYTES` (0 heap allocations on pool hit).
     /// - Larger slices allocate directly without touching `POOL_BYTES`.
     #[inline]
@@ -619,6 +706,14 @@ impl Value {
         match slice.len() {
             0 => Self::bytes_empty(),
             1 => Self::bytes_single(slice[0]),
+            len if len <= Self::SMALL_BYTES_MAX => {
+                let mut bytes = [0u8; Self::SMALL_BYTES_MAX];
+                bytes[..len].copy_from_slice(slice);
+                Value::opaque(Opaque::SmallBytes {
+                    len: len as u8,
+                    bytes,
+                })
+            }
             len if len <= crate::pool::POOL_BYTES_MAX_CAP => {
                 let rc = match crate::pool::pool_bytes_take() {
                     Some(mut rc) => {

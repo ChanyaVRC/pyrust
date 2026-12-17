@@ -746,10 +746,7 @@ pub(crate) fn post_load_init(
     let months_list = Value::list(MONTHS.iter().map(|&m| Value::string(m)).collect());
     let mut mon2num = PyDict::default();
     for (idx, &m) in MONTHS.iter().enumerate().skip(1) {
-        mon2num.insert(
-            PyKey::Bytes(Rc::new(m.as_bytes().to_vec())),
-            Value::int(idx as i64),
-        );
+        mon2num.insert(PyKey::bytes_from(m.as_bytes()), Value::int(idx as i64));
     }
     module
         .borrow_mut()
@@ -2417,7 +2414,7 @@ pyrust_module! {
             let (typ_str, dat_bytes): (String, Vec<u8>) =
                 if let Some((tag_b, typ_b, dat_b)) = match_tagged(&tagpre, &resp) {
                     let tc = _interp.get_attr(self_val.0, "tagged_commands")?;
-                    let tag_key = PyKey::Bytes(Rc::new(tag_b.to_vec()));
+                    let tag_key = PyKey::bytes_from(tag_b);
                     let exists = tc.as_dict().is_some_and(|d| d.contains_key(&tag_key));
                     if !exists {
                         let r = render_value_repr(_interp, &resp_val)?;
@@ -2613,8 +2610,9 @@ pyrust_module! {
             tag.extend_from_slice(tagnum.to_string().as_bytes());
             _interp.assign_attr(self_val.0.clone(), "tagnum", Value::int(tagnum + 1))?;
             let tc = _interp.get_attr(self_val.0, "tagged_commands")?;
-            tc.dict_insert(PyKey::Bytes(Rc::new(tag.clone())), Value::none())?;
-            Ok(Value::bytes(tag))
+            let tag_val = Value::bytes(tag);
+            tc.dict_insert(PyKey::Bytes(tag_val.clone()), Value::none())?;
+            Ok(tag_val)
         }
 
         fn _quote(#[positional_only] _self: PyValueRef<'_>, arg: PyStr<'_>) -> Result<Value> {

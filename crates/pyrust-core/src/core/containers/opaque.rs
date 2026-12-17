@@ -83,6 +83,15 @@ pub enum Opaque {
     /// An immutable byte string.  Constructed via the `b"..."` literal or
     /// the `bytes(...)` builtin.  Stored behind `Rc` for cheap clones.
     Bytes(Rc<Vec<u8>>),
+    /// Inline storage for short immutable byte strings (`2..=31` bytes, #4206).
+    /// Fits inside the 32-byte payload already sized by `SmallTuple3` so
+    /// `size_of::<Opaque>() == 40` and `size_of::<OpaqueSlot>() == 48` stay
+    /// unchanged while eliminating the `Rc<Vec<u8>>` + `Vec<u8>` heap
+    /// allocations (0 allocations on `POOL_OPAQUE` hit).
+    SmallBytes {
+        len: u8,
+        bytes: [u8; 31],
+    },
     /// A Python `complex` number stored as (real, imag).
     Complex(f64, f64),
     /// Inline storage for a 1-element tuple.  Same rationale as
@@ -286,6 +295,10 @@ impl Clone for Opaque {
             },
             Opaque::Generator(state) => Opaque::Generator(Rc::clone(state)),
             Opaque::Bytes(rc) => Opaque::Bytes(Rc::clone(rc)),
+            Opaque::SmallBytes { len, bytes } => Opaque::SmallBytes {
+                len: *len,
+                bytes: *bytes,
+            },
             Opaque::Complex(re, im) => Opaque::Complex(*re, *im),
             Opaque::SmallTuple1 { items, obj_id } => Opaque::SmallTuple1 {
                 items: [items[0].clone()],

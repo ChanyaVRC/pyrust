@@ -21,7 +21,7 @@ pub(crate) fn acquire_buffer_view(
 ) -> Result<Value> {
     let want_writable = (flags & BUF_WRITABLE) != 0;
     match obj.kind() {
-        ValueKind::Bytes(rc) => {
+        ValueKind::Bytes(_) => {
             if want_writable {
                 return Err(PyError::named(
                     "BufferError",
@@ -29,7 +29,7 @@ pub(crate) fn acquire_buffer_view(
                 ));
             }
             Ok(pyrust_builtins::memoryview::from_bytes(
-                Rc::clone(rc),
+                obj.as_bytes_rc().expect("bytes value"),
                 obj.clone(),
             ))
         }
@@ -115,7 +115,7 @@ pub(crate) fn acquire_buffer_view(
             // 2. Fallback for `bytes` / `bytearray` subclasses backed by `__builtin_data__`.
             if let Some(backing) = builtin_data_backing(obj) {
                 match backing.kind() {
-                    ValueKind::Bytes(rc) => {
+                    ValueKind::Bytes(_) => {
                         if want_writable {
                             return Err(PyError::named(
                                 "BufferError",
@@ -123,7 +123,7 @@ pub(crate) fn acquire_buffer_view(
                             ));
                         }
                         return Ok(pyrust_builtins::memoryview::from_bytes(
-                            Rc::clone(rc),
+                            backing.as_bytes_rc().expect("bytes backing"),
                             obj.clone(),
                         ));
                     }
