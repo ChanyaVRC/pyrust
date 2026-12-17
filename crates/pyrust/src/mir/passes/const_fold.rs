@@ -13,7 +13,10 @@ use crate::value::Value;
 use super::super::ir::{
     BlockId, MirFn, MirOp, eval_mir_binop, eval_mir_unary, infer_mir_types, is_mir_pure_const,
 };
-use super::str_method_fold::{eval_mir_str_method, foldable_str_method_call};
+use super::str_method_fold::{
+    compute_local_bound_vals, eval_mir_str_method, foldable_str_method_call,
+    has_foldable_str_method_call,
+};
 use super::{MirPipelineCtx, compute_rpo};
 
 /// Fold `MirOp::BinOp`, `MirOp::UnaryOp`, pure `str` `CallMethod` calls, and
@@ -68,6 +71,11 @@ fn run_const_fold_rpo(func: &mut MirFn, rpo: &[BlockId]) -> bool {
         Vec::new()
     };
 
+    let local_bound: Vec<bool> = if has_foldable_str_method_call(func) {
+        compute_local_bound_vals(func)
+    } else {
+        Vec::new()
+    };
     let mut known_const: Vec<Option<Value>> = vec![None; nvals];
     let mut direct_const: Vec<bool> = vec![false; nvals];
     let mut changed = false;
@@ -147,11 +155,13 @@ fn run_const_fold_rpo(func: &mut MirFn, rpo: &[BlockId]) -> bool {
                     }
                 }
                 MirOp::SideEffectInsn { insn, uses, defs } => {
-                    if let Some(def) = inst.def
+                    if !local_bound.is_empty()
+                        && let Some(def) = inst.def
                         && defs.len() == 1
                         && defs[0] == def
                         && let Some((method, nargs)) = foldable_str_method_call(insn, names)
                         && uses.len() == 1 + nargs
+                        && uses.iter().all(|u| !local_bound[u.0 as usize])
                         && let Some(obj_val) = &known_const[uses[0].0 as usize]
                         && obj_val.as_str().is_some()
                     {

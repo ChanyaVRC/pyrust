@@ -17,6 +17,7 @@
 //!   compile-time constants.
 
 use crate::bytecode::Insn;
+use crate::mir::ir::{MirFn, MirOp};
 use crate::value::{Value, ValueKind};
 
 /// Maximum output byte length folded at compile time for expanding string
@@ -208,6 +209,70 @@ pub(crate) fn foldable_str_method_call<'a>(
     } else {
         None
     }
+}
+
+/// True if `func` contains at least one `SideEffectInsn` carrying a foldable
+/// `str` `CallMethod`.
+pub(crate) fn has_foldable_str_method_call(func: &MirFn) -> bool {
+    func.blocks.iter().any(|block| {
+        block.instrs.iter().any(|inst| {
+            matches!(
+                &inst.op,
+                MirOp::SideEffectInsn { insn, .. }
+                    if foldable_str_method_call(insn, &func.names).is_some()
+            )
+        })
+    })
+}
+
+/// Compute which SSA `Val`s are bound to a named local (`LoadLocal`,
+/// `StoreLocal`, block parameters, or transitive `Copy`s of them).
+///
+/// Pure `str` method folding skips named-local receivers and arguments (such as
+/// `s = "text"; s.upper()`), preserving CPython 3.12.3's observable
+/// `sys.monitoring` `CALL`/`C_RETURN` events and matching the retired bytecode
+/// `pass_str_method_const_fold`'s temp-only (`dst >= num_locals`) contract.
+pub(crate) fn compute_local_bound_vals(func: &MirFn) -> Vec<bool> {
+    let nvals = func.next_val as usize;
+    let mut local_bound = vec![false; nvals];
+    for block in &func.blocks {
+        for &p in &block.params {
+            if (p.0 as usize) < nvals {
+                local_bound[p.0 as usize] = true;
+            }
+        }
+        for inst in &block.instrs {
+            match &inst.op {
+                MirOp::LoadLocal(_) => {
+                    if let Some(d) = inst.def {
+                        local_bound[d.0 as usize] = true;
+                    }
+                }
+                MirOp::StoreLocal { val, .. } => {
+                    local_bound[val.0 as usize] = true;
+                }
+                _ => {}
+            }
+        }
+    }
+    loop {
+        let mut changed = false;
+        for block in &func.blocks {
+            for inst in &block.instrs {
+                if let (Some(d), MirOp::Copy(src)) = (inst.def, &inst.op)
+                    && local_bound[src.0 as usize]
+                    && !local_bound[d.0 as usize]
+                {
+                    local_bound[d.0 as usize] = true;
+                    changed = true;
+                }
+            }
+        }
+        if !changed {
+            break;
+        }
+    }
+    local_bound
 }
 
 /// Evaluate a known-pure `str` method call on compile-time constant operands.

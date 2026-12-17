@@ -3177,7 +3177,20 @@ fn mir_str_method_const_fold_assert_tuple_and_4kib_cap_4198() {
         );
     }
 
-    // 6. Standalone `mir_const_fold` (without `mir_sccp`) folds pure str
+    // 6. Named-local receiver (`s = 'text'; s.upper()`) must NOT fold so
+    //    `sys.monitoring` `CALL`/`C_RETURN` events match CPython 3.12.3.
+    let local_recv_code = lowered_fn("def f():\n    s = 'text'\n    s.upper()\n    return 'ok'\n");
+    assert_eq!(validate_bytecode_invariants(&local_recv_code), Ok(()));
+    assert!(
+        local_recv_code
+            .insns
+            .iter()
+            .any(|i| matches!(i, Insn::CallMethod { .. })),
+        "str method on named local must remain CallMethod for sys.monitoring parity: {:?}",
+        local_recv_code.insns
+    );
+
+    // 7. Standalone `mir_const_fold` (without `mir_sccp`) folds pure str
     //    methods directly; after `mir_copy_prop` strips window-prep copies, a
     //    second `mir_const_fold` folds `BuildTuple` into `('A', 'B')`.
     let mut mir = lower_source_fn("def f():\n    return ('a'.upper(), 'b'.upper())\n", "f");

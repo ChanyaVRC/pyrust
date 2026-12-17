@@ -17,7 +17,10 @@ use super::super::ir::{
     BlockId, MirFn, MirOp, Terminator, Val, eval_mir_binop, eval_mir_unary, infer_mir_types,
     is_mir_pure_const, mir_const_exact_eq, mir_const_truthy,
 };
-use super::str_method_fold::{eval_mir_str_method, foldable_str_method_call};
+use super::str_method_fold::{
+    compute_local_bound_vals, eval_mir_str_method, foldable_str_method_call,
+    has_foldable_str_method_call,
+};
 use super::{PassChange, prune_unreachable_blocks};
 
 #[derive(Debug, Clone)]
@@ -92,6 +95,11 @@ pub(super) fn run_sccp(func: &mut MirFn) -> PassChange {
     }
 
     let mut lattice: Vec<Lattice> = vec![Lattice::Top; nvals];
+    let local_bound: Vec<bool> = if has_foldable_str_method_call(func) {
+        compute_local_bound_vals(func)
+    } else {
+        Vec::new()
+    };
     let mut block_exec: Vec<bool> = vec![false; nblocks];
     let mut exec_edges: HashSet<(BlockId, BlockId)> = HashSet::new();
     let mut cfg_worklist: Vec<(Option<BlockId>, BlockId)> = vec![(None, func.entry)];
@@ -143,10 +151,12 @@ pub(super) fn run_sccp(func: &mut MirFn) -> PassChange {
                 Lattice::Bottom => Lattice::Bottom,
             },
             MirOp::SideEffectInsn { insn, uses, defs } => {
-                if defs.len() == 1
+                if !local_bound.is_empty()
+                    && defs.len() == 1
                     && inst.def == Some(defs[0])
                     && let Some((method, nargs)) = foldable_str_method_call(insn, &func.names)
                     && uses.len() == 1 + nargs
+                    && uses.iter().all(|u| !local_bound[u.0 as usize])
                 {
                     let mut saw_top = false;
                     let mut saw_bottom = false;
