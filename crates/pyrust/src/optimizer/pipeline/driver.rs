@@ -3,8 +3,7 @@ use std::rc::Rc;
 
 use crate::bytecode::{FnCode, FnProto};
 use crate::optimizer::constant_folding::{
-    pass_binop_const_fusion, pass_cmpjump_fusion, pass_const_branch_elim, pass_dead_code,
-    pass_fold_const_tuple, pass_str_method_const_fold, pass_thread_jumps,
+    pass_cmpjump_fusion, pass_const_branch_elim, pass_dead_code, pass_thread_jumps,
 };
 use crate::optimizer::control_flow::{
     BytecodeCtx, BytecodeStream, EXC_NO_HANDLER, build_exc_table_with_locs,
@@ -21,7 +20,6 @@ use crate::optimizer::propagation::{
     pass_compact_consts, pass_compact_descs, pass_copy_prop_tracked, pass_loop_inversion,
     pass_thread_loop_exit_backedges, pass_trivial_nop,
 };
-use crate::optimizer::register_analysis::pass_const_reg_prop;
 
 pub(super) fn optimize_fn_code(code: FnCode) -> FnCode {
     let mut ctx = BytecodeCtx::new();
@@ -74,8 +72,10 @@ pub(in crate::optimizer) fn optimize_fn_code_with_ctx(
         return out;
     }
     // Re-attach optimized nested prototypes and run the SSA MIR pipeline
-    // (SSA construction -> verify -> 8 SSA passes -> verify -> register bytecode)
-    // before the late-stage bytecode fusion/versioning backend (issue #457).
+    // (SSA construction -> verify -> SSA passes including pure str-method
+    // folding & constant tuple folding -> verify -> register bytecode with
+    // multi-use elided_const) before the late-stage bytecode fusion/versioning
+    // backend (issues #457, #4198).
     let code = crate::mir::optimize_fncode_via_mir(FnCode { fn_protos, ..code });
     let fn_protos = code.fn_protos;
     let num_locals = code.num_locals;
@@ -91,30 +91,6 @@ pub(in crate::optimizer) fn optimize_fn_code_with_ctx(
     stream.insns = pass_thread_jumps(stream.insns);
     ctx.invalidate_cfg();
     stream.debug_assert_aligned();
-    stream.insns = pass_binop_const_fusion(stream.insns, &mut stream.locs, &descs, num_locals, ctx);
-    stream.debug_assert_aligned();
-    ctx.debug_assert_consistent(&stream.insns, "pass_binop_const_fusion");
-    stream.insns = pass_fold_const_tuple(
-        stream.insns,
-        &mut stream.locs,
-        &descs,
-        num_locals,
-        &mut consts,
-        ctx,
-    );
-    stream.debug_assert_aligned();
-    ctx.debug_assert_consistent(&stream.insns, "pass_fold_const_tuple");
-    stream.insns = pass_str_method_const_fold(
-        stream.insns,
-        &mut stream.locs,
-        &descs,
-        &mut consts,
-        &names,
-        num_locals,
-        ctx,
-    );
-    stream.debug_assert_aligned();
-    ctx.debug_assert_consistent(&stream.insns, "pass_str_method_const_fold");
     stream.insns = pass_cmpjump_fusion(stream.insns, &mut stream.locs, &descs, num_locals, ctx);
     stream.debug_assert_aligned();
     ctx.debug_assert_consistent(&stream.insns, "pass_cmpjump_fusion#1");
@@ -129,20 +105,11 @@ pub(in crate::optimizer) fn optimize_fn_code_with_ctx(
     stream.debug_assert_aligned();
     ctx.debug_assert_consistent(&stream.insns, "pass_cmpjump_fusion#2");
     // Run lightweight constant-branch elimination AFTER cmpjump fusion and
-    // not-inversion so `LoadConst + CmpJumpIf*Const` produced by
-    // `pass_str_method_const_fold` + `pass_cmpjump_fusion` (e.g.
-    // `assert "Hi".casefold() == "hi"`) and `LoadConst + JumpIf*` exposed by
-    // `pass_not_invert` both fold away cleanly.
+    // not-inversion so `LoadConst + CmpJumpIf*Const` and `LoadConst + JumpIf*`
+    // exposed by `pass_not_invert` / `pass_cmpjump_fusion` fold away cleanly.
     stream.insns = pass_const_branch_elim(stream.insns, &mut stream.locs, &consts, ctx);
     stream.debug_assert_aligned();
     ctx.debug_assert_consistent(&stream.insns, "pass_const_branch_elim");
-    let pre_const_prop_len = stream.insns.len();
-    stream.insns = pass_const_reg_prop(stream.insns, &mut stream.locs, &descs, num_locals, &consts);
-    if stream.insns.len() != pre_const_prop_len {
-        ctx.invalidate_cfg();
-    }
-    stream.debug_assert_aligned();
-    ctx.debug_assert_consistent(&stream.insns, "pass_const_reg_prop");
     stream.insns = pass_concat_merge(
         stream.insns,
         &mut stream.locs,
@@ -174,24 +141,11 @@ pub(in crate::optimizer) fn optimize_fn_code_with_ctx(
     stream.insns = pass_dead_code(stream.insns, &mut stream.locs, ctx);
     stream.debug_assert_aligned();
     ctx.debug_assert_consistent(&stream.insns, "pass_dead_code");
-    let pre_dse1_len = stream.insns.len();
+    // Single cascading fixpoint DSE invocation removes multi-hop dead store
+    // chains in one pass (issue #4198).
     stream.insns = pass_dead_store_elim(stream.insns, &mut stream.locs, &descs, num_locals, ctx);
-    let dse1_changed = stream.insns.len() != pre_dse1_len;
     stream.debug_assert_aligned();
     ctx.debug_assert_consistent(&stream.insns, "pass_dead_store_elim#1");
-    // Second run catches argument-prep moves that became dead after the first
-    // pass removed their consuming dead store (store-chain cascade).  When the
-    // first run removed nothing, DSE is already at a fixed point.
-    let dse_at_fixed_point = if dse1_changed {
-        let pre_dse2_len = stream.insns.len();
-        stream.insns =
-            pass_dead_store_elim(stream.insns, &mut stream.locs, &descs, num_locals, ctx);
-        stream.debug_assert_aligned();
-        ctx.debug_assert_consistent(&stream.insns, "pass_dead_store_elim#2");
-        stream.insns.len() == pre_dse2_len
-    } else {
-        true
-    };
     // Keep every module-global synchronization at its original program point.
     // An opcode does not need to be an explicit Call to re-enter Python:
     // BinOp/Cmp/GetAttr/SetItem and protocol dispatch can invoke user dunders
@@ -211,11 +165,11 @@ pub(in crate::optimizer) fn optimize_fn_code_with_ctx(
     stream.insns = cp_insns;
     stream.debug_assert_aligned();
     ctx.debug_assert_consistent(&stream.insns, "pass_copy_prop");
-    if !(dse_at_fixed_point && !cross_jump_changed && !copy_prop_changed) {
+    if cross_jump_changed || copy_prop_changed {
         stream.insns =
             pass_dead_store_elim(stream.insns, &mut stream.locs, &descs, num_locals, ctx);
         stream.debug_assert_aligned();
-        ctx.debug_assert_consistent(&stream.insns, "pass_dead_store_elim#3");
+        ctx.debug_assert_consistent(&stream.insns, "pass_dead_store_elim#2");
     }
     // Close `while True:` loops with a top or bottom `break` test with a single
     // conditional back-edge so they match the inverted-loop shape (#3676).

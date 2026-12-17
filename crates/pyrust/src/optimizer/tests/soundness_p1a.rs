@@ -1,6 +1,6 @@
 use super::*;
 use crate::ast::{BinaryOp, UnaryOp};
-use crate::bytecode::{MakeClassDesc, MatchClassPositionalDesc, MatchExceptStarDesc};
+use crate::bytecode::{MatchClassPositionalDesc, MatchExceptStarDesc};
 use crate::value::Value;
 
 // ── S1: effects.rs (`is_terminator` & `is_control_flow`) ─────────────────────
@@ -518,98 +518,35 @@ fn s5_str_regs_transfer_evicts_all_multi_write_insns() {
     }
 }
 
-// ── S6: constant_folding/tuple_folding.rs ───────────────────────────────────
+// ── S6: constant tuple folding (now in SSA MIR) ─────────────────────────────
 
 #[test]
-fn s6_tuple_fold_keeps_live_element_load_const_forward_and_backedge() {
-    // Forward live read of element temp r3 after BuildTuple(r4, base=2, argc=2).
-    let mut consts = vec![Value::int(10), Value::int(20)];
-    let insns = vec![
-        Insn::LoadConst(2, 0),
-        Insn::LoadConst(3, 1),
-        Insn::BuildTuple(4, 2, 2),
-        Insn::BinOp(5, 4, BinaryOp::Add, 3),
-        Insn::Return(5),
-    ];
-    let out = pass_fold_const_tuple(
-        insns,
-        &mut SourceLocs::empty(),
-        &[],
-        2,
-        &mut consts,
-        &mut BytecodeCtx::new(),
-    );
+fn s6_tuple_fold_keeps_live_element_values_forward_and_backedge() {
+    // When a tuple element is also used elsewhere (local / loop-carried), MIR
+    // constant tuple folding must preserve that live value rather than dropping
+    // its definition.
+    let fwd = optimize(compile_fn(
+        "def f():\n    a = 10\n    b = 20\n    t = (a, b)\n    return t, b\n",
+    ));
+    let f1 = &fwd.fn_protos[0].code;
     assert!(
-        out.iter().any(|i| matches!(i, Insn::LoadConst(3, 1))),
-        "live element LoadConst(r3, 1) must be preserved: {out:?}"
-    );
-    assert!(
-        !out.iter().any(|i| matches!(i, Insn::LoadConst(2, 0))),
-        "dead element LoadConst(r2, 0) may still be dropped: {out:?}"
-    );
-    assert!(
-        out.iter().any(|i| matches!(i, Insn::LoadConst(4, 2))),
-        "BuildTuple should still fold into LoadConst(r4, tuple_idx): {out:?}"
+        f1.consts.iter().any(|v| v.as_int() == Some(20)),
+        "live element 20 must remain available in const pool: {:?}",
+        f1.consts
     );
 
-    // Back-edge live read: r3 is read before the tuple on the next loop iteration.
-    let mut consts2 = vec![Value::int(10), Value::int(20)];
-    let loop_insns = vec![
-        Insn::JumpIfFalse(0, 5),             // [0] -> [6]
-        Insn::BinOp(1, 1, BinaryOp::Add, 3), // [1] reads r3 across back-edge!
-        Insn::LoadConst(2, 0),               // [2]
-        Insn::LoadConst(3, 1),               // [3] live across back-edge
-        Insn::BuildTuple(4, 2, 2),           // [4]
-        Insn::Jump(-6),                      // [5] -> [0]
-        Insn::Return(4),                     // [6]
-    ];
-    let out2 = pass_fold_const_tuple(
-        loop_insns,
-        &mut SourceLocs::empty(),
-        &[],
-        2,
-        &mut consts2,
-        &mut BytecodeCtx::new(),
-    );
+    // Loop-carried element: `b` is read across a loop back-edge alongside tuple
+    // creation; both the loop read and tuple must stay intact.
+    let back = optimize(compile_fn(
+        "def f(n):\n    acc = 0\n    b = 20\n    for _ in range(n):\n        acc += b\n        t = (10, b)\n    return acc, t\n",
+    ));
+    let f2 = &back.fn_protos[0].code;
     assert!(
-        out2.iter().any(|i| matches!(i, Insn::LoadConst(3, 1))),
-        "element LoadConst live across a back-edge must not be deleted: {out2:?}"
-    );
-
-    // Descriptor-backed read (MakeClass reading r3 via meta_reg).
-    let mut consts3 = vec![Value::int(10), Value::int(20)];
-    let mut descs = Vec::new();
-    let d_cls = push_desc(
-        &mut descs,
-        InsnDesc::MakeClass(MakeClassDesc {
-            dst: 5,
-            proto_idx: 0,
-            bases_base: 4,
-            bases_n: 1,
-            name_idx: 0,
-            kwarg_base: 4,
-            kwarg_n: 0,
-            meta_reg: 3,
-        }),
-    );
-    let desc_insns = vec![
-        Insn::LoadConst(2, 0),
-        Insn::LoadConst(3, 1),
-        Insn::BuildTuple(4, 2, 2),
-        Insn::MakeClass(d_cls),
-        Insn::Return(5),
-    ];
-    let out3 = pass_fold_const_tuple(
-        desc_insns,
-        &mut SourceLocs::empty(),
-        &descs,
-        2,
-        &mut consts3,
-        &mut BytecodeCtx::new(),
-    );
-    assert!(
-        out3.iter().any(|i| matches!(i, Insn::LoadConst(3, 1))),
-        "element LoadConst read by descriptor-backed insn must be preserved: {out3:?}"
+        f2.insns
+            .iter()
+            .any(|i| matches!(i, Insn::BuildTuple(_, _, 2))),
+        "tuple referencing loop-carried local `b` must not corrupt or fold away `b`: {:?}",
+        f2.insns
     );
 }
 
@@ -722,80 +659,60 @@ fn s8_dse_keeps_dead_move_from_uninitialized_slot_all_three_branches() {
     );
 }
 
-// ── S9: constant_folding/string_method_folding.rs (4 KiB cap) ───────────────
+// ── S9: MIR str method folding (4 KiB cap) ──────────────────────────────────
 
 #[test]
 fn s9_str_method_fold_caps_expanding_methods_at_4096_bytes() {
-    use pyrust_core::Symbol;
-
-    let run_fold = |recv: &str, method: &str, args: Vec<Value>| -> (Vec<Insn>, Vec<Value>) {
-        let mut consts = vec![Value::string(recv)];
-        let mut insns = vec![Insn::LoadConst(2, 0)];
-        for (idx, arg) in args.into_iter().enumerate() {
-            let c_idx = consts.len() as u16;
-            consts.push(arg);
-            insns.push(Insn::LoadConst(3 + idx as u32, c_idx));
-        }
-        let nargs = (consts.len() - 1) as u8;
-        insns.push(Insn::CallMethod {
-            dst: 10,
-            obj: 2,
-            name_idx: 0,
-            args_base: 3,
-            nargs,
-        });
-        insns.push(Insn::Return(10));
-        let names = vec![Symbol::intern(method)];
-        let out = pass_str_method_const_fold(
-            insns,
-            &mut SourceLocs::empty(),
-            &[],
-            &mut consts,
-            &names,
-            2,
-            &mut BytecodeCtx::new(),
-        );
-        (out, consts)
+    let run_fold = |expr: &str| -> FnCode {
+        let src = format!("def f(cond):\n    if cond:\n        return {expr}\n    return ''\n");
+        let code = optimize(compile_fn(&src));
+        (*code.fn_protos[0].code).clone()
     };
 
     // Huge expanding calls must NOT fold (and must return instantaneously).
-    for (recv, method, args) in [
-        ("a", "zfill", vec![Value::int(1_000_000_000)]),
-        ("a", "center", vec![Value::int(1_000_000_000)]),
-        ("a", "ljust", vec![Value::int(1_000_000_000)]),
-        ("a", "rjust", vec![Value::int(1_000_000_000)]),
-        ("\t", "expandtabs", vec![Value::int(1_000_000_000)]),
+    for (label, expr) in [
+        ("zfill(10**9)", "'a'.zfill(10**9)"),
+        ("center(10**9)", "'a'.center(10**9)"),
+        ("ljust(10**9)", "'a'.ljust(10**9)"),
+        ("rjust(10**9)", "'a'.rjust(10**9)"),
+        ("expandtabs(10**9)", "'\\t'.expandtabs(10**9)"),
         (
-            "a".repeat(100).as_str(),
-            "replace",
-            vec![Value::string("a"), Value::string("b".repeat(100))],
+            "replace(100x100)",
+            &format!("'{}'.replace('a', '{}')", "a".repeat(100), "b".repeat(100)),
         ),
         // 4 KiB + 1 byte boundary must NOT fold.
-        ("a", "zfill", vec![Value::int(4097)]),
-        ("\t", "expandtabs", vec![Value::int(4097)]),
+        ("zfill(4097)", "'a'.zfill(4097)"),
+        ("expandtabs(4097)", "'\\t'.expandtabs(4097)"),
     ] {
-        let initial_consts = 1 + args.len();
-        let (out, consts) = run_fold(recv, method, args);
+        let f = run_fold(expr);
         assert!(
-            out.iter().any(|i| matches!(i, Insn::CallMethod { .. })),
-            "oversized str.{method} must not be constant-folded"
+            f.insns.iter().any(|i| matches!(i, Insn::CallMethod { .. })),
+            "oversized str.{label} must not be constant-folded: {:?}",
+            f.insns
         );
-        assert_eq!(
-            consts.len(),
-            initial_consts,
-            "oversized str.{method} must not allocate a constant-pool entry"
+        assert!(
+            f.consts
+                .iter()
+                .all(|v| v.as_str().is_none_or(|s| s.len() <= 4096)),
+            "oversized str.{label} must not allocate a >4096-byte constant-pool entry"
         );
     }
 
-    // Exact 4096-byte boundary DOES still fold cleanly.
-    let (out_ok, consts_ok) = run_fold("a", "zfill", vec![Value::int(4096)]);
+    // Exact 4096-byte boundary DOES still fold cleanly in MIR.
+    let f_ok = run_fold("'a'.zfill(4096)");
     assert!(
-        !out_ok.iter().any(|i| matches!(i, Insn::CallMethod { .. })),
-        "4096-byte zfill should still fold"
+        !f_ok
+            .insns
+            .iter()
+            .any(|i| matches!(i, Insn::CallMethod { .. })),
+        "4096-byte zfill should still fold: {:?}",
+        f_ok.insns
     );
-    assert_eq!(
-        consts_ok.last().and_then(|v| v.as_str()).map(str::len),
-        Some(4096)
+    assert!(
+        f_ok.consts
+            .iter()
+            .any(|v| v.as_str().is_some_and(|s| s.len() == 4096)),
+        "expected 4096-byte folded string in const pool"
     );
 
     // End-to-end compile of untaken huge branch must not fold a huge string.

@@ -96,19 +96,17 @@ fn p2c_s10_pre_compensation_preserves_all_binop_carets_and_block_lines() {
 }
 
 #[test]
-fn p2c_binop_const_and_cmpjump_fusion_preserve_binop_caret_and_line() {
+fn p2c_cmpjump_fusion_preserves_binop_const_caret_and_line() {
     let cmp_col = (5, 7, 5, 13);
     let insns = vec![
-        Insn::LoadConst(2, 0),
-        Insn::BinOp(3, 0, BinaryOp::Lt, 2),
+        Insn::BinOpConst(3, 0, BinaryOp::Lt, 0, false),
         Insn::JumpIfFalse(3, 1),
         Insn::Return(0),
         Insn::ReturnNone,
     ];
     let mut locs = SourceLocs {
-        linenos: vec![5, 5, 6, 7, 8],
+        linenos: vec![5, 6, 7, 8],
         cols: vec![
-            (5, 12, 5, 13),
             cmp_col,
             EMPTY_CARET_SPAN,
             EMPTY_CARET_SPAN,
@@ -116,16 +114,7 @@ fn p2c_binop_const_and_cmpjump_fusion_preserve_binop_caret_and_line() {
         ],
     };
 
-    let out = pass_binop_const_fusion(insns, &mut locs, &[], 2, &mut BytecodeCtx::new());
-    assert_eq!(out.len(), 4);
-    assert!(matches!(
-        out[0],
-        Insn::BinOpConst(3, 0, BinaryOp::Lt, 0, false)
-    ));
-    assert_eq!(locs.linenos, vec![5, 6, 7, 8]);
-    assert_eq!(locs.cols[0], cmp_col);
-
-    let out = pass_cmpjump_fusion(out, &mut locs, &[], 2, &mut BytecodeCtx::new());
+    let out = pass_cmpjump_fusion(insns, &mut locs, &[], 2, &mut BytecodeCtx::new());
     assert_eq!(out.len(), 3);
     assert!(matches!(
         out[0],

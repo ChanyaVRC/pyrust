@@ -18,6 +18,7 @@ pub mod cse;
 pub mod dce;
 pub mod reassociate;
 pub mod sccp;
+pub(crate) mod str_method_fold;
 
 pub use algebraic::mir_algebraic_simplify;
 pub use branch_elim::mir_const_branch_elim;
@@ -338,6 +339,21 @@ pub fn run_mir_passes_with_ctx(func: &mut MirFn, ctx: &mut MirPipelineCtx) {
 
     // 13. DCE #2 (only if CopyProp #4 mutated IR or DCE #1 hit its round cap)
     if cp4_changed || !dce1_converged {
+        dce::run_dce(func, ctx);
+    }
+
+    // 14. Post-DCE constant tuple cleanup: dead block parameters or dead copies
+    //     removed by DCE can drop element `use_count` to 1, exposing literal
+    //     `BuildTuple`s that were blocked during ConstFold #1/#2. Only scan
+    //     when a `BuildTuple` actually survives DCE.
+    let has_build_tuple = func.blocks.iter().any(|block| {
+        block
+            .instrs
+            .iter()
+            .any(|inst| matches!(inst.op, super::ir::MirOp::BuildTuple(_)))
+    });
+    if has_build_tuple && const_fold::run_const_fold_with_ctx(func, ctx) {
+        ctx.invalidate_values();
         dce::run_dce(func, ctx);
     }
 }

@@ -19,6 +19,7 @@ pub fn is_mir_pure_const(val: &Value) -> bool {
             | ValueKind::Bytes(_)
             | ValueKind::Bool(_)
             | ValueKind::None
+            | ValueKind::Ellipsis
             | ValueKind::Tuple(_)
     )
 }
@@ -37,6 +38,7 @@ pub fn mir_const_exact_eq(a: &Value, b: &Value) -> bool {
         (ValueKind::Bytes(x), ValueKind::Bytes(y)) => x == y,
         (ValueKind::Bool(x), ValueKind::Bool(y)) => x == y,
         (ValueKind::None, ValueKind::None) => true,
+        (ValueKind::Ellipsis, ValueKind::Ellipsis) => true,
         (ValueKind::Tuple(xs), ValueKind::Tuple(ys)) => {
             xs.len() == ys.len()
                 && xs
@@ -61,6 +63,7 @@ pub fn mir_const_truthy(val: &Value) -> Option<bool> {
         ValueKind::Str(s) => !s.is_empty(),
         ValueKind::Bytes(b) => !b.is_empty(),
         ValueKind::None => false,
+        ValueKind::Ellipsis => true,
         ValueKind::Tuple(t) => !t.is_empty(),
         _ => return None,
     })

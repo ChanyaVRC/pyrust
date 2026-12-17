@@ -47,8 +47,8 @@ fn eval_const_cmp(lv: &Value, op: crate::ast::BinaryOp, rv: &Value) -> Option<bo
 /// - `LoadConst(r, c) + JumpIfFalse(r, k)` → keep LoadConst; replace with `Jump(k)` if falsy, `Jump(0)` if truthy
 /// - `LoadConst(r, c) + JumpIfTrue(r, k)` → keep LoadConst; replace with `Jump(k)` if truthy, `Jump(0)` if falsy
 /// - `LoadConst(r, c) + CmpJumpIfFalseConst(r, op, c2, k)` → `Jump(...)` when the comparison
-///   can be evaluated at compile time (e.g. after `pass_str_method_const_fold` produces
-///   a known-constant lhs for an assert like `assert "Hi".casefold() == "hi"`).
+///   can be evaluated at compile time (e.g. after `pass_cmpjump_fusion` or `pass_not_invert`
+///   exposes a constant branch).
 ///
 /// The unconditional jumps are then cleaned up by `pass_dead_code` (removes
 /// unreachable instructions) and `pass_trivial_nop` (removes `Jump(0)`).

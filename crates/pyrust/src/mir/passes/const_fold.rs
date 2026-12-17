@@ -6,15 +6,21 @@
 //! `pyrust_core::NumericOps` via [`eval_mir_binop`] / [`eval_mir_unary`],
 //! preserving exact `i64` -> `BigInt` overflow promotion (`#421`).
 
+use smallvec::SmallVec;
+
 use crate::value::Value;
 
 use super::super::ir::{
     BlockId, MirFn, MirOp, eval_mir_binop, eval_mir_unary, infer_mir_types, is_mir_pure_const,
 };
+use super::str_method_fold::{
+    compute_local_bound_vals, eval_mir_str_method, foldable_str_method_call,
+    has_foldable_str_method_call,
+};
 use super::{MirPipelineCtx, compute_rpo};
 
-/// Fold `MirOp::BinOp`, `MirOp::UnaryOp`, and constant `MirOp::BuildTuple`
-/// whose SSA operands are defined by `MirOp::Const`.
+/// Fold `MirOp::BinOp`, `MirOp::UnaryOp`, pure `str` `CallMethod` calls, and
+/// constant `MirOp::BuildTuple` whose SSA operands are defined by `MirOp::Const`.
 #[allow(dead_code)]
 pub fn mir_const_fold(func: &mut MirFn) {
     if func.blocks.is_empty() || func.next_val == 0 {
@@ -65,14 +71,22 @@ fn run_const_fold_rpo(func: &mut MirFn, rpo: &[BlockId]) -> bool {
         Vec::new()
     };
 
+    let local_bound: Vec<bool> = if has_foldable_str_method_call(func) {
+        compute_local_bound_vals(func)
+    } else {
+        Vec::new()
+    };
     let mut known_const: Vec<Option<Value>> = vec![None; nvals];
     let mut direct_const: Vec<bool> = vec![false; nvals];
     let mut changed = false;
 
     // Seed with existing `MirOp::Const` definitions in RPO order so chains like
-    // `(1 + 2) * (3 + 4)` fold completely in a single linear pass.
+    // `(1 + 2) * (3 + 4)` or `("a".upper(), "b".upper())` fold completely in a
+    // single linear pass.
+    let names = &func.names;
+    let blocks = &mut func.blocks;
     for &bb in rpo {
-        let block = &mut func.blocks[bb.0 as usize];
+        let block = &mut blocks[bb.0 as usize];
         for inst in &mut block.instrs {
             match &inst.op {
                 MirOp::Const(v) if is_mir_pure_const(v) => {
@@ -138,6 +152,38 @@ fn run_const_fold_rpo(func: &mut MirFn, rpo: &[BlockId]) -> bool {
                         known_const[def.0 as usize] = Some(tuple_val);
                         direct_const[def.0 as usize] = true;
                         changed = true;
+                    }
+                }
+                MirOp::SideEffectInsn { insn, uses, defs } => {
+                    if !local_bound.is_empty()
+                        && let Some(def) = inst.def
+                        && defs.len() == 1
+                        && defs[0] == def
+                        && let Some((method, nargs)) = foldable_str_method_call(insn, names)
+                        && uses.len() == 1 + nargs
+                        && uses.iter().all(|u| !local_bound[u.0 as usize])
+                        && let Some(obj_val) = &known_const[uses[0].0 as usize]
+                        && obj_val.as_str().is_some()
+                    {
+                        let mut arg_vals: SmallVec<[Value; 4]> = SmallVec::with_capacity(nargs);
+                        let mut all_const = true;
+                        for u in &uses[1..] {
+                            if let Some(av) = &known_const[u.0 as usize] {
+                                arg_vals.push(av.clone());
+                            } else {
+                                all_const = false;
+                                break;
+                            }
+                        }
+                        if all_const
+                            && let Some(folded) = eval_mir_str_method(method, obj_val, &arg_vals)
+                            && is_mir_pure_const(&folded)
+                        {
+                            inst.op = MirOp::Const(folded.clone());
+                            known_const[def.0 as usize] = Some(folded);
+                            direct_const[def.0 as usize] = true;
+                            changed = true;
+                        }
                     }
                 }
                 _ => {}
