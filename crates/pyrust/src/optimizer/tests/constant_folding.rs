@@ -1,302 +1,67 @@
 use super::*;
 
 #[test]
-fn binop_const_fusion_skips_binop_that_is_jump_target() {
-    use crate::ast::BinaryOp;
-    // Ternary-as-right-operand shape (issue #2565):
-    //   0 JumpIfFalse(0, 2)        a falsy → jump to the else LoadConst (idx 3)
-    //   1 LoadConst(2, 0)          then: t = const#0
-    //   2 Jump(1)                  jump past the else load, onto the BinOp (idx 4)
-    //   3 LoadConst(2, 1)          else: t = const#1   ← jump target of insn 0
-    //   4 BinOp(1, 0, Add, 2)      ← jump target of insn 2 (the then-branch)
-    //   5 Return(1)
-    // The else-branch LoadConst (idx 3) is adjacent to the BinOp, but the BinOp
-    // is a jump target reached by the then-branch without executing that load.
-    // Fusing would make the then-branch use the else constant, so it must be
-    // skipped.
-    let insns = vec![
-        Insn::JumpIfFalse(0, 2),
-        Insn::LoadConst(2, 0),
-        Insn::Jump(1),
-        Insn::LoadConst(2, 1),
-        Insn::BinOp(1, 0, BinaryOp::Add, 2),
-        Insn::Return(1),
-    ];
-    let out = pass_binop_const_fusion(
-        insns.clone(),
-        &mut SourceLocs::empty(),
-        &[],
-        1,
-        &mut BytecodeCtx::new(),
-    );
-    assert_eq!(out, insns, "must not fuse a BinOp that is a jump target");
-}
-
-#[test]
-fn binop_const_fusion_fuses_loadconst_binop() {
-    use crate::ast::BinaryOp;
-    // LoadConst(r=5, c=0)  BinOp(dst=1, lhs=0, Add, r=5)  where num_locals=2
-    // r=5 >= num_locals=2, r != dst  → fuse to BinOpConst(1, 0, Add, 0), drop LoadConst
-    let insns = vec![
-        Insn::LoadConst(5, 0), // temp reg 5, const index 0
-        Insn::BinOp(1, 0, BinaryOp::Add, 5),
-        Insn::Return(1),
-    ];
-    let out = pass_binop_const_fusion(
-        insns,
-        &mut SourceLocs::empty(),
-        &[],
-        2,
-        &mut BytecodeCtx::new(),
-    );
-    assert_eq!(out.len(), 2, "LoadConst should be removed");
+fn binop_const_fusion_skips_ternary_rhs_merge() {
+    // Ternary-as-right-operand shape (issue #2565): `a + (10 if a else 20)`.
+    // The rhs is a conditional merge of two constants, so the Add must stay a
+    // dynamic `BinOp` rather than folding to one arm's `BinOpConst`.
+    let code = optimize(compile_fn("def f(a):\n    return a + (10 if a else 20)\n"));
+    let insns = &code.fn_protos[0].code.insns;
     assert!(
-        matches!(out[0], Insn::BinOpConst(1, 0, BinaryOp::Add, 0, ..)),
-        "BinOp should become BinOpConst"
+        insns
+            .iter()
+            .any(|i| matches!(i, Insn::BinOp(_, _, BinaryOp::Add, _))),
+        "ternary rhs merge must remain dynamic BinOp, got: {insns:?}"
+    );
+    assert!(
+        !insns
+            .iter()
+            .any(|i| matches!(i, Insn::BinOpConst(_, _, BinaryOp::Add, _, _))),
+        "must not fuse one ternary arm's constant into Add: {insns:?}"
     );
 }
 
 #[test]
-fn binop_const_fusion_fires_for_reused_scratch_in_loop_body() {
-    use crate::ast::BinaryOp;
-    // The "reused scratch register" shape that dominates loop bodies: temp
-    // reg 3 is LoadConst-ed afresh for each operand, and the loop ends in a
-    // back-edge.  The first LoadConst(3)+BinOp(_, _, Mul, 3) pair must fuse
-    // because reg 3 is overwritten by the next LoadConst before being read
-    // (its value is dead), even though `last_read[3]` is the second BinOp and
-    // a back-edge follows.  num_locals = 2.
-    let insns = vec![
-        Insn::LoadConst(3, 0),                      // t = 2     (scratch)
-        Insn::BinOp(2, 1, BinaryOp::Mul, 3),        // r2 = i * t   ← fuse
-        Insn::LoadConst(3, 1),                      // t = 1     (overwrites reg 3)
-        Insn::BinOp(2, 2, BinaryOp::Sub, 3),        // r2 = r2 - t
-        Insn::BinOpInPlace(0, 0, BinaryOp::Add, 2), // s += r2
-        Insn::Jump(-6),                             // loop back-edge
-    ];
-    let out = pass_binop_const_fusion(
-        insns,
-        &mut SourceLocs::empty(),
-        &[],
-        2,
-        &mut BytecodeCtx::new(),
-    );
+fn binop_const_fusion_fires_for_loop_body_constants_and_bound() {
+    // Issue #2889: `while i < N: if i % 2 == 0: ...` — MIR lowering emits
+    // `BinOpConst` / `CmpJump*Const` directly for both the loop bound and body
+    // operand constants so loop inversion / int-loop versioning see the loop.
+    let code = optimize(compile_fn(
+        "def f(n):\n    i = 0\n    s = 0\n    while i < 100:\n        if i % 2 == 0:\n            s += i * 2 - 1\n        i += 1\n    return s\n",
+    ));
+    let insns = &code.fn_protos[0].code.insns;
     assert!(
-        matches!(out[0], Insn::BinOpConst(2, 1, BinaryOp::Mul, 0, false)),
-        "first pair fused despite the back-edge (scratch overwritten before \
-             read): {:?}",
-        out[0]
-    );
-    // The whole LoadConst is removed, so the stream shrinks by at least one.
-    assert!(
-        out.len() < 6,
-        "at least one LoadConst removed: len {}",
-        out.len()
+        insns.iter().any(|i| matches!(
+            i,
+            Insn::BinOpConst(_, _, BinaryOp::Mod, _, false)
+                | Insn::CmpJumpIfFalseConst(..)
+                | Insn::CmpJumpIfTrueConst(..)
+        )),
+        "expected constant-RHS binops / comparisons in loop to lower via MIR: {insns:?}"
     );
 }
 
 #[test]
-fn binop_const_fusion_skips_reused_scratch_when_value_is_live() {
-    use crate::ast::BinaryOp;
-    // Same shape but reg 3 is READ again (by the second BinOp) before being
-    // overwritten, so its value is live and the first pair must NOT fuse.
-    let insns = vec![
-        Insn::LoadConst(3, 0),
-        Insn::BinOp(2, 1, BinaryOp::Mul, 3), // reads reg 3
-        Insn::BinOp(4, 2, BinaryOp::Sub, 3), // reads reg 3 again → still live
-        Insn::Jump(-4),
-    ];
-    let out = pass_binop_const_fusion(
-        insns,
-        &mut SourceLocs::empty(),
-        &[],
-        2,
-        &mut BytecodeCtx::new(),
-    );
+fn binop_const_fusion_preserves_multi_use_and_local_constants() {
+    // Multi-use constant `c = 5; return (n * c) - c`: MIR `elided_const`
+    // handles multi-use RHS constants cleanly without losing the constant.
+    let code = optimize(compile_fn("def f(n):\n    c = 5\n    return (n * c) - c\n"));
+    let insns = &code.fn_protos[0].code.insns;
     assert!(
-        matches!(out[0], Insn::LoadConst(3, 0)),
-        "no fusion while reg 3 is still live: {:?}",
-        out[0]
-    );
-}
-
-#[test]
-fn binop_const_fusion_fires_for_loop_bound_reloaded_each_iteration() {
-    use crate::ast::BinaryOp;
-    // Issue #2889: the `while i < N: if i % 2 == 0: …` shape.  Scratch reg 3
-    // holds the bound at the loop header and is then reloaded with each of the
-    // body's operand constants, so `last_read[3]` points past every candidate
-    // and `scratch_dead_after` runs into the header's conditional jump.  Both
-    // approximations veto fusion, yet reg 3 is block-local — every read is fed
-    // by the write immediately before it — so no path can observe a stale
-    // value and every pair is safe to fold.  num_locals = 2.
-    let insns = vec![
-        Insn::LoadConst(3, 0),                        // 0: t = N  ← back-edge target
-        Insn::BinOp(2, 0, BinaryOp::Lt, 3),           // 1: r2 = i < t   ← fuse
-        Insn::JumpIfFalse(2, 6),                      // 2: exit
-        Insn::LoadConst(3, 1),                        // 3: t = 2
-        Insn::BinOp(2, 0, BinaryOp::Mod, 3),          // 4: r2 = i % t   ← fuse
-        Insn::LoadConst(3, 2),                        // 5: t = 0
-        Insn::BinOp(2, 2, BinaryOp::Eq, 3),           // 6: r2 = r2 == t ← fuse
-        Insn::JumpIfFalse(2, 1),                      // 7: skip
-        Insn::BinOpImm(0, 0, BinaryOp::Add, 1, true), // 8: i += 1
-        Insn::Jump(-10),                              // 9: back-edge to 0
-        Insn::Return(0),                              // 10
-    ];
-    let out = pass_binop_const_fusion(
-        insns,
-        &mut SourceLocs::empty(),
-        &[],
-        2,
-        &mut BytecodeCtx::new(),
-    );
-
-    assert!(
-        !out.iter().any(|insn| matches!(insn, Insn::LoadConst(3, _))),
-        "every reloaded scratch constant folds into its consumer: {out:?}"
-    );
-    assert!(
-        matches!(out[0], Insn::BinOpConst(2, 0, BinaryOp::Lt, 0, false)),
-        "the loop bound must fuse so the back-edge lands on the comparison: {:?}",
-        out[0]
-    );
-    // The back-edge is retargeted onto the surviving comparison, which is what
-    // lets loop inversion and int-loop versioning recognise the loop.
-    assert!(
-        matches!(out[6], Insn::Jump(-7)),
-        "back-edge must target the fused header: {:?}",
-        out[6]
-    );
-}
-
-#[test]
-fn binop_const_fusion_skips_scratch_that_crosses_a_jump_target() {
-    use crate::ast::BinaryOp;
-    // Reg 3 is loaded once before a loop and read inside it, so its value has
-    // to survive the back-edge into the next iteration.  The read at index 3 is
-    // reached from the jump target at index 1 without re-executing the load, so
-    // reg 3 is not block-local and the pair must not fuse.
-    let insns = vec![
-        Insn::LoadConst(3, 0),               // 0: t = 2
-        Insn::BinOp(2, 0, BinaryOp::Lt, 3),  // 1: ← jump target
-        Insn::JumpIfFalse(2, 2),             // 2: exit
-        Insn::BinOp(4, 0, BinaryOp::Add, 3), // 3: reads t again
-        Insn::Jump(-4),                      // 4: back-edge to 1
-        Insn::Return(0),                     // 5
-    ];
-    let out = pass_binop_const_fusion(
-        insns.clone(),
-        &mut SourceLocs::empty(),
-        &[],
-        2,
-        &mut BytecodeCtx::new(),
-    );
-    assert_eq!(
-        out, insns,
-        "a scratch value that crosses a control-flow edge must not fuse"
-    );
-}
-
-#[test]
-fn binop_const_fusion_handles_wide_temp_indices_past_inline_bitset_and_slot_limits() {
-    use crate::ast::BinaryOp;
-    // Exercise both heap-spill paths of `load_const_dead_after_use` and
-    // `pass_binop_const_fusion` (issue #2905): temp offset > 256 spills
-    // `TempBitset` past its 256-bit inline array and spills `TempSlotBuf` /
-    // `last_read_inline` past 64 slots.  Reg 302 (offset 300 from num_locals=2)
-    // is reloaded as a block-local loop scratch and must fuse; reg 305 (offset
-    // 303) crosses the back-edge target and must NOT fuse.
-    let num_locals = 2u32;
-    let local_scratch = 302u32;
-    let escaping_scratch = 305u32;
-    let insns = vec![
-        Insn::LoadConst(escaping_scratch, 3), // 0: loaded before loop
-        Insn::LoadConst(local_scratch, 0),    // 1: ← back-edge target; block-local
-        Insn::BinOp(2, 0, BinaryOp::Lt, local_scratch), // 2: fuse
-        Insn::JumpIfFalse(2, 6),              // 3: exit
-        Insn::LoadConst(local_scratch, 1),    // 4: reload block-local scratch
-        Insn::BinOp(2, 0, BinaryOp::Mod, local_scratch), // 5: fuse
-        Insn::BinOp(4, 2, BinaryOp::Add, escaping_scratch), // 6: reads escaping_scratch across back-edge
-        Insn::BinOpImm(0, 0, BinaryOp::Add, 1, true),       // 7: i += 1
-        Insn::Jump(-8),                                     // 8: back-edge to 1
-        Insn::Return(0),                                    // 9
-    ];
-    let out = pass_binop_const_fusion(
-        insns,
-        &mut SourceLocs::empty(),
-        &[],
-        num_locals,
-        &mut BytecodeCtx::new(),
-    );
-    assert!(
-        !out.iter()
-            .any(|insn| matches!(insn, Insn::LoadConst(r, _) if *r == local_scratch)),
-        "wide block-local scratch temp must still fuse: {out:?}"
-    );
-    assert!(
-        out.iter()
-            .any(|insn| matches!(insn, Insn::LoadConst(r, 3) if *r == escaping_scratch)),
-        "wide escaping scratch temp crossing back-edge must NOT fuse: {out:?}"
-    );
-    assert!(
-        out.iter()
-            .any(|insn| matches!(insn, Insn::BinOpConst(2, 0, BinaryOp::Lt, 0, false))),
-        "loop bound with wide temp index must fuse into BinOpConst: {out:?}"
-    );
-}
-
-#[test]
-fn binop_const_fusion_skips_when_reg_is_local() {
-    use crate::ast::BinaryOp;
-    // r=1 < num_locals=3  → must NOT fuse (register could be a local variable)
-    let insns = vec![
-        Insn::LoadConst(1, 0),
-        Insn::BinOp(2, 0, BinaryOp::Add, 1),
-        Insn::Return(2),
-    ];
-    let out = pass_binop_const_fusion(
-        insns,
-        &mut SourceLocs::empty(),
-        &[],
-        3,
-        &mut BytecodeCtx::new(),
-    );
-    assert_eq!(out.len(), 3, "no fusion when reg is a local");
-    assert!(matches!(out[0], Insn::LoadConst(1, 0)));
-}
-
-#[test]
-fn binop_const_fusion_skips_when_dst_equals_reg() {
-    use crate::ast::BinaryOp;
-    // dst == lc_reg: the result overwrites lc_reg, so lc_reg is not live after
-    // the BinOp — fusion is safe and should happen.
-    let insns = vec![
-        Insn::LoadConst(5, 0),
-        Insn::BinOp(5, 0, BinaryOp::Add, 5), // dst == rhs == lc_reg
-        Insn::Return(5),
-    ];
-    let out = pass_binop_const_fusion(
-        insns,
-        &mut SourceLocs::empty(),
-        &[],
-        2,
-        &mut BytecodeCtx::new(),
-    );
-    assert_eq!(
-        out.len(),
-        2,
-        "fusion is safe when dst == lc_reg (result overwrites it)"
-    );
-    assert!(
-        matches!(out[0], Insn::BinOpConst(5, 0, BinaryOp::Add, 0, ..)),
-        "should fuse to BinOpConst"
+        insns
+            .iter()
+            .any(|i| matches!(i, Insn::BinOpConst(_, _, BinaryOp::Mul, _, false)))
+            && insns
+                .iter()
+                .any(|i| matches!(i, Insn::BinOpConst(_, _, BinaryOp::Sub, _, false))),
+        "expected MIR multi-use elided_const to emit BinOpConst for both uses: {insns:?}"
     );
 }
 
 #[test]
 fn binop_const_fusion_on_compiled_code() {
     // Use a function argument so the lhs is not a compile-time constant.
-    // pass_binop_const_fusion should still fuse LoadConst(r,5)+BinOp(dst,n,Add,r)
-    // → BinOpConst(dst,n,Add,5), which pass_const_fold cannot fold further.
+    // MIR lowering emits `BinOpConst(dst, n, Add, 5)` directly.
     let code = compile_fn("def f(n):\n    return n + 5\n");
     let optimized = optimize(code);
     let has_binopconst = optimized.fn_protos[0]
@@ -306,56 +71,30 @@ fn binop_const_fusion_on_compiled_code() {
         .any(|i| matches!(i, Insn::BinOpConst(..)));
     assert!(
         has_binopconst,
-        "optimizer should fuse LoadConst+BinOp into BinOpConst for n+5"
+        "optimizer should lower n + 5 to BinOpConst via MIR"
     );
 }
 
 #[test]
-fn binop_const_fusion_commutative_lhs_const() {
-    use crate::ast::BinaryOp;
-    // LoadConst(r=5, c=0)  BinOp(dst=1, lhs=5, Add, rhs=0)  — const on LEFT
-    // Even though Add is commutative, swapping would break __radd__ dispatch,
-    // so the optimization must be skipped and all 3 instructions kept.
-    let insns = vec![
-        Insn::LoadConst(5, 0),
-        Insn::BinOp(1, 5, BinaryOp::Add, 0),
-        Insn::Return(1),
-    ];
-    let out = pass_binop_const_fusion(
-        insns,
-        &mut SourceLocs::empty(),
-        &[],
-        2,
-        &mut BytecodeCtx::new(),
-    );
-    assert_eq!(
-        out.len(),
-        3,
-        "const-lhs Add should NOT be fused (would break __radd__ dispatch)"
-    );
-}
-
-#[test]
-fn binop_const_fusion_does_not_commute_non_commutative() {
-    use crate::ast::BinaryOp;
-    // Sub is not commutative — should not fuse when const is on left
-    let insns = vec![
-        Insn::LoadConst(5, 0),
-        Insn::BinOp(1, 5, BinaryOp::Sub, 0),
-        Insn::Return(1),
-    ];
-    let out = pass_binop_const_fusion(
-        insns,
-        &mut SourceLocs::empty(),
-        &[],
-        2,
-        &mut BytecodeCtx::new(),
-    );
-    assert_eq!(
-        out.len(),
-        3,
-        "non-commutative op with const-lhs should not fuse"
-    );
+fn binop_const_fusion_preserves_const_lhs_operand_order() {
+    // `5 + x` and `5 - x` have the constant on the LHS. Swapping operands
+    // would break reflected dunder dispatch (`__radd__` / `__rsub__`), so both
+    // must keep `BinOp` rather than flipping into `BinOpConst`.
+    for src in [
+        "def f(x):\n    return 5 + x\n",
+        "def f(x):\n    return 5 - x\n",
+    ] {
+        let optimized = optimize(compile_fn(src));
+        let insns = &optimized.fn_protos[0].code.insns;
+        assert!(
+            !insns.iter().any(|i| matches!(i, Insn::BinOpConst(..))),
+            "const-LHS binop must not swap into BinOpConst for `{src}`: {insns:?}"
+        );
+        assert!(
+            insns.iter().any(|i| matches!(i, Insn::BinOp(..))),
+            "const-LHS binop must remain BinOp for `{src}`: {insns:?}"
+        );
+    }
 }
 
 // ── Unary constant folding (end-to-end via MIR + optimizer pipeline) ──────
@@ -659,37 +398,15 @@ fn const_fold_fully_constant_associative_chain() {
 
 #[test]
 fn const_tuple_fold_keeps_ternary_merge_build() {
-    use crate::value::Value;
-
-    // A one-element tuple around a ternary has a shared BuildTuple.  The then
-    // arm reaches [4] directly, while only the else arm executes the adjacent
-    // LoadConst at [3].  Folding [3..=4] into `(20,)` would corrupt the then
-    // path's `(10,)`.
-    let mut consts = vec![Value::int(10), Value::int(20)];
-    let insns = vec![
-        Insn::JumpIfFalse(0, 2),
-        Insn::LoadConst(1, 0),
-        Insn::Jump(1),
-        Insn::LoadConst(1, 1),
-        Insn::BuildTuple(2, 1, 1),
-        Insn::Return(2),
-    ];
-
-    let out = pass_fold_const_tuple(
-        insns,
-        &mut SourceLocs::empty(),
-        &[],
-        1,
-        &mut consts,
-        &mut BytecodeCtx::new(),
-    );
+    // A one-element tuple around a ternary `(10 if cond else 20,)` must keep a
+    // runtime `BuildTuple` so the then-arm returns `(10,)` rather than `(20,)`.
+    let code = optimize(compile_fn(
+        "def f(cond):\n    return (10 if cond else 20,)\n",
+    ));
+    let insns = &code.fn_protos[0].code.insns;
     assert!(
-        matches!(out[3], Insn::LoadConst(1, 1)),
-        "the else-arm constant must remain path-local"
-    );
-    assert!(
-        matches!(out[4], Insn::BuildTuple(2, 1, 1)),
-        "a shared BuildTuple must not be replaced from one predecessor"
+        insns.iter().any(|i| matches!(i, Insn::BuildTuple(_, _, 1))),
+        "a shared BuildTuple around a ternary must not fold into one arm's constant: {insns:?}"
     );
 }
 

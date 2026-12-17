@@ -1,12 +1,14 @@
 // ─── Register liveness helpers ────────────────────────────────────────────────
 
-use super::reads::{for_each_read, insn_reads_reg};
+use super::reads::insn_reads_reg;
 use super::writes::for_each_write;
 #[cfg(test)]
 use super::writes::insn_writes_reg;
 use crate::bytecode::{Insn, InsnDesc};
 use crate::optimizer::control_flow::insn_jump_off;
-use crate::optimizer::effects::{insn_may_raise, is_control_flow, is_terminator};
+#[cfg(test)]
+use crate::optimizer::effects::is_control_flow;
+use crate::optimizer::effects::{insn_may_raise, is_terminator};
 
 /// Returns `true` if `insn` is a backward branch (offset `< 0`), i.e. a loop
 /// back-edge.
@@ -32,6 +34,7 @@ pub(in crate::optimizer) fn slice_has_back_edge(insns: &[Insn]) -> bool {
 /// only reason within a straight-line run.  Scans a tiny fixed window — a
 /// scratch temp is always overwritten within a couple of instructions, and an
 /// unbounded scan would reintroduce the O(n²) blowup this pass avoids (#2002).
+#[cfg(test)]
 pub(in crate::optimizer) fn scratch_dead_after(
     insns: &[Insn],
     descs: &[InsnDesc],
@@ -275,164 +278,6 @@ impl InlineBoolBuf {
             }
         }
     }
-}
-
-/// Small stack-backed `usize` array for per-temp liveness slots (zero heap
-/// allocation for functions with `<= 64` temporaries, issue #2905).
-struct TempSlotBuf {
-    inline: [usize; 64],
-    heap: Vec<usize>,
-}
-
-impl TempSlotBuf {
-    #[inline]
-    fn new(len: usize, init: usize) -> Self {
-        if len <= 64 {
-            Self {
-                inline: [init; 64],
-                heap: Vec::new(),
-            }
-        } else {
-            Self {
-                inline: [0; 64],
-                heap: vec![init; len],
-            }
-        }
-    }
-
-    #[inline]
-    fn as_mut_slice(&mut self) -> &mut [usize] {
-        if self.heap.is_empty() {
-            self.inline.as_mut_slice()
-        } else {
-            self.heap.as_mut_slice()
-        }
-    }
-}
-
-/// For every index `i`, whether a `LoadConst` at `i` writes a scratch temp
-/// whose loaded value is provably unread after `i + 1` on *every* path.
-///
-/// `pass_binop_const_fusion` folds `LoadConst(r, c); BinOp(dst, lhs, op, r)`
-/// into one `BinOpConst` and drops the load, which needs exactly that fact.
-/// Its other guards answer the question with whole-function approximations —
-/// "is `r` read anywhere later" plus "does a back edge appear later" — and the
-/// shape every `while COND: … EXPR == K …` loop compiles to always fails them:
-/// the compiler reloads one scratch temp with a different constant per operand,
-/// so a later reload counts as a later read, and the loop's own back edge is
-/// always "later".  The surviving `LoadConst` of the loop bound then sits on
-/// the back-edge target, which is what stops LICM (the temp is no longer
-/// single-writer), loop inversion and int-loop versioning from recognising the
-/// loop at all (issue #2889).
-///
-/// Two linear scans compute the precise fact:
-///
-/// 1. **Block-local temps.**  A temp is *block-local* when every read of it is
-///    reached from its defining write by pure fall-through — no jump target
-///    lies between the write and the read.  `insn_jump_off` reports
-///    exception-handler entries (`SetupExcept` / `MatchExcept` /
-///    `MatchExceptStar`) as well as ordinary branches, so a handler counts as
-///    an entry edge too.  A block-local temp never carries a value across a
-///    control-flow edge, so reaching definitions for it can be decided by a
-///    straight-line walk without following jumps.
-/// 2. **Reaching scan.**  For a block-local `r` defined at `i`, the loaded
-///    value is observable only at indices reached from `i + 2` by fall-through,
-///    up to the first jump target (past which any read is fed by its own,
-///    later, definition) or the next write of `r`.  If no read of `r` comes
-///    first, the definition is dead after `i + 1`.
-///
-/// Registers below `num_locals` are never reported: named locals are visible
-/// through `globals()` / `locals()` frame views without a bytecode read.
-pub(in crate::optimizer) fn load_const_dead_after_use(
-    insns: &[Insn],
-    descs: &[InsnDesc],
-    num_locals: u32,
-    is_jump_target: &[bool],
-) -> InlineBoolBuf {
-    let n = insns.len();
-    let mut dead_buf = InlineBoolBuf::new(n, false);
-    if n == 0 {
-        return dead_buf;
-    }
-
-    // Pass 1 (forward): which temps are block-local, and how many temp-register
-    // slots the reverse pass needs.  Uses zero-allocation `for_each_read` /
-    // `for_each_write` visitors and stack-backed bitsets (issue #2905).
-    let mut has_temp = false;
-    let mut max_temp: u32 = num_locals;
-    let mut defined = TempBitset::new();
-    let mut escaping = TempBitset::new();
-    for (idx, insn) in insns.iter().enumerate() {
-        // Control can enter here from elsewhere, so nothing carries over.
-        if is_jump_target[idx] {
-            defined.clear();
-        }
-        for_each_read(insn, descs, |r| {
-            if r >= num_locals {
-                has_temp = true;
-                max_temp = max_temp.max(r);
-                let bit = (r - num_locals) as usize;
-                if !defined.contains(bit) {
-                    escaping.insert(bit);
-                }
-            }
-        });
-        // Reads are folded in before writes so an instruction that both reads
-        // and writes `r` is judged against the *previous* definition.
-        for_each_write(insn, descs, |w| {
-            if w >= num_locals {
-                has_temp = true;
-                max_temp = max_temp.max(w);
-                defined.insert((w - num_locals) as usize);
-            }
-        });
-    }
-    if !has_temp {
-        return dead_buf;
-    }
-
-    // Pass 2 (reverse): nearest upcoming read / write per temp register, and
-    // the nearest upcoming jump target.
-    let dead = dead_buf.as_mut_slice();
-    let temp_slots = (max_temp - num_locals) as usize + 1;
-    let mut next_read_buf = TempSlotBuf::new(temp_slots, n);
-    let mut next_write_buf = TempSlotBuf::new(temp_slots, n);
-    let next_read = next_read_buf.as_mut_slice();
-    let next_write = next_write_buf.as_mut_slice();
-    let mut next_target = n;
-    for idx in (0..n).rev() {
-        // The running state describes positions `> idx`.  At `idx` that is
-        // exactly the region a `LoadConst` at `idx - 1`, consumed by
-        // `insns[idx]`, must stay dead in.
-        if idx > 0
-            && let Insn::LoadConst(r, _) = insns[idx - 1]
-            && r >= num_locals
-        {
-            let slot = (r - num_locals) as usize;
-            if !escaping.contains(slot) {
-                let (read_at, write_at) = (next_read[slot], next_write[slot]);
-                // Live only if a read comes strictly before the first jump target
-                // (a read at the target is reached by an incoming edge, so it sees
-                // a different definition) and at or before the next write (a
-                // same-instruction read+write reads the old value).
-                dead[idx - 1] = !(read_at < next_target && read_at <= write_at);
-            }
-        }
-        if is_jump_target[idx] {
-            next_target = idx;
-        }
-        for_each_read(&insns[idx], descs, |r| {
-            if r >= num_locals {
-                next_read[(r - num_locals) as usize] = idx;
-            }
-        });
-        for_each_write(&insns[idx], descs, |w| {
-            if w >= num_locals {
-                next_write[(w - num_locals) as usize] = idx;
-            }
-        });
-    }
-    dead_buf
 }
 
 /// Is register `r` read by any instruction in `insns` before the first

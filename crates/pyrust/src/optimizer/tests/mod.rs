@@ -9,8 +9,7 @@ use crate::bytecode::{
 use crate::value::{Value, ValueKind};
 
 use super::constant_folding::{
-    pass_binop_const_fusion, pass_cmpjump_fusion, pass_const_branch_elim, pass_dead_code,
-    pass_fold_const_tuple, pass_str_method_const_fold, pass_thread_jumps,
+    pass_cmpjump_fusion, pass_const_branch_elim, pass_dead_code, pass_thread_jumps,
 };
 use super::control_flow::{
     BytecodeCtx, EMPTY_CARET_SPAN, EXC_NO_HANDLER, SourceLocs, analyze_active_handler_stacks,

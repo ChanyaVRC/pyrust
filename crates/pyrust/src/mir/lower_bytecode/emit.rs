@@ -28,6 +28,7 @@ enum ConstPoolKey {
     Bytes(Vec<u8>),
     Bool(bool),
     None,
+    Ellipsis,
 }
 
 fn pool_key(val: &Value) -> Option<ConstPoolKey> {
@@ -40,6 +41,7 @@ fn pool_key(val: &Value) -> Option<ConstPoolKey> {
         ValueKind::Bytes(b) => ConstPoolKey::Bytes(b.to_vec()),
         ValueKind::Bool(b) => ConstPoolKey::Bool(b),
         ValueKind::None => ConstPoolKey::None,
+        ValueKind::Ellipsis => ConstPoolKey::Ellipsis,
         _ => return None,
     })
 }

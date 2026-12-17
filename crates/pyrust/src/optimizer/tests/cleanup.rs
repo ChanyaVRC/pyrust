@@ -309,31 +309,21 @@ fn no_back_edge_in_forward_only_slice() {
 }
 
 #[test]
-fn binop_const_fusion_skips_when_back_edge_present() {
-    use crate::ast::BinaryOp;
-    use crate::value::Value;
-    // LoadConst(r5, 0) + BinOp(r3, r2, Mul, r5) + ForIter(r6, 0, -2)
-    // The ForIter has a negative offset → back-edge; fusion must not remove LoadConst.
-    let consts = vec![Value::int(4)];
-    let insns = vec![
-        Insn::LoadConst(5, 0),
-        Insn::BinOp(3, 2, BinaryOp::Mul, 5),
-        Insn::ForIter(6, 0, -2),
-        Insn::Return(3),
-    ];
-    let out = pass_binop_const_fusion(
-        insns,
-        &mut SourceLocs::empty(),
-        &[],
-        2,
-        &mut BytecodeCtx::new(),
-    );
-    // LoadConst must survive — r5 is live on the back-edge
+fn binop_const_fusion_preserves_loop_carried_value_in_for_loop() {
+    // End-to-end check: a constant used both as a BinOp RHS and in a `for` loop
+    // produces valid bytecode where the loop-carried result is preserved.
+    let code = optimize(compile_fn(
+        "def f(xs):\n    total = 0\n    for x in xs:\n        total += x * 4\n    return total\n",
+    ));
+    let f = &code.fn_protos[0].code;
     assert!(
-        matches!(out[0], Insn::LoadConst(5, 0)),
-        "LoadConst must not be removed when a back-edge is present"
+        f.insns.iter().any(|i| matches!(
+            i,
+            Insn::BinOpConst(_, _, crate::ast::BinaryOp::Mul, _, false)
+        )),
+        "expected MIR lowering to emit BinOpConst for `x * 4` inside loop: {:?}",
+        f.insns
     );
-    let _ = consts; // suppress unused warning
 }
 
 // ── pass_copy_prop ─────────────────────────────────────────────────────────

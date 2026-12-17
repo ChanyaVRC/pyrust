@@ -3059,3 +3059,205 @@ fn call_base_forwarding_to_return_and_branch_4186() {
         try_code.insns
     );
 }
+
+#[test]
+fn mir_str_method_const_fold_assert_tuple_and_4kib_cap_4198() {
+    use crate::bytecode::Insn;
+    use crate::bytecode::validate::validate_bytecode_invariants;
+
+    // 1. `assert "Hi".casefold() == "hi"` folds completely inside SSA MIR
+    //    (SCCP -> ConstFold -> ConstBranchElim -> DCE), leaving just
+    //    `LoadConst(1); Return`.
+    let assert_code = lowered_fn("def f():\n    assert 'Hi'.casefold() == 'hi'\n    return 1\n");
+    assert_eq!(validate_bytecode_invariants(&assert_code), Ok(()));
+    assert!(
+        !assert_code.insns.iter().any(|i| matches!(
+            i,
+            Insn::CallMethod { .. }
+                | Insn::RaiseAssert(_)
+                | Insn::JumpIfFalse(..)
+                | Insn::JumpIfTrue(..)
+                | Insn::BinOp(..)
+                | Insn::BinOpConst(..)
+        )),
+        "constant str-method assert must fold completely in MIR: {:?}",
+        assert_code.insns
+    );
+    assert_eq!(
+        assert_code.insns.len(),
+        2,
+        "expected [LoadConst(1), Return] directly from MIR: {:?}",
+        assert_code.insns
+    );
+
+    // 2. `("a".upper(), "b".upper())` folds directly to a constant tuple
+    //    `('A', 'B')` in MIR with zero CallMethod or BuildTuple left.
+    let tuple_code = lowered_fn("def f():\n    return ('a'.upper(), 'b'.upper())\n");
+    assert_eq!(validate_bytecode_invariants(&tuple_code), Ok(()));
+    assert!(
+        !tuple_code
+            .insns
+            .iter()
+            .any(|i| matches!(i, Insn::CallMethod { .. } | Insn::BuildTuple(..))),
+        "constant str-method tuple must fold directly in MIR: {:?}",
+        tuple_code.insns
+    );
+    let has_ab_tuple = tuple_code.consts.iter().any(|v| {
+        v.as_tuple().is_some_and(|elems| {
+            elems.len() == 2 && elems[0].as_str() == Some("A") && elems[1].as_str() == Some("B")
+        })
+    });
+    assert!(
+        has_ab_tuple,
+        "const pool should contain folded ('A', 'B'): {:?}",
+        tuple_code.consts
+    );
+
+    // 3. Chained pure str methods (`"  Hi  ".strip().casefold()`) and
+    //    immutable tuple return (`"a:b".partition(":")`) fold in MIR.
+    let chain_code =
+        lowered_fn("def f():\n    return ('  Hi  '.strip().casefold(), 'a:b'.partition(':'))\n");
+    assert_eq!(validate_bytecode_invariants(&chain_code), Ok(()));
+    assert!(
+        !chain_code
+            .insns
+            .iter()
+            .any(|i| matches!(i, Insn::CallMethod { .. } | Insn::BuildTuple(..))),
+        "chained str methods + partition tuple should fold completely in MIR: {:?}",
+        chain_code.insns
+    );
+
+    // 4. 4 KiB output cap (S9): `if cond: return "a".zfill(10**9)` must NOT
+    //    fold at compile time, while exact 4096-byte zfill DOES fold.
+    let huge_code =
+        lowered_fn("def f(cond):\n    if cond:\n        return 'a'.zfill(10**9)\n    return ''\n");
+    assert_eq!(validate_bytecode_invariants(&huge_code), Ok(()));
+    assert!(
+        huge_code
+            .insns
+            .iter()
+            .any(|i| matches!(i, Insn::CallMethod { .. })),
+        "huge zfill(10**9) must stay CallMethod in MIR: {:?}",
+        huge_code.insns
+    );
+    assert!(
+        huge_code
+            .consts
+            .iter()
+            .all(|v| v.as_str().is_none_or(|s| s.len() <= 4096)),
+        "huge zfill must not materialize >4096-byte const in MIR"
+    );
+
+    let ok_cap_code = lowered_fn("def f():\n    return 'a'.zfill(4096)\n");
+    assert_eq!(validate_bytecode_invariants(&ok_cap_code), Ok(()));
+    assert!(
+        !ok_cap_code
+            .insns
+            .iter()
+            .any(|i| matches!(i, Insn::CallMethod { .. })),
+        "exact 4096-byte zfill should fold in MIR: {:?}",
+        ok_cap_code.insns
+    );
+
+    // 5. Raising calls and non-str receivers must NEVER fold in MIR.
+    for bad_src in [
+        "def f():\n    return 'a'.upper(1)\n",
+        "def f():\n    return 'a'.zfill('bad')\n",
+        "def f():\n    return (123).upper()\n",
+    ] {
+        let bad_code = lowered_fn(bad_src);
+        assert_eq!(validate_bytecode_invariants(&bad_code), Ok(()));
+        assert!(
+            bad_code
+                .insns
+                .iter()
+                .any(|i| matches!(i, Insn::CallMethod { .. })),
+            "raising/non-str call `{bad_src}` must remain CallMethod: {:?}",
+            bad_code.insns
+        );
+    }
+
+    // 6. Standalone `mir_const_fold` (without `mir_sccp`) folds pure str
+    //    methods directly; after `mir_copy_prop` strips window-prep copies, a
+    //    second `mir_const_fold` folds `BuildTuple` into `('A', 'B')`.
+    let mut mir = lower_source_fn("def f():\n    return ('a'.upper(), 'b'.upper())\n", "f");
+    mir_const_fold(&mut mir);
+    assert_eq!(verify_mir(&mir), Ok(()));
+    assert!(
+        !mir.blocks
+            .iter()
+            .any(|b| b.instrs.iter().any(|inst| matches!(
+                inst.op,
+                MirOp::SideEffectInsn {
+                    insn: Insn::CallMethod { .. },
+                    ..
+                }
+            ))),
+        "standalone mir_const_fold should fold str CallMethod:\n{}",
+        format_mir_fn(&mir)
+    );
+    mir_copy_prop(&mut mir);
+    mir_const_fold(&mut mir);
+    assert_eq!(verify_mir(&mir), Ok(()));
+    let has_const_ab = mir.blocks.iter().any(|b| {
+        b.instrs.iter().any(|inst| match &inst.op {
+            MirOp::Const(v) => v.as_tuple().is_some_and(|elems| {
+                elems.len() == 2 && elems[0].as_str() == Some("A") && elems[1].as_str() == Some("B")
+            }),
+            _ => false,
+        })
+    });
+    assert!(
+        has_const_ab,
+        "standalone mir_const_fold should fold ('a'.upper(), 'b'.upper()):\n{}",
+        format_mir_fn(&mir)
+    );
+}
+
+#[test]
+fn mir_folds_ellipsis_and_post_dce_const_tuples_4198() {
+    use crate::bytecode::Insn;
+    use crate::bytecode::validate::validate_bytecode_invariants;
+
+    // 1. `(...,)` folds in MIR now that `ValueKind::Ellipsis` is a pure const.
+    let ell_code = lowered_fn("def f():\n    return (...,)\n");
+    assert_eq!(validate_bytecode_invariants(&ell_code), Ok(()));
+    assert!(
+        !ell_code
+            .insns
+            .iter()
+            .any(|i| matches!(i, Insn::BuildTuple(..))),
+        "(...,) should fold directly in MIR: {:?}",
+        ell_code.insns
+    );
+
+    // 2. Post-DCE constant tuple folding: when a following `for` comprehension
+    //    initially attaches a dead block-parameter phi to a tuple element temp,
+    //    DCE removes the dead phi and post-DCE ConstFold folds `('list',
+    //    'list-subclass')` directly in MIR so `in` lowers to `BinOpConst`.
+    let rhs_code = lowered_fn(
+        "\
+def f(kind, k):
+    if kind in ('list', 'list-subclass'):
+        return [100 + i for i in range(k)]
+    return []
+",
+    );
+    assert_eq!(validate_bytecode_invariants(&rhs_code), Ok(()));
+    assert!(
+        !rhs_code
+            .insns
+            .iter()
+            .any(|i| matches!(i, Insn::BuildTuple(..))),
+        "post-DCE MIR should fold ('list', 'list-subclass') into a constant tuple: {:?}",
+        rhs_code.insns
+    );
+    assert!(
+        rhs_code.insns.iter().any(|i| matches!(
+            i,
+            Insn::BinOpConst(_, _, crate::ast::BinaryOp::In, _, false)
+        )),
+        "folded tuple should allow MIR lowering to emit BinOpConst(In): {:?}",
+        rhs_code.insns
+    );
+}

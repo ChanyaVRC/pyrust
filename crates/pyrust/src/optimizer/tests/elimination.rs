@@ -2,29 +2,22 @@ use super::*;
 
 #[test]
 fn fold_const_tuple_two_consts() {
-    use crate::value::Value;
-    let mut consts = vec![Value::int(10), Value::int(20)];
-    let insns = vec![
-        Insn::LoadConst(2, 0),
-        Insn::LoadConst(3, 1),
-        Insn::BuildTuple(4, 2, 2),
-        Insn::Return(4),
-    ];
-    let out = pass_fold_const_tuple(
-        insns,
-        &mut SourceLocs::empty(),
-        &[],
-        2,
-        &mut consts,
-        &mut BytecodeCtx::new(),
+    let code = optimize(compile_fn("def f():\n    return (10, 20)\n"));
+    let f = &code.fn_protos[0].code;
+    assert!(
+        !f.insns.iter().any(|i| matches!(i, Insn::BuildTuple(..))),
+        "constant tuple (10, 20) should fold in MIR: {:?}",
+        f.insns
     );
-    assert_eq!(out.len(), 2);
-    assert!(matches!(out[0], Insn::LoadConst(4, _)));
-    let new_idx = match out[0] {
-        Insn::LoadConst(_, i) => i,
-        _ => panic!("expected LoadConst"),
-    };
-    let elems = consts[new_idx as usize]
+    let idx = f
+        .insns
+        .iter()
+        .find_map(|i| match *i {
+            Insn::LoadConst(_, idx) => Some(idx),
+            _ => None,
+        })
+        .expect("expected LoadConst of folded tuple");
+    let elems = f.consts[idx as usize]
         .as_tuple()
         .expect("new constant should be a tuple");
     assert_eq!(elems.len(), 2);
@@ -34,28 +27,19 @@ fn fold_const_tuple_two_consts() {
 
 #[test]
 fn fold_const_tuple_skips_local_regs() {
-    use crate::value::Value;
-    let mut consts = vec![Value::int(1), Value::int(2)];
-    let insns = vec![
-        Insn::LoadConst(1, 0),
-        Insn::LoadConst(2, 1),
-        Insn::BuildTuple(5, 1, 2),
-        Insn::Return(5),
-    ];
-    let out = pass_fold_const_tuple(
-        insns,
-        &mut SourceLocs::empty(),
-        &[],
-        3,
-        &mut consts,
-        &mut BytecodeCtx::new(),
+    // Named locals (`a = 1; b = 2; return (a, b)`) must not fold into a tuple
+    // constant in `co_consts` (matches CPython's peephole tuple folding).
+    let code = optimize(compile_fn(
+        "def f():\n    a = 1\n    b = 2\n    return (a, b)\n",
+    ));
+    let f = &code.fn_protos[0].code;
+    assert!(
+        f.insns
+            .iter()
+            .any(|i| matches!(i, Insn::BuildTuple(_, _, 2))),
+        "should not fold tuple of named locals into a constant tuple: {:?}",
+        f.insns
     );
-    assert_eq!(
-        out.len(),
-        4,
-        "should not fold when base register is a local"
-    );
-    assert!(matches!(out[2], Insn::BuildTuple(5, 1, 2)));
 }
 
 // ── pass_dead_store_elim ──────────────────────────────────────────────────
@@ -568,6 +552,80 @@ fn dead_store_elim_matches_reference() {
             );
         }
     }
+}
+
+#[test]
+fn dse_cascades_multi_hop_dead_store_chains_in_single_pass() {
+    // 3-hop dead store chain: LoadConst(r2, 0) -> Move(r3, r2) -> Move(r4, r3),
+    // where r4 is never read. A single invocation of `pass_dead_store_elim`
+    // must collapse the entire chain to just `ReturnNone`.
+    let insns = vec![
+        Insn::LoadConst(2, 0),
+        Insn::Move(3, 2),
+        Insn::Move(4, 3),
+        Insn::ReturnNone,
+    ];
+    let out = pass_dead_store_elim(
+        insns,
+        &mut SourceLocs::empty(),
+        &[],
+        2,
+        &mut BytecodeCtx::new(),
+    );
+    assert_eq!(
+        out,
+        vec![Insn::ReturnNone],
+        "single cascading DSE call must eliminate full 3-hop dead chain: {out:?}"
+    );
+
+    // Same 3-hop cascade inside a loop with a back-edge (block-local temps).
+    let loop_insns = vec![
+        Insn::JumpIfFalse(0, 5), // [0] -> [6]
+        Insn::LoadConst(2, 0),   // [1] dead via cascade
+        Insn::Move(3, 2),        // [2] dead via cascade
+        Insn::Move(4, 3),        // [3] dead (r4 unread)
+        Insn::BinOpImm(0, 0, BinaryOp::Add, 1, true),
+        Insn::Jump(-6),  // [5] -> [0]
+        Insn::Return(0), // [6]
+    ];
+    let loop_out = pass_dead_store_elim(
+        loop_insns,
+        &mut SourceLocs::empty(),
+        &[],
+        2,
+        &mut BytecodeCtx::new(),
+    );
+    assert_eq!(
+        loop_out,
+        vec![
+            Insn::JumpIfFalse(0, 2),
+            Insn::BinOpImm(0, 0, BinaryOp::Add, 1, true),
+            Insn::Jump(-3),
+            Insn::Return(0),
+        ],
+        "single cascading DSE call must eliminate loop-local 3-hop chain and rewrite jumps: {loop_out:?}"
+    );
+
+    // S8 guard across cascade: an uninitialized `Move(r2, r0)` must stop the
+    // cascade so `UnboundLocalError` is never elided, even though the trailing
+    // `Move(r3, r2)` (whose source `r2` WAS initialized by `[0]`) IS removed.
+    let s8_insns = vec![
+        Insn::Move(2, 0), // r0 is NOT initialized -> MUST survive
+        Insn::Move(3, 2), // r2 IS initialized by [0], r3 unread -> eliminated
+        Insn::ReturnNone,
+    ];
+    let s8_out = pass_dead_store_elim(
+        s8_insns,
+        &mut SourceLocs::empty(),
+        &[],
+        2,
+        &mut BytecodeCtx::new(),
+    );
+    assert_eq!(
+        s8_out,
+        vec![Insn::Move(2, 0), Insn::ReturnNone],
+        "cascade must preserve uninitialized Move(2, 0) while removing dead Move(3, 2): {s8_out:?}"
+    );
 }
 
 // ── pass_exit_inline ─────────────────────────────────────────────────────

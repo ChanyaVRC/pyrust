@@ -8,12 +8,16 @@
 
 use std::collections::HashSet;
 
+use smallvec::SmallVec;
+
+use crate::bytecode::Insn;
 use crate::value::Value;
 
 use super::super::ir::{
     BlockId, MirFn, MirOp, Terminator, Val, eval_mir_binop, eval_mir_unary, infer_mir_types,
     is_mir_pure_const, mir_const_exact_eq, mir_const_truthy,
 };
+use super::str_method_fold::{eval_mir_str_method, foldable_str_method_call};
 use super::{PassChange, prune_unreachable_blocks};
 
 #[derive(Debug, Clone)]
@@ -138,6 +142,48 @@ pub(super) fn run_sccp(func: &mut MirFn) -> PassChange {
                 },
                 Lattice::Bottom => Lattice::Bottom,
             },
+            MirOp::SideEffectInsn { insn, uses, defs } => {
+                if defs.len() == 1
+                    && inst.def == Some(defs[0])
+                    && let Some((method, nargs)) = foldable_str_method_call(insn, &func.names)
+                    && uses.len() == 1 + nargs
+                {
+                    let mut saw_top = false;
+                    let mut saw_bottom = false;
+                    for u in uses {
+                        match &lattice[u.0 as usize] {
+                            Lattice::Bottom => {
+                                saw_bottom = true;
+                                break;
+                            }
+                            Lattice::Top => saw_top = true,
+                            Lattice::Const(_) => {}
+                        }
+                    }
+                    if saw_bottom {
+                        Lattice::Bottom
+                    } else if saw_top {
+                        Lattice::Top
+                    } else if let Lattice::Const(obj_val) = &lattice[uses[0].0 as usize]
+                        && obj_val.as_str().is_some()
+                    {
+                        let mut arg_vals: SmallVec<[Value; 4]> = SmallVec::with_capacity(nargs);
+                        for u in &uses[1..] {
+                            if let Lattice::Const(av) = &lattice[u.0 as usize] {
+                                arg_vals.push(av.clone());
+                            }
+                        }
+                        match eval_mir_str_method(method, obj_val, &arg_vals) {
+                            Some(folded) if is_mir_pure_const(&folded) => Lattice::Const(folded),
+                            _ => Lattice::Bottom,
+                        }
+                    } else {
+                        Lattice::Bottom
+                    }
+                } else {
+                    Lattice::Bottom
+                }
+            }
             _ => Lattice::Bottom,
         };
         if let Some(def) = inst.def {
@@ -322,7 +368,15 @@ pub(super) fn run_sccp(func: &mut MirFn) -> PassChange {
             continue;
         }
         for inst in &mut block.instrs {
-            let is_foldable_op = matches!(inst.op, MirOp::BinOp { .. } | MirOp::UnaryOp { .. });
+            let is_foldable_op = matches!(
+                inst.op,
+                MirOp::BinOp { .. }
+                    | MirOp::UnaryOp { .. }
+                    | MirOp::SideEffectInsn {
+                        insn: Insn::CallMethod { .. },
+                        ..
+                    }
+            );
             if is_foldable_op
                 && let Some(def) = inst.def
                 && let Lattice::Const(ref val) = lattice[def.0 as usize]
