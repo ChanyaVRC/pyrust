@@ -19,9 +19,16 @@ impl Interpreter {
         // Active frame hooks (`setprofile` / `settrace` / `monitoring`) stay on
         // the canonical path so `c_call` / `c_return` events remain exact.
         let fillable = if self.vm_hooks_flags & VM_HOOK_FRAME_EVENTS == 0 {
+            let args_slice = if nargs == 0 {
+                &[]
+            } else {
+                let base = args_base as usize;
+                &(**regs)[base..base + usize::from(nargs)]
+            };
             match Self::probe_builtin_method_cache(
                 &regs[obj as usize],
                 name_idx,
+                args_slice,
                 code,
                 call_site_pc,
             ) {
@@ -60,14 +67,19 @@ impl Interpreter {
                         regs, num_locals, obj, args_base, nargs, handle,
                     );
                 }
-                BuiltinMethodSiteHit::Native(handle) => {
-                    let args_slice = if nargs == 0 {
-                        &[]
-                    } else {
-                        let base = args_base as usize;
-                        &(**regs)[base..base + usize::from(nargs)]
-                    };
-                    if let Some(result) = self.try_call_direct_native_method_fast(
+                BuiltinMethodSiteHit::Done {
+                    result,
+                    deferred_drop,
+                } => {
+                    drop(deferred_drop);
+                    return result;
+                }
+                BuiltinMethodSiteHit::Native {
+                    handle,
+                    deferred_drop,
+                } => {
+                    drop(deferred_drop);
+                    if let Some(result) = self.try_call_direct_native_fn_fast(
                         handle,
                         &regs[obj as usize],
                         args_slice,
@@ -440,6 +452,46 @@ impl Interpreter {
         let receiver = regs[obj as usize].clone();
         let args = Self::read_call_method_args(regs, args_base, nargs, num_locals)?;
         self.call_direct_container_method(handle, receiver, args)
+    }
+
+    /// Out-of-line dispatch for a native-class method handle already validated
+    /// by `probe_and_exec_inline_ops_native_method_borrowed` (#4200), avoiding
+    /// a second `builtin_method_cache` probe for `DirectNativeFast::Fn` or
+    /// generic native methods (`sio.readline`, `re.Match.span`, …).
+    #[inline(never)]
+    #[allow(clippy::too_many_arguments)]
+    pub(super) fn exec_validated_native_method_hit(
+        &mut self,
+        regs: &RegSlice,
+        num_locals: crate::bytecode::Reg,
+        obj: crate::bytecode::Reg,
+        args_base: crate::bytecode::Reg,
+        nargs: u8,
+        handle: crate::interpreter::DirectNativeMethod,
+        code: &crate::bytecode::FnCode,
+        call_site_pc: usize,
+    ) -> Result<Value> {
+        let args_slice = if nargs == 0 {
+            &[]
+        } else {
+            let base = args_base as usize;
+            &(**regs)[base..base + usize::from(nargs)]
+        };
+        if let Some(result) =
+            self.try_call_direct_native_fn_fast(handle, &regs[obj as usize], args_slice)?
+        {
+            return Ok(result);
+        }
+        self.exec_builtin_native_site_slow_from_regs(
+            regs,
+            num_locals,
+            obj,
+            args_base,
+            nargs,
+            handle,
+            code,
+            call_site_pc,
+        )
     }
 
     /// General native-method dispatch for cached native-class methods without a

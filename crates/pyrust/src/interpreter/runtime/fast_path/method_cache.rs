@@ -351,25 +351,17 @@ impl Interpreter {
         Ok(Some(r?))
     }
 
-    /// Trampoline-resolution fast path for `Base.f(o, x)` (#3568): a
-    /// class-object receiver whose call site holds a valid `ClassObjAttr`
-    /// entry resolving to a `Regular` Python function.  The call is a plain
-    /// function call (no receiver is prepended), so the caller binds the call's
-    /// own arguments.  Pure resolution, like [`Self::resolve_method_cached`].
+    /// Trampoline-resolution fast path for `Base.f(o, x)` (#3568, #4200): a
+    /// pre-matched class-object receiver whose call site holds a valid
+    /// `ClassObjAttr` entry resolving to a `Regular` Python function.
     #[inline]
-    pub(super) fn resolve_class_function_cached(
+    pub(super) fn resolve_class_function_cached_class(
         &self,
-        regs: &RegSlice,
-        obj: crate::bytecode::Reg,
+        class: &Rc<std::cell::RefCell<pyrust_core::PyClass>>,
         code: &crate::bytecode::FnCode,
         call_site_pc: usize,
     ) -> Option<Rc<UserFunction>> {
         use crate::bytecode::AttrCacheEntry;
-        let Some(pyrust_core::Opaque::PyClass(class)) =
-            regs[obj as usize].as_some().and_then(Value::as_opaque)
-        else {
-            return None;
-        };
         let cache = code.attr_cache.borrow();
         let Some(AttrCacheEntry::ClassObjAttr(entry)) = cache.get(call_site_pc) else {
             return None;
@@ -392,19 +384,127 @@ impl Interpreter {
             .then_some(f)
     }
 
-    /// Trampoline-resolution fast path for `o.m(...)` (#2345).  On an inline-cache
-    /// hit whose cached value is a *Regular* `UserFunction` (a plain Python
-    /// method), returns the unbound method and the receiver so the VM dispatch
-    /// loop can trampoline the call — binding the receiver to `self` and looping
-    /// instead of re-entering `call_user_function_expanded` natively, matching
-    /// the speedup plain function calls already enjoy.
+    /// Borrowed-instance core for `resolve_method_cached` /
+    /// `resolve_or_exec_instance_call_method` (#4200): validates `ClassAttr`
+    /// without cloning `Rc<RefCell<PyInstance>>` and short-circuits
+    /// `same_class` and `inst.attrs.is_empty()` before consulting `code.names`.
+    #[inline]
+    fn resolve_method_fn_cached_borrowed(
+        inst: &pyrust_core::PyInstance,
+        name_idx: u16,
+        code: &crate::bytecode::FnCode,
+        call_site_pc: usize,
+    ) -> Option<Rc<UserFunction>> {
+        use crate::bytecode::AttrCacheEntry;
+        let cache = code.attr_cache.borrow();
+        let Some(AttrCacheEntry::ClassAttr(entry)) = cache.get(call_site_pc) else {
+            return None;
+        };
+        if Rc::as_ptr(&inst.class) != entry.class_ptr.as_ptr() {
+            return None;
+        }
+        let no_shadow = inst.attrs.is_empty()
+            || code
+                .names
+                .get(name_idx as usize)
+                .is_some_and(|method| !inst.attrs.contains_key(method.as_str()));
+        if !no_shadow
+            || !pyrust_core::class_cache_stamp_matches(
+                inst.class.borrow().mutation_version.get(),
+                entry.class_version,
+                entry.epoch,
+            )
+        {
+            return None;
+        }
+        // Upgrade directly to the function backing after all guards pass.
+        // Constructing a temporary Value here would allocate an OpaqueSlot on
+        // every trampolined method call only to extract this same Rc again.
+        let f = entry.value.upgrade_user_function()?;
+        // Only Regular user methods are trampolinable; BuiltinFunction methods
+        // (list.append / backing-primitive routes) need the native path.
+        matches!(f.kind, pyrust_core::UserFunctionKind::Regular).then_some(f)
+    }
+
+    /// Single-borrow `PyInstance` fast lane for `Insn::CallMethod` (#4200):
     ///
-    /// Returns `None` (caller falls back to `exec_call_method`) when: the cache
-    /// is not a `ClassAttr` hit, the receiver shadows the method, the class
-    /// version/epoch changed, the cached value is a `BuiltinFunction` or a
-    /// backing-primitive method, or the object is not a `PyInstance`.  Pure
-    /// resolution: it does not touch `attr_cache` (a populated cache means a
-    /// prior slow pass already filled it) or invoke anything.
+    /// - For native inline-ops instances (`collections.deque`, `io.StringIO`,
+    ///   `io.BytesIO`, …) with no frame hooks active, probes
+    ///   `code.builtin_method_cache` directly under the single `inst_rc`
+    ///   borrow — skipping the wasted `code.attr_cache` probe and executing
+    ///   `deque.{append,appendleft,pop,popleft}` under that same `inst_rc`
+    ///   borrow (dropping any evicted element only after releasing both
+    ///   borrows).
+    /// - For ordinary Python instances, resolves `ClassAttr` directly under
+    ///   that same `inst_rc` borrow and returns `TrampMethod(f)` with zero
+    ///   `Rc::clone(inst_rc)` + `drop`.
+    #[inline]
+    #[allow(clippy::too_many_arguments)]
+    pub(super) fn resolve_or_exec_instance_call_method(
+        &mut self,
+        regs: &RegSlice,
+        num_locals: crate::bytecode::Reg,
+        obj: crate::bytecode::Reg,
+        inst_rc: &Rc<std::cell::RefCell<pyrust_core::PyInstance>>,
+        name_idx: u16,
+        args_base: crate::bytecode::Reg,
+        nargs: u8,
+        code: &crate::bytecode::FnCode,
+        call_site_pc: usize,
+    ) -> Result<InstanceCallMethodFast> {
+        let Ok(inst) = inst_rc.try_borrow() else {
+            return Ok(InstanceCallMethodFast::Fallback);
+        };
+        if inst.attrs.native_state_inline_ops().is_some()
+            && self.vm_hooks_flags & VM_HOOK_FRAME_EVENTS == 0
+        {
+            let (probe, deferred_drop) = Self::probe_and_exec_inline_ops_native_method_borrowed(
+                &inst,
+                regs,
+                name_idx,
+                args_base,
+                nargs,
+                code,
+                call_site_pc,
+            );
+            drop(inst);
+            drop(deferred_drop);
+            return match probe {
+                InlineOpsNativeProbe::Done(result) => Ok(InstanceCallMethodFast::Done(result?)),
+                InlineOpsNativeProbe::NativeHit(handle) => self
+                    .exec_validated_native_method_hit(
+                        regs,
+                        num_locals,
+                        obj,
+                        args_base,
+                        nargs,
+                        handle,
+                        code,
+                        call_site_pc,
+                    )
+                    .map(InstanceCallMethodFast::Done),
+                InlineOpsNativeProbe::Miss => Ok(inst_rc
+                    .try_borrow()
+                    .ok()
+                    .and_then(|inst| {
+                        Self::resolve_method_fn_cached_borrowed(&inst, name_idx, code, call_site_pc)
+                    })
+                    .map_or(
+                        InstanceCallMethodFast::Fallback,
+                        InstanceCallMethodFast::TrampMethod,
+                    )),
+            };
+        }
+        Ok(
+            Self::resolve_method_fn_cached_borrowed(&inst, name_idx, code, call_site_pc).map_or(
+                InstanceCallMethodFast::Fallback,
+                InstanceCallMethodFast::TrampMethod,
+            ),
+        )
+    }
+
+    /// Trampoline-resolution fast path for `o.m(...)` (#2345), kept for
+    /// `CallMethodKw` (`vm_tramp_try_kw_plan` needs the receiver `Rc`).
     #[inline]
     pub(super) fn resolve_method_cached(
         &self,
@@ -428,7 +528,7 @@ impl Interpreter {
         };
         let inst = inst_rc.borrow();
         let same_class = Rc::as_ptr(&inst.class) == entry.class_ptr.as_ptr();
-        let no_shadow = !inst.attrs.contains_key(method);
+        let no_shadow = inst.attrs.is_empty() || !inst.attrs.contains_key(method);
         let stamp_ok = pyrust_core::class_cache_stamp_matches(
             inst.class.borrow().mutation_version.get(),
             entry.class_version,
@@ -437,12 +537,7 @@ impl Interpreter {
         if !(same_class && no_shadow && stamp_ok) {
             return None;
         }
-        // Upgrade directly to the function backing after all guards pass.
-        // Constructing a temporary Value here would allocate an OpaqueSlot on
-        // every trampolined method call only to extract this same Rc again.
         let f = entry.value.upgrade_user_function()?;
-        // Only Regular user methods are trampolinable; BuiltinFunction methods
-        // (list.append / backing-primitive routes) need the native path.
         if !matches!(f.kind, pyrust_core::UserFunctionKind::Regular) {
             return None;
         }
@@ -529,15 +624,89 @@ pub(super) enum ModuleCallMethodOutcome {
     Miss,
 }
 
+/// Outcome of the `PyInstance` fast lane in `Insn::CallMethod` (#4200).
+pub(super) enum InstanceCallMethodFast {
+    /// Resolved to a trampolinable Regular `UserFunction` (`ClassAttr` hit).
+    TrampMethod(Rc<UserFunction>),
+    /// Completed directly via a single-borrow native inline-ops dispatch.
+    Done(Value),
+    /// Fall back to `exec_call_method`.
+    Fallback,
+}
+
+enum InlineOpsNativeProbe {
+    Done(Result<Value>),
+    NativeHit(crate::interpreter::DirectNativeMethod),
+    Miss,
+}
+
 impl Interpreter {
-    /// Tag-only receiver check for `Insn::CallMethod`'s native-module lane
-    /// (#4107), keeping non-module receivers off the out-of-line helper.
-    #[inline(always)]
-    pub(super) fn is_module_receiver(value: &Value) -> bool {
-        matches!(
-            value.as_some().and_then(Value::as_opaque),
-            Some(pyrust_core::Opaque::PyModule(_))
-        )
+    /// Out-of-line single-borrow probe + direct execution for an already-borrowed
+    /// inline-ops `PyInstance` (`collections.deque`, `io.StringIO`, `io.BytesIO`,
+    /// #4200). Keeps `run_bytecode_inner_impl` free of native-cache spills.
+    #[inline(never)]
+    fn probe_and_exec_inline_ops_native_method_borrowed(
+        inst: &pyrust_core::PyInstance,
+        regs: &RegSlice,
+        name_idx: u16,
+        args_base: crate::bytecode::Reg,
+        nargs: u8,
+        code: &crate::bytecode::FnCode,
+        call_site_pc: usize,
+    ) -> (InlineOpsNativeProbe, Option<Value>) {
+        use crate::bytecode::BuiltinMethodCacheEntry;
+        use crate::interpreter::builtin_methods::DirectBorrowedNativeOutcome;
+
+        let demoted = {
+            let cache = code.builtin_method_cache.borrow();
+            match cache.get(call_site_pc) {
+                None | Some(BuiltinMethodCacheEntry::Empty) => {
+                    return (InlineOpsNativeProbe::Miss, None);
+                }
+                Some(BuiltinMethodCacheEntry::Megamorphic) => {
+                    return (InlineOpsNativeProbe::Miss, None);
+                }
+                Some(BuiltinMethodCacheEntry::Container(_)) => BuiltinMethodCacheEntry::Megamorphic,
+                Some(BuiltinMethodCacheEntry::NativeMethod(entry)) => {
+                    if Rc::as_ptr(&inst.class) != entry.class_ptr.as_ptr() {
+                        BuiltinMethodCacheEntry::Megamorphic
+                    } else if pyrust_core::class_cache_stamp_matches(
+                        inst.class.borrow().mutation_version.get(),
+                        entry.class_version,
+                        entry.epoch,
+                    ) && (inst.attrs.is_empty()
+                        || code
+                            .names
+                            .get(name_idx as usize)
+                            .is_some_and(|method| !inst.attrs.contains_key(method.as_str())))
+                    {
+                        let args_slice = if nargs == 0 {
+                            &[]
+                        } else {
+                            let base = args_base as usize;
+                            &(**regs)[base..base + usize::from(nargs)]
+                        };
+                        return match Self::try_call_direct_native_method_borrowed(
+                            entry.method,
+                            inst,
+                            args_slice,
+                        ) {
+                            DirectBorrowedNativeOutcome::Done {
+                                result,
+                                deferred_drop,
+                            } => (InlineOpsNativeProbe::Done(result), deferred_drop),
+                            DirectBorrowedNativeOutcome::NotHandled { deferred_drop } => {
+                                (InlineOpsNativeProbe::NativeHit(entry.method), deferred_drop)
+                            }
+                        };
+                    } else {
+                        BuiltinMethodCacheEntry::Empty
+                    }
+                }
+            }
+        };
+        Self::store_builtin_method_cache(code, call_site_pc, demoted);
+        (InlineOpsNativeProbe::Miss, None)
     }
 
     /// Fill or update an `Insn::CallMethod` site whose receiver is a native
@@ -1127,7 +1296,17 @@ impl Interpreter {
 /// fast path only validates that the receiver still has the cached shape.
 enum BuiltinMethodSiteHit {
     Container(crate::interpreter::DirectContainerMethod),
-    Native(crate::interpreter::DirectNativeMethod),
+    /// Completed directly under the probe's single `inst_rc.borrow()`
+    /// (`collections.deque` push/pop, #4200); caller must drop `deferred_drop`
+    /// after the cache and instance borrows have ended.
+    Done {
+        result: Result<Value>,
+        deferred_drop: Option<Value>,
+    },
+    Native {
+        handle: crate::interpreter::DirectNativeMethod,
+        deferred_drop: Option<Value>,
+    },
     /// No usable entry.  `fillable` is true while the site is still `Empty`,
     /// so the caller may record a target without re-borrowing the cache.
     Miss {
@@ -1141,17 +1320,21 @@ impl Interpreter {
     /// Container entries require an exact container of the cached kind.
     /// Native-method entries apply the same guards as a `ClassAttr` method
     /// entry: receiver class identity, class mutation version, global class
-    /// epoch, and no instance-dict shadow of `method`.  A different receiver
-    /// shape demotes the site to `Megamorphic`; a stale stamp or shadow on the
-    /// same class resets it to `Empty` so the generic path may refill it.
+    /// epoch, and no instance-dict shadow of `method`.  Non-reentrant `deque`
+    /// ops execute directly under that single `inst_rc` borrow (#4200).
+    /// A different receiver shape demotes the site to `Megamorphic`; a stale
+    /// stamp or shadow on the same class resets it to `Empty` so the generic
+    /// path may refill it.
     #[inline]
     fn probe_builtin_method_cache(
         receiver: &Value,
         name_idx: u16,
+        args: &[Value],
         code: &crate::bytecode::FnCode,
         call_site_pc: usize,
     ) -> BuiltinMethodSiteHit {
         use crate::bytecode::BuiltinMethodCacheEntry;
+        use crate::interpreter::builtin_methods::DirectBorrowedNativeOutcome;
 
         let demoted = {
             let cache = code.builtin_method_cache.borrow();
@@ -1183,7 +1366,25 @@ impl Interpreter {
                                     !inst.attrs.contains_key(method.as_str())
                                 }))
                             {
-                                return BuiltinMethodSiteHit::Native(entry.method);
+                                return match Self::try_call_direct_native_method_borrowed(
+                                    entry.method,
+                                    &inst,
+                                    args,
+                                ) {
+                                    DirectBorrowedNativeOutcome::Done {
+                                        result,
+                                        deferred_drop,
+                                    } => BuiltinMethodSiteHit::Done {
+                                        result,
+                                        deferred_drop,
+                                    },
+                                    DirectBorrowedNativeOutcome::NotHandled { deferred_drop } => {
+                                        BuiltinMethodSiteHit::Native {
+                                            handle: entry.method,
+                                            deferred_drop,
+                                        }
+                                    }
+                                };
                             } else {
                                 BuiltinMethodCacheEntry::Empty
                             }

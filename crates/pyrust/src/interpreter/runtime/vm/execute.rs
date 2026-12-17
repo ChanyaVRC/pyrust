@@ -854,161 +854,218 @@ impl Interpreter {
                     args_base,
                     nargs,
                 } => {
-                    if let Some(method) = code.names.get(*name_idx as usize)
-                        && let Some((f, recv_rc)) =
-                            self.resolve_method_cached(&regs, *obj, method, code, pc - 1)
-                    {
-                        // (A resolved instance method rules out the
-                        // class-object `Base.f(o, x)` branch below.)
-                        // Reuse the existing `PyInstance` `Value` in
-                        // `regs[*obj]` (in-place `OpaqueSlot` strong-count bump,
-                        // zero `POOL_OPAQUE` alloc/free) and move `f` into
-                        // `vm_tramp_try_method_owned` (#4167).
-                        drop(recv_rc);
-                        if vm_tramp_arity_may_fit(f.trampoline_arity.get(), (*nargs as usize) + 1) {
-                            let recv = regs[*obj as usize].clone();
-                            tramp_finish!(self.vm_tramp_try_method_owned(
-                                *dst,
-                                f,
-                                recv,
-                                *args_base,
-                                *nargs,
-                                &mut unwind_state!(),
-                            ));
-                        } else if Self::has_variadic_param(&f) {
-                            // `o.m(x, y)` on `def m(self, *a, **k)` (#3637).
-                            tramp_finish!(self.vm_tramp_try_variadic(
-                                *dst,
-                                &f,
-                                Some(regs[*obj as usize].clone()),
-                                *args_base,
-                                *nargs,
-                                &mut unwind_state!(),
-                            ));
-                        }
-                    } else if *nargs != 0
-                        && let Some(f) =
-                            self.resolve_class_function_cached(&regs, *obj, code, pc - 1)
-                        && vm_tramp_arity_may_fit(f.trampoline_arity.get(), *nargs as usize)
-                        && let Ok(first) = vm_read(&regs, *args_base, num_locals)
-                    {
-                        // `Base.f(o, x)` (#3568): a plain function call whose
-                        // first argument plays `self`; bind it like a bound
-                        // method with the explicit first argument.
-                        tramp_finish!(self.vm_tramp_try_method_owned(
-                            *dst,
-                            f,
-                            first,
-                            *args_base + 1,
-                            *nargs - 1,
-                            &mut unwind_state!(),
-                        ));
-                    } else if *nargs == 1
-                        && is_plain_generator_value(&regs[*obj as usize])
-                        && code
-                            .names
-                            .get(*name_idx as usize)
-                            .is_some_and(|n| is_generator_send_method(n))
-                    {
-                        // `g.send(v)` on a plain generator (#3638).
-                        let mut st = unwind_state!();
-                        if vm_try!(self.vm_try_enter_send_drive(*dst, *obj, *args_base, &mut st)) {
-                            continue 'vm;
-                        }
-                    } else if Self::is_module_receiver(&regs[*obj as usize]) {
-                        // Native-module `module.Class(...)` / `module.func(...)`
-                        // inline cache (#4107), kept out of line so
-                        // `run_bytecode_inner_impl` keeps its stack frame size.
-                        #[inline(never)]
-                        #[allow(clippy::too_many_arguments)]
-                        fn vm_exec_module_call_method(
-                            interp: &mut Interpreter,
-                            code: &crate::bytecode::FnCode,
-                            dst: crate::bytecode::Reg,
-                            obj: crate::bytecode::Reg,
-                            args_base: crate::bytecode::Reg,
-                            nargs: u8,
-                            call_site_pc: usize,
-                            st: &mut UnwindState,
-                        ) -> Result<TrampEnter<bool>> {
-                            use super::fast_path::ModuleCallMethodOutcome;
+                    // Container-first dispatch (#4200): exact builtin containers
+                    // and scalars (`list`, `str`, `tuple`, `dict`, `set`,
+                    // `bytes`, `int`, `float`, …) bypass all instance/class/
+                    // generator/module checks and route straight to
+                    // `exec_call_method`.
+                    match regs[*obj as usize].as_some().and_then(Value::as_opaque) {
+                        Some(pyrust_core::Opaque::PyInstance(inst_rc)) => {
+                            use super::fast_path::InstanceCallMethodFast;
 
-                            let num_locals = *st.num_locals;
-                            match interp.try_exec_module_call_method(
-                                st.regs,
+                            match vm_try!(self.resolve_or_exec_instance_call_method(
+                                &regs,
                                 num_locals,
-                                dst,
-                                obj,
-                                args_base,
-                                nargs,
+                                *obj,
+                                inst_rc,
+                                *name_idx,
+                                *args_base,
+                                *nargs,
                                 code,
-                                call_site_pc,
-                            ) {
-                                Ok(ModuleCallMethodOutcome::Done(value)) => {
-                                    st.regs[dst as usize] = value;
-                                    Ok(TrampEnter::Fallback(true))
-                                }
-                                Ok(ModuleCallMethodOutcome::TrampUserFn(f)) => {
-                                    if nargs == 0
-                                        && vm_tramp_arity_may_fit(f.trampoline_arity.get(), 0)
-                                    {
-                                        match interp.vm_tramp_try_user_fn(dst, 0, f, st)? {
-                                            TrampEnter::Entered => return Ok(TrampEnter::Entered),
-                                            TrampEnter::UnwindErr(err) => {
-                                                return Ok(TrampEnter::UnwindErr(err));
-                                            }
-                                            TrampEnter::VmErr(err) => {
-                                                return Ok(TrampEnter::VmErr(err));
-                                            }
-                                            TrampEnter::Fallback(_) => {}
-                                        }
-                                    } else if nargs != 0
-                                        && f.self_bind.is_none()
-                                        && vm_tramp_arity_may_fit(
-                                            f.trampoline_arity.get(),
-                                            nargs as usize,
-                                        )
-                                    {
-                                        let first = match vm_read(st.regs, args_base, num_locals) {
-                                            Ok(value) => value,
-                                            Err(err) => return Ok(TrampEnter::VmErr(err)),
-                                        };
-                                        match interp.vm_tramp_try_method_owned(
-                                            dst,
+                                pc - 1,
+                            )) {
+                                InstanceCallMethodFast::TrampMethod(f) => {
+                                    if vm_tramp_arity_may_fit(
+                                        f.trampoline_arity.get(),
+                                        (*nargs as usize) + 1,
+                                    ) {
+                                        let recv = regs[*obj as usize].clone();
+                                        tramp_finish!(self.vm_tramp_try_method_owned(
+                                            *dst,
                                             f,
-                                            first,
-                                            args_base + 1,
-                                            nargs - 1,
-                                            st,
-                                        )? {
-                                            TrampEnter::Entered => return Ok(TrampEnter::Entered),
-                                            TrampEnter::UnwindErr(err) => {
-                                                return Ok(TrampEnter::UnwindErr(err));
+                                            recv,
+                                            *args_base,
+                                            *nargs,
+                                            &mut unwind_state!(),
+                                        ));
+                                    } else if Self::has_variadic_param(&f) {
+                                        // `o.m(x, y)` on `def m(self, *a, **k)` (#3637).
+                                        tramp_finish!(self.vm_tramp_try_variadic(
+                                            *dst,
+                                            &f,
+                                            Some(regs[*obj as usize].clone()),
+                                            *args_base,
+                                            *nargs,
+                                            &mut unwind_state!(),
+                                        ));
+                                    }
+                                }
+                                InstanceCallMethodFast::Done(value) => {
+                                    regs[*dst as usize] = value;
+                                    continue 'vm;
+                                }
+                                InstanceCallMethodFast::Fallback => {}
+                            }
+                        }
+                        Some(pyrust_core::Opaque::PyClass(class)) => {
+                            if *nargs != 0
+                                && let Some(f) =
+                                    self.resolve_class_function_cached_class(class, code, pc - 1)
+                                && vm_tramp_arity_may_fit(f.trampoline_arity.get(), *nargs as usize)
+                                && let Ok(first) = vm_read(&regs, *args_base, num_locals)
+                            {
+                                // `Base.f(o, x)` (#3568): a plain function call whose
+                                // first argument plays `self`; bind it like a bound
+                                // method with the explicit first argument.
+                                tramp_finish!(self.vm_tramp_try_method_owned(
+                                    *dst,
+                                    f,
+                                    first,
+                                    *args_base + 1,
+                                    *nargs - 1,
+                                    &mut unwind_state!(),
+                                ));
+                            }
+                        }
+                        Some(pyrust_core::Opaque::Generator(state)) => {
+                            if *nargs == 1
+                                && state.kind() == pyrust_core::GeneratorKind::Generator
+                                && code
+                                    .names
+                                    .get(*name_idx as usize)
+                                    .is_some_and(|n| is_generator_send_method(n))
+                            {
+                                // `g.send(v)` on a plain generator (#3638).
+                                let mut st = unwind_state!();
+                                if vm_try!(
+                                    self.vm_try_enter_send_drive(*dst, *obj, *args_base, &mut st)
+                                ) {
+                                    continue 'vm;
+                                }
+                            }
+                        }
+                        Some(pyrust_core::Opaque::PyModule(_)) => {
+                            // Native-module `module.Class(...)` / `module.func(...)`
+                            // inline cache (#4107), kept out of line so
+                            // `run_bytecode_inner_impl` keeps its stack frame size.
+                            #[inline(never)]
+                            #[allow(clippy::too_many_arguments)]
+                            fn vm_exec_module_call_method(
+                                interp: &mut Interpreter,
+                                code: &crate::bytecode::FnCode,
+                                dst: crate::bytecode::Reg,
+                                obj: crate::bytecode::Reg,
+                                args_base: crate::bytecode::Reg,
+                                nargs: u8,
+                                call_site_pc: usize,
+                                st: &mut UnwindState,
+                            ) -> Result<TrampEnter<bool>> {
+                                use super::fast_path::ModuleCallMethodOutcome;
+
+                                let num_locals = *st.num_locals;
+                                match interp.try_exec_module_call_method(
+                                    st.regs,
+                                    num_locals,
+                                    dst,
+                                    obj,
+                                    args_base,
+                                    nargs,
+                                    code,
+                                    call_site_pc,
+                                ) {
+                                    Ok(ModuleCallMethodOutcome::Done(value)) => {
+                                        st.regs[dst as usize] = value;
+                                        Ok(TrampEnter::Fallback(true))
+                                    }
+                                    Ok(ModuleCallMethodOutcome::TrampUserFn(f)) => {
+                                        if nargs == 0
+                                            && vm_tramp_arity_may_fit(f.trampoline_arity.get(), 0)
+                                        {
+                                            match interp.vm_tramp_try_user_fn(dst, 0, f, st)? {
+                                                TrampEnter::Entered => {
+                                                    return Ok(TrampEnter::Entered);
+                                                }
+                                                TrampEnter::UnwindErr(err) => {
+                                                    return Ok(TrampEnter::UnwindErr(err));
+                                                }
+                                                TrampEnter::VmErr(err) => {
+                                                    return Ok(TrampEnter::VmErr(err));
+                                                }
+                                                TrampEnter::Fallback(_) => {}
                                             }
-                                            TrampEnter::VmErr(err) => {
-                                                return Ok(TrampEnter::VmErr(err));
+                                        } else if nargs != 0
+                                            && f.self_bind.is_none()
+                                            && vm_tramp_arity_may_fit(
+                                                f.trampoline_arity.get(),
+                                                nargs as usize,
+                                            )
+                                        {
+                                            let first =
+                                                match vm_read(st.regs, args_base, num_locals) {
+                                                    Ok(value) => value,
+                                                    Err(err) => return Ok(TrampEnter::VmErr(err)),
+                                                };
+                                            match interp.vm_tramp_try_method_owned(
+                                                dst,
+                                                f,
+                                                first,
+                                                args_base + 1,
+                                                nargs - 1,
+                                                st,
+                                            )? {
+                                                TrampEnter::Entered => {
+                                                    return Ok(TrampEnter::Entered);
+                                                }
+                                                TrampEnter::UnwindErr(err) => {
+                                                    return Ok(TrampEnter::UnwindErr(err));
+                                                }
+                                                TrampEnter::VmErr(err) => {
+                                                    return Ok(TrampEnter::VmErr(err));
+                                                }
+                                                TrampEnter::Fallback(_) => {}
                                             }
-                                            TrampEnter::Fallback(_) => {}
+                                        } else if args_base == dst + 1
+                                            && vm_tramp_arity_may_fit(
+                                                f.trampoline_arity.get(),
+                                                nargs as usize,
+                                            )
+                                        {
+                                            match interp.vm_tramp_try_user_fn(dst, nargs, f, st)? {
+                                                TrampEnter::Entered => {
+                                                    return Ok(TrampEnter::Entered);
+                                                }
+                                                TrampEnter::UnwindErr(err) => {
+                                                    return Ok(TrampEnter::UnwindErr(err));
+                                                }
+                                                TrampEnter::VmErr(err) => {
+                                                    return Ok(TrampEnter::VmErr(err));
+                                                }
+                                                TrampEnter::Fallback(_) => {}
+                                            }
+                                        } else if Interpreter::has_variadic_param(&f) {
+                                            match interp.vm_tramp_try_variadic(
+                                                dst, &f, None, args_base, nargs, st,
+                                            )? {
+                                                TrampEnter::Entered => {
+                                                    return Ok(TrampEnter::Entered);
+                                                }
+                                                TrampEnter::UnwindErr(err) => {
+                                                    return Ok(TrampEnter::UnwindErr(err));
+                                                }
+                                                TrampEnter::VmErr(err) => {
+                                                    return Ok(TrampEnter::VmErr(err));
+                                                }
+                                                TrampEnter::Fallback(()) => {}
+                                            }
                                         }
-                                    } else if args_base == dst + 1
-                                        && vm_tramp_arity_may_fit(
-                                            f.trampoline_arity.get(),
-                                            nargs as usize,
-                                        )
-                                    {
-                                        match interp.vm_tramp_try_user_fn(dst, nargs, f, st)? {
-                                            TrampEnter::Entered => return Ok(TrampEnter::Entered),
-                                            TrampEnter::UnwindErr(err) => {
-                                                return Ok(TrampEnter::UnwindErr(err));
-                                            }
-                                            TrampEnter::VmErr(err) => {
-                                                return Ok(TrampEnter::VmErr(err));
-                                            }
-                                            TrampEnter::Fallback(_) => {}
-                                        }
-                                    } else if Interpreter::has_variadic_param(&f) {
-                                        match interp.vm_tramp_try_variadic(
-                                            dst, &f, None, args_base, nargs, st,
+                                        Ok(TrampEnter::Fallback(false))
+                                    }
+                                    Ok(ModuleCallMethodOutcome::TrampPlainClass {
+                                        class,
+                                        plan,
+                                    }) => {
+                                        match interp.vm_tramp_try_plain_class_init(
+                                            dst, nargs, &class, &plan, st,
                                         )? {
                                             TrampEnter::Entered => return Ok(TrampEnter::Entered),
                                             TrampEnter::UnwindErr(err) => {
@@ -1019,57 +1076,43 @@ impl Interpreter {
                                             }
                                             TrampEnter::Fallback(()) => {}
                                         }
-                                    }
-                                    Ok(TrampEnter::Fallback(false))
-                                }
-                                Ok(ModuleCallMethodOutcome::TrampPlainClass { class, plan }) => {
-                                    match interp.vm_tramp_try_plain_class_init(
-                                        dst, nargs, &class, &plan, st,
-                                    )? {
-                                        TrampEnter::Entered => return Ok(TrampEnter::Entered),
-                                        TrampEnter::UnwindErr(err) => {
-                                            return Ok(TrampEnter::UnwindErr(err));
+                                        match interp.exec_module_plain_class_native(
+                                            st.regs,
+                                            num_locals,
+                                            args_base,
+                                            nargs,
+                                            &class,
+                                            &plan,
+                                            code,
+                                            call_site_pc,
+                                        ) {
+                                            Ok(value) => {
+                                                st.regs[dst as usize] = value;
+                                                Ok(TrampEnter::Fallback(true))
+                                            }
+                                            Err(err) => Ok(TrampEnter::VmErr(err)),
                                         }
-                                        TrampEnter::VmErr(err) => {
-                                            return Ok(TrampEnter::VmErr(err));
-                                        }
-                                        TrampEnter::Fallback(()) => {}
                                     }
-                                    match interp.exec_module_plain_class_native(
-                                        st.regs,
-                                        num_locals,
-                                        args_base,
-                                        nargs,
-                                        &class,
-                                        &plan,
-                                        code,
-                                        call_site_pc,
-                                    ) {
-                                        Ok(value) => {
-                                            st.regs[dst as usize] = value;
-                                            Ok(TrampEnter::Fallback(true))
-                                        }
-                                        Err(err) => Ok(TrampEnter::VmErr(err)),
+                                    Ok(ModuleCallMethodOutcome::Miss) => {
+                                        Ok(TrampEnter::Fallback(false))
                                     }
+                                    Err(err) => Ok(TrampEnter::VmErr(err)),
                                 }
-                                Ok(ModuleCallMethodOutcome::Miss) => {
-                                    Ok(TrampEnter::Fallback(false))
-                                }
-                                Err(err) => Ok(TrampEnter::VmErr(err)),
+                            }
+                            if tramp_finish!(vm_exec_module_call_method(
+                                self,
+                                code,
+                                *dst,
+                                *obj,
+                                *args_base,
+                                *nargs,
+                                pc - 1,
+                                &mut unwind_state!(),
+                            )) {
+                                continue 'vm;
                             }
                         }
-                        if tramp_finish!(vm_exec_module_call_method(
-                            self,
-                            code,
-                            *dst,
-                            *obj,
-                            *args_base,
-                            *nargs,
-                            pc - 1,
-                            &mut unwind_state!(),
-                        )) {
-                            continue 'vm;
-                        }
+                        _ => {}
                     }
                     let r = self.exec_call_method(
                         &mut regs,
@@ -1409,12 +1452,9 @@ impl Interpreter {
                     let name = pool_get!(code.names, *name_idx, "name");
                     vm_try!(self.check_local_binding(&regs[*reg as usize], name));
                 }
-                Insn::TypeIsGlobal { .. }
-                | Insn::TypeIsGlobalJump { .. }
-                | Insn::CallGlobalUnary { .. }
-                | Insn::IsInstanceGlobal { .. } => {
+                Insn::TypeIsGlobal { .. } | Insn::TypeIsGlobalJump { .. } => {
                     let mut jump_off: i32 = 0;
-                    vm_try!(self.exec_fused_global_builtin_insn(
+                    vm_try!(self.exec_type_is_global_insn(
                         code,
                         insn,
                         &mut regs,
@@ -1424,6 +1464,14 @@ impl Interpreter {
                     if jump_off != 0 {
                         pc = jump_pc!(jump_off);
                     }
+                }
+                Insn::CallGlobalUnary { .. } | Insn::IsInstanceGlobal { .. } => {
+                    vm_try!(self.exec_fused_global_builtin_insn(
+                        code,
+                        insn,
+                        &mut regs,
+                        &mut type_call_cache,
+                    ));
                 }
 
                 // ── Cold/slow opcodes (out-of-line) ──────────────────────
@@ -1448,17 +1496,13 @@ impl Interpreter {
         }
     }
 
-    /// Shared out-of-line dispatcher for fused global builtin opcodes
-    /// (`TypeIsGlobal`, `TypeIsGlobalJump`, `CallGlobalUnary`, and
-    /// `IsInstanceGlobal`) (#4154, #4163).
-    ///
-    /// Sharing one `#[inline(never)]` entry keeps `run_bytecode_inner_impl`'s
-    /// switch table, unwind edges, and stack frame identical to baseline while
-    /// validating global bindings from `code.global_cache` in a single
-    /// `self.env.borrow()` with zero `OpaqueSlot` allocation and zero refcount
-    /// traffic.
+    /// Dedicated out-of-line dispatcher for fused `TypeIsGlobal` /
+    /// `TypeIsGlobalJump` (#4154, #4200): keeps register spills minimal by
+    /// extracting `(arg, type_name_idx, target_name_idx)` once and invoking
+    /// `try_exec_type_is_global_fast` once, isolated from `CallGlobalUnary`
+    /// and `IsInstanceGlobal`.
     #[inline(never)]
-    fn exec_fused_global_builtin_insn(
+    fn exec_type_is_global_insn(
         &mut self,
         code: &crate::bytecode::FnCode,
         insn: &crate::bytecode::Insn,
@@ -1466,118 +1510,147 @@ impl Interpreter {
         type_call_cache: &mut *const (),
         jump_off: &mut i32,
     ) -> Result<()> {
-        match *insn {
-            crate::bytecode::Insn::CallGlobalUnary {
-                dst,
+        let (arg_reg, type_name_idx, target_name_idx) = match *insn {
+            crate::bytecode::Insn::TypeIsGlobal {
                 arg,
-                name_idx,
-                expected_tag,
-            } => {
-                let result = match self.try_exec_call_global_unary_fast(
-                    code,
-                    &regs[arg as usize],
-                    name_idx,
-                    expected_tag,
-                    type_call_cache,
-                ) {
-                    Some(value) => value,
-                    None => self.exec_call_global_unary_slow(
-                        code,
-                        regs,
-                        arg,
-                        name_idx,
-                        code.num_locals,
-                    )?,
-                };
-                regs[dst as usize] = result;
-                Ok(())
+                type_name_idx,
+                target_name_idx,
+                ..
             }
-            crate::bytecode::Insn::IsInstanceGlobal {
-                dst,
+            | crate::bytecode::Insn::TypeIsGlobalJump {
+                arg,
+                type_name_idx,
+                target_name_idx,
+                ..
+            } => (arg, type_name_idx, target_name_idx),
+            _ => unreachable!("exec_type_is_global_insn called for non-TypeIsGlobal insn"),
+        };
+        let matched = match self.try_exec_type_is_global_fast(
+            code,
+            &regs[arg_reg as usize],
+            type_name_idx,
+            target_name_idx,
+            type_call_cache,
+        ) {
+            Some(m) => m,
+            None => self.exec_type_is_global_slow(
+                code,
+                regs,
+                arg_reg,
+                type_name_idx,
+                target_name_idx,
+                code.num_locals,
+            )?,
+        };
+        match *insn {
+            crate::bytecode::Insn::TypeIsGlobal { dst, is_not, .. } => {
+                regs[dst as usize] = Value::bool_(matched ^ is_not);
+            }
+            crate::bytecode::Insn::TypeIsGlobalJump {
+                jump_if_match,
+                offset,
+                ..
+            } => {
+                if matched == jump_if_match {
+                    *jump_off = offset;
+                }
+            }
+            _ => unreachable!(),
+        }
+        Ok(())
+    }
+
+    /// Zero-spill out-of-line dispatcher for non-jumping fused global builtin
+    /// opcodes (`CallGlobalUnary` and `IsInstanceGlobal`, #4163, #4200),
+    /// delegating each to its own lean `#[inline(never)]` body so neither
+    /// spills the other's registers.
+    #[inline(never)]
+    fn exec_fused_global_builtin_insn(
+        &mut self,
+        code: &crate::bytecode::FnCode,
+        insn: &crate::bytecode::Insn,
+        regs: &mut RegSlice,
+        type_call_cache: &mut *const (),
+    ) -> Result<()> {
+        match *insn {
+            crate::bytecode::Insn::CallGlobalUnary { .. } => {
+                self.exec_call_global_unary_insn(code, insn, regs, type_call_cache)
+            }
+            crate::bytecode::Insn::IsInstanceGlobal { .. } => {
+                self.exec_isinstance_global_insn(code, insn, regs)
+            }
+            _ => unreachable!("exec_fused_global_builtin_insn called for non-fused insn"),
+        }
+    }
+
+    #[inline(never)]
+    fn exec_call_global_unary_insn(
+        &mut self,
+        code: &crate::bytecode::FnCode,
+        insn: &crate::bytecode::Insn,
+        regs: &mut RegSlice,
+        type_call_cache: &mut *const (),
+    ) -> Result<()> {
+        let crate::bytecode::Insn::CallGlobalUnary {
+            dst,
+            arg,
+            name_idx,
+            expected_tag,
+        } = *insn
+        else {
+            unreachable!("exec_call_global_unary_insn called for non-CallGlobalUnary insn");
+        };
+        let result = match self.try_exec_call_global_unary_fast(
+            code,
+            &regs[arg as usize],
+            name_idx,
+            expected_tag,
+            type_call_cache,
+        ) {
+            Some(value) => value,
+            None => self.exec_call_global_unary_slow(code, regs, arg, name_idx, code.num_locals)?,
+        };
+        regs[dst as usize] = result;
+        Ok(())
+    }
+
+    #[inline(never)]
+    fn exec_isinstance_global_insn(
+        &mut self,
+        code: &crate::bytecode::FnCode,
+        insn: &crate::bytecode::Insn,
+        regs: &mut RegSlice,
+    ) -> Result<()> {
+        let crate::bytecode::Insn::IsInstanceGlobal {
+            dst,
+            arg,
+            fn_name_idx,
+            t0_idx,
+            t1_idx,
+        } = *insn
+        else {
+            unreachable!("exec_isinstance_global_insn called for non-IsInstanceGlobal insn");
+        };
+        let result = match self.try_exec_isinstance_global_fast(
+            code,
+            &regs[arg as usize],
+            fn_name_idx,
+            t0_idx,
+            t1_idx,
+        ) {
+            Some(matched) => Value::bool_(matched),
+            None => self.exec_isinstance_global_slow(
+                code,
+                regs,
                 arg,
                 fn_name_idx,
                 t0_idx,
                 t1_idx,
-            } => {
-                let result = match self.try_exec_isinstance_global_fast(
-                    code,
-                    &regs[arg as usize],
-                    fn_name_idx,
-                    t0_idx,
-                    t1_idx,
-                ) {
-                    Some(matched) => Value::bool_(matched),
-                    None => self.exec_isinstance_global_slow(
-                        code,
-                        regs,
-                        arg,
-                        fn_name_idx,
-                        t0_idx,
-                        t1_idx,
-                        code.num_locals,
-                    )?,
-                };
-                regs[dst as usize] = result;
-                Ok(())
-            }
-            crate::bytecode::Insn::TypeIsGlobal {
-                dst,
-                arg,
-                type_name_idx,
-                target_name_idx,
-                is_not,
-            } => {
-                let matched = match self.try_exec_type_is_global_fast(
-                    code,
-                    &regs[arg as usize],
-                    type_name_idx,
-                    target_name_idx,
-                    type_call_cache,
-                ) {
-                    Some(m) => m,
-                    None => self.exec_type_is_global_slow(
-                        code,
-                        regs,
-                        arg,
-                        type_name_idx,
-                        target_name_idx,
-                        code.num_locals,
-                    )?,
-                };
-                regs[dst as usize] = Value::bool_(matched ^ is_not);
-                Ok(())
-            }
-            crate::bytecode::Insn::TypeIsGlobalJump {
-                arg,
-                type_name_idx,
-                target_name_idx,
-                jump_if_match,
-                offset,
-            } => {
-                let matched = match self.try_exec_type_is_global_fast(
-                    code,
-                    &regs[arg as usize],
-                    type_name_idx,
-                    target_name_idx,
-                    type_call_cache,
-                ) {
-                    Some(m) => m,
-                    None => self.exec_type_is_global_slow(
-                        code,
-                        regs,
-                        arg,
-                        type_name_idx,
-                        target_name_idx,
-                        code.num_locals,
-                    )?,
-                };
-                if matched == jump_if_match {
-                    *jump_off = offset;
-                }
-                Ok(())
-            }
-            _ => unreachable!("exec_fused_global_builtin_insn called for non-fused insn"),
-        }
+                code.num_locals,
+            )?,
+        };
+        regs[dst as usize] = result;
+        Ok(())
     }
 
     #[inline(always)]
