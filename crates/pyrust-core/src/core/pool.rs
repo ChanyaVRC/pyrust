@@ -43,10 +43,12 @@ use std::alloc::{Layout, alloc, dealloc};
 use std::cell::{Cell, RefCell};
 use std::rc::Rc;
 
+use crate::environment::{EnvRef, Environment};
 use crate::gc_registry::gc_untrack;
 use crate::object_model::{
-    InstancePoolLane, ListInner, PyClass, PyDict, PyInstance, STR_SLICE_LAYOUT_SIZE, SetInner,
-    opaque_layout,
+    FnColdMeta, InstancePoolLane, ListInner, ParamBind, PyClass, PyDict, PyInstance,
+    STR_SLICE_LAYOUT_SIZE, SetInner, UserFunction, UserFunctionAnnotations, UserFunctionKind,
+    UserFunctionParam, UserFunctionParams, Value, opaque_layout,
 };
 
 pub(crate) type FreeListState = (*mut u8, usize);
@@ -82,6 +84,62 @@ pub(crate) const POOL_BYTES_MAX_CAP: usize = 128;
 /// (`POOL_INSTANCE_PLAIN`, `POOL_INSTANCE_EXC`, `POOL_INSTANCE_STOP_ITER`,
 /// `POOL_INSTANCE_AUX`, #4146, #4166).
 pub(crate) const POOL_INSTANCE_CAP: usize = 16;
+
+/// Bounded number of reset `Rc<UserFunction>` shells parked per thread (#4208).
+pub(crate) const POOL_USER_FUNCTION_CAP: usize = 16;
+
+/// Immortal dummy shared handles swapped into parked `UserFunction` shells so
+/// `POOL_USER_FUNCTION` never pins module globals, `FnColdMeta`, parameter
+/// descriptors, or `param_binds` (#4208).
+struct DummyPoolFn {
+    cold_meta: Rc<FnColdMeta>,
+    param_meta: Rc<[UserFunctionParam]>,
+    param_binds: Rc<Vec<ParamBind>>,
+    env: EnvRef,
+}
+
+impl DummyPoolFn {
+    fn new() -> Self {
+        Self {
+            cold_meta: Rc::new(FnColdMeta::empty("", "")),
+            param_meta: Rc::from([]),
+            param_binds: Rc::new(Vec::new()),
+            env: Environment::new(None),
+        }
+    }
+}
+
+/// Compile-time exhaustiveness guard for [`pool_user_function_recycle`] and
+/// `Value::user_function_regular_pooled` (#4208): adding or renaming any field
+/// on [`UserFunction`] stops compiling here until both pool reset and reuse
+/// paths are updated.
+#[allow(dead_code)]
+fn user_function_pool_fields_guard(func: UserFunction) {
+    let UserFunction {
+        id: _,
+        kind: _,
+        cold_meta: _,
+        name_overrides: _,
+        module: _,
+        doc: _,
+        attrs: _,
+        annotations: _,
+        defaults_override: _,
+        params: _,
+        param_binds: _,
+        memo_positional_parameter_count: _,
+        trampoline_arity: _,
+        self_bind: _,
+        env: _,
+        closure_cells: _,
+        is_memo_pure: _,
+        iterable_coroutine: _,
+        code_rebound: _,
+        gc: _,
+        precompiled_code: _,
+        wrapped_func: _,
+    } = func;
+}
 
 /// Bounded capacity (in `OpaqueSlot` slabs) of the per-thread opaque-value pool (#281).
 pub(crate) const POOL_OPAQUE_CAP: usize = 128;
@@ -254,6 +312,16 @@ thread_local! {
     /// Bounded aux `PyInstance` pool (`aux` with `native_slots.cap == 0`,
     /// unspilled `member_slots`, `native_state == None`, #4146).
     static POOL_INSTANCE_AUX: RefCell<Vec<Rc<RefCell<PyInstance>>>> =
+        const { RefCell::new(Vec::new()) };
+
+    /// Immortal untracked dummy handles swapped into parked `UserFunction`
+    /// shells so no module globals or compiled metadata are ever pinned in
+    /// `POOL_USER_FUNCTION` (#4208). Declared before `POOL_USER_FUNCTION` for
+    /// reverse-order TLS teardown safety.
+    static DUMMY_POOL_FN: DummyPoolFn = DummyPoolFn::new();
+
+    /// Bounded pool of reset, GC-untracked `Rc<UserFunction>` shells (#4208).
+    static POOL_USER_FUNCTION: RefCell<Vec<Rc<UserFunction>>> =
         const { RefCell::new(Vec::new()) };
 
     /// Test-only counter of `pool_opaque_alloc` calls on the current thread so
@@ -587,6 +655,111 @@ pub(crate) fn pool_instance_take_aux() -> Option<Rc<RefCell<PyInstance>>> {
         .flatten()
 }
 
+/// Park an already-reset, GC-untracked `Rc<UserFunction>` in
+/// `POOL_USER_FUNCTION`.
+///
+/// Kept `#[inline(never)]` so the TLS `try_with` closure and borrow guard stay
+/// off [`pool_user_function_recycle`]'s drop frame (preserving X15 drop depth,
+/// #4208).
+#[inline(never)]
+fn pool_user_function_park(rc: Rc<UserFunction>) {
+    let _ = POOL_USER_FUNCTION.try_with(move |pool| {
+        if let Ok(mut pool) = pool.try_borrow_mut()
+            && pool.len() < POOL_USER_FUNCTION_CAP
+        {
+            pool.push(rc);
+        }
+    });
+}
+
+/// Recycle a uniquely owned dropped `Rc<UserFunction>` shell (#4208).
+///
+/// Untracks from GC, swaps `cold_meta`/`params.meta`/`param_binds`/`env` to
+/// immortal thread-local dummies, resets every mutable/optional field, and
+/// drops all previous payloads *before* borrowing `POOL_USER_FUNCTION` so
+/// re-entrant drops cannot contend on the TLS pool `RefCell` and no user
+/// globals, compiled `FnCode`, defaults, closures, or overrides are ever pinned.
+#[inline(never)]
+pub(crate) fn pool_user_function_recycle(mut rc: Rc<UserFunction>) {
+    // Skip recycling during thread teardown (when `ACTIVE_TLS` has already been
+    // cleared by `HotTlsOwner::drop`), so lazy `DUMMY_POOL_FN` init can never
+    // reach `Environment::new(None)` -> `active_tls()` after `HOME_TLS` is gone.
+    if crate::gil_tls::peek_active_tls().is_none() {
+        return;
+    }
+    let Ok((dummy_cold_meta, dummy_param_meta, dummy_param_binds, dummy_env)) = DUMMY_POOL_FN
+        .try_with(|d| {
+            (
+                Rc::clone(&d.cold_meta),
+                Rc::clone(&d.param_meta),
+                Rc::clone(&d.param_binds),
+                Rc::clone(&d.env),
+            )
+        })
+    else {
+        return;
+    };
+    let Some(func) = Rc::get_mut(&mut rc) else {
+        return;
+    };
+    // Untrack from cyclic GC before dropping inner payloads or parking so a
+    // parked shell never appears in `gc.get_objects()` or a collection pass.
+    gc_untrack(&func.gc);
+    func.id = 0;
+    func.kind = UserFunctionKind::Regular;
+    let old_cold_meta = std::mem::replace(&mut func.cold_meta, dummy_cold_meta);
+    let old_name_overrides = func.name_overrides.get_mut().take();
+    let old_module = std::mem::replace(func.module.get_mut(), Value::none());
+    let old_doc = std::mem::replace(func.doc.get_mut(), Value::none());
+    let old_attrs = func.attrs.get_mut().take();
+    let old_annotations =
+        std::mem::replace(func.annotations.get_mut(), UserFunctionAnnotations::Empty);
+    let old_defaults_override = func.defaults_override.get_mut().take();
+    let old_params = std::mem::replace(
+        &mut func.params,
+        UserFunctionParams::from_meta(dummy_param_meta),
+    );
+    let old_param_binds = std::mem::replace(&mut func.param_binds, dummy_param_binds);
+    func.memo_positional_parameter_count = 0;
+    *func.trampoline_arity.get_mut() = UserFunction::TRAMPOLINE_INELIGIBLE;
+    func.self_bind = None;
+    let old_env = std::mem::replace(&mut func.env, dummy_env);
+    let old_closure_cells = std::mem::take(&mut func.closure_cells);
+    *func.is_memo_pure.get_mut() = false;
+    *func.iterable_coroutine.get_mut() = false;
+    *func.code_rebound.get_mut() = false;
+    let old_precompiled_code = func.precompiled_code.take();
+    let old_wrapped_func = func.wrapped_func.take();
+
+    // Drop every replaced payload before touching `POOL_USER_FUNCTION`.
+    drop((
+        old_cold_meta,
+        old_name_overrides,
+        old_module,
+        old_doc,
+        old_attrs,
+        old_annotations,
+        old_defaults_override,
+        old_params,
+        old_param_binds,
+        old_env,
+        old_closure_cells,
+        old_precompiled_code,
+        old_wrapped_func,
+    ));
+
+    pool_user_function_park(rc);
+}
+
+/// Pop a recycled empty `Rc<UserFunction>` shell, if any (#4208).
+#[inline]
+pub(crate) fn pool_user_function_take() -> Option<Rc<UserFunction>> {
+    POOL_USER_FUNCTION
+        .try_with(|pool| pool.try_borrow_mut().ok().and_then(|mut p| p.pop()))
+        .ok()
+        .flatten()
+}
+
 #[cfg(test)]
 pub(crate) fn pool_list_len() -> usize {
     POOL_LIST.with(|pool| pool.borrow().len())
@@ -620,6 +793,11 @@ pub(crate) fn pool_instance_stop_iter_len() -> usize {
 #[cfg(test)]
 pub(crate) fn pool_instance_aux_len() -> usize {
     POOL_INSTANCE_AUX.with(|pool| pool.borrow().len())
+}
+
+#[cfg(test)]
+pub(crate) fn pool_user_function_len() -> usize {
+    POOL_USER_FUNCTION.with(|pool| pool.borrow().len())
 }
 
 #[cfg(test)]
@@ -1186,5 +1364,226 @@ mod tests {
                 std::hash::Hasher::finish(&h3)
             );
         }
+    }
+
+    #[test]
+    fn user_function_pool_recycles_resets_all_fields_and_respects_vetoes_and_gc() {
+        use std::rc::Rc;
+
+        std::thread::spawn(|| {
+            assert_eq!(super::pool_user_function_len(), 0);
+            let tracked_before = crate::gc_tracked_count();
+
+            let user_env = crate::Environment::new(None);
+            let cold_meta = Rc::new(crate::FnColdMeta::empty("f", "outer.<locals>.f"));
+            let param_binds = Rc::new(vec![crate::ParamBind::Reg(0)]);
+            let code_payload: Rc<dyn std::any::Any> = Rc::new(999_u64);
+            let default_obj = crate::Value::list_empty();
+            let doc_obj = crate::Value::string("docstring");
+            let mod_obj = crate::Value::string("my_mod");
+            let builtins_obj = crate::Value::dict_empty_pooled();
+            let cells: smallvec::SmallVec<[crate::CellSlot; 2]> = smallvec::smallvec![
+                crate::CellSlot::new(crate::Value::int(1)),
+                crate::CellSlot::new(crate::Value::int(2)),
+                crate::CellSlot::new(crate::Value::int(3)),
+            ];
+            let tracked_with_aux = crate::gc_tracked_count();
+
+            let f1 = crate::Value::user_function_regular_pooled(
+                Rc::clone(&cold_meta),
+                mod_obj.clone(),
+                doc_obj.clone(),
+                crate::UserFunctionAnnotations::Materialized(crate::Value::dict_empty_pooled()),
+                crate::UserFunctionParams::with_meta_and_defaults(
+                    Rc::from([]),
+                    crate::UserFunctionDefaults::from_slice(std::slice::from_ref(&default_obj)),
+                ),
+                Rc::clone(&param_binds),
+                1,
+                1,
+                Some(0),
+                Rc::clone(&user_env),
+                cells,
+                true,
+                Some(Rc::clone(&code_payload)),
+                Some(builtins_obj.clone()),
+            );
+            assert_eq!(crate::gc_tracked_count(), tracked_with_aux + 1);
+            let f1_id = {
+                let crate::ValueKind::UserFunction(rc) = f1.kind() else {
+                    panic!("expected UserFunction");
+                };
+                rc.set_user_name("mutated".to_string());
+                rc.set_user_qualname("mutated_q".to_string());
+                rc.set_defaults_override(crate::Value::tuple_from_slice(&[crate::Value::int(42)]));
+                rc.set_kwdefaults_override(crate::Value::dict_empty_pooled());
+                *rc.attrs.borrow_mut() = Some(Rc::new(std::cell::RefCell::new(
+                    crate::Value::dict_empty_pooled(),
+                )));
+                rc.iterable_coroutine.set(true);
+                rc.code_rebound.set(true);
+                rc.id
+            };
+
+            // Live alias prevents parking.
+            let alias = f1.clone();
+            drop(f1);
+            assert_eq!(super::pool_user_function_len(), 0);
+            drop(alias);
+
+            // Parked: untracked from GC, zero retention of env/code/cold_meta/defaults/builtins.
+            assert_eq!(super::pool_user_function_len(), 1);
+            assert_eq!(crate::gc_tracked_count(), tracked_with_aux);
+            assert_eq!(Rc::strong_count(&user_env), 1);
+            assert_eq!(Rc::strong_count(&cold_meta), 1);
+            assert_eq!(Rc::strong_count(&param_binds), 1);
+            assert_eq!(Rc::strong_count(&code_payload), 1);
+            assert_eq!(default_obj.refcount(), 1);
+            assert_eq!(builtins_obj.refcount(), 1);
+
+            // Reuse pops from pool, assigns a fresh monotonic fn id, and leaves zero stale state.
+            let f2 = crate::Value::user_function_regular_pooled(
+                Rc::clone(&cold_meta),
+                crate::Value::string("__main__"),
+                crate::Value::none(),
+                crate::UserFunctionAnnotations::Empty,
+                crate::UserFunctionParams::empty(),
+                Rc::clone(&param_binds),
+                0,
+                crate::UserFunction::TRAMPOLINE_INELIGIBLE,
+                None,
+                Rc::clone(&user_env),
+                smallvec::SmallVec::new(),
+                false,
+                None,
+                None,
+            );
+            assert_eq!(super::pool_user_function_len(), 0);
+            assert_eq!(crate::gc_tracked_count(), tracked_with_aux + 1);
+            let f2_rc = {
+                let crate::ValueKind::UserFunction(rc) = f2.kind() else {
+                    panic!("expected UserFunction");
+                };
+                assert!(rc.id > f1_id, "recycled function must get a fresh fn id");
+                assert_eq!(rc.effective_name(), "f");
+                assert_eq!(rc.effective_qualname(), "outer.<locals>.f");
+                assert!(rc.name_overrides.borrow().is_none());
+                assert!(rc.attrs.borrow().is_none());
+                assert!(rc.defaults_override.borrow().is_none());
+                assert!(matches!(
+                    *rc.annotations.borrow(),
+                    crate::UserFunctionAnnotations::Empty
+                ));
+                assert!(rc.params.defaults.is_empty());
+                assert!(rc.closure_cells.is_empty());
+                assert!(!rc.closure_cells.spilled());
+                assert!(!rc.is_memo_pure.get());
+                assert!(!rc.iterable_coroutine.get());
+                assert!(!rc.code_rebound.get());
+                assert!(rc.precompiled_code.is_none());
+                assert!(rc.wrapped_func.is_none());
+                assert!(rc.builtins_override().is_none());
+                Rc::clone(rc)
+            };
+
+            // Live `Weak<UserFunction>` vetoes recycling cleanly.
+            let weak = Rc::downgrade(&f2_rc);
+            drop(f2_rc);
+            drop(f2);
+            assert_eq!(super::pool_user_function_len(), 0);
+            assert!(weak.upgrade().is_none());
+
+            // Live `WeakOpaqueSlot` (`WeakValueCache`) vetoes recycling cleanly.
+            let f3 = crate::Value::user_function_regular_pooled(
+                Rc::clone(&cold_meta),
+                crate::Value::none(),
+                crate::Value::none(),
+                crate::UserFunctionAnnotations::Empty,
+                crate::UserFunctionParams::empty(),
+                Rc::clone(&param_binds),
+                0,
+                crate::UserFunction::TRAMPOLINE_INELIGIBLE,
+                None,
+                Rc::clone(&user_env),
+                smallvec::SmallVec::new(),
+                false,
+                None,
+                None,
+            );
+            let weak_slot = crate::WeakValueCache::new(&f3).expect("function is opaque-cacheable");
+            drop(f3);
+            assert_eq!(super::pool_user_function_len(), 0);
+            assert!(weak_slot.upgrade().is_none());
+
+            // Pool capacity bound is strictly enforced.
+            let batch: Vec<crate::Value> = (0..super::POOL_USER_FUNCTION_CAP + 4)
+                .map(|_| {
+                    crate::Value::user_function_regular_pooled(
+                        Rc::clone(&cold_meta),
+                        crate::Value::none(),
+                        crate::Value::none(),
+                        crate::UserFunctionAnnotations::Empty,
+                        crate::UserFunctionParams::empty(),
+                        Rc::clone(&param_binds),
+                        0,
+                        crate::UserFunction::TRAMPOLINE_INELIGIBLE,
+                        None,
+                        Rc::clone(&user_env),
+                        smallvec::SmallVec::new(),
+                        false,
+                        None,
+                        None,
+                    )
+                })
+                .collect();
+            drop(batch);
+            assert_eq!(
+                super::pool_user_function_len(),
+                super::POOL_USER_FUNCTION_CAP
+            );
+            drop((default_obj, doc_obj, mod_obj, builtins_obj));
+            assert_eq!(crate::gc_tracked_count(), tracked_before);
+        })
+        .join()
+        .expect("user_function pool test thread");
+    }
+
+    #[test]
+    fn user_function_dropped_during_tls_teardown_does_not_reinit_home_tls() {
+        use std::cell::RefCell;
+        use std::rc::Rc;
+
+        crate::gil_local! {
+            static TEARDOWN_FN_HOLDER: RefCell<Option<crate::Value>> = const { RefCell::new(None) };
+        }
+
+        // Spawn a fresh thread where `DUMMY_POOL_FN` is never initialized before
+        // `HotTlsOwner::drop` tears down `TEARDOWN_FN_HOLDER`.
+        std::thread::spawn(|| {
+            let user_env = crate::Environment::new(None);
+            let cold_meta = Rc::new(crate::FnColdMeta::empty("teardown", "teardown"));
+            let param_binds = Rc::new(Vec::new());
+            let f = crate::Value::user_function_regular_pooled(
+                cold_meta,
+                crate::Value::none(),
+                crate::Value::none(),
+                crate::UserFunctionAnnotations::Empty,
+                crate::UserFunctionParams::empty(),
+                param_binds,
+                0,
+                crate::UserFunction::TRAMPOLINE_INELIGIBLE,
+                None,
+                user_env,
+                smallvec::SmallVec::new(),
+                false,
+                None,
+                None,
+            );
+            TEARDOWN_FN_HOLDER.with(|slot| {
+                *slot.borrow_mut() = Some(f);
+            });
+        })
+        .join()
+        .expect("thread teardown dropping UserFunction must not panic");
     }
 }

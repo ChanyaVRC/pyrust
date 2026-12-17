@@ -250,11 +250,7 @@ fn vm_tramp_check_gate<'a>(
     debug_assert!(!callee_code.has_own_cells());
     let slots = callee_code.num_regs as usize + extra_slots;
     if tramp_arena.capacity() == 0 {
-        // Reserve once while no slices are live so later `resize`s never
-        // reallocate (which would dangle saved/active `RegSlice`s across both
-        // this entry and any enclosing nested VM entries).
-        debug_assert!(tramp_arena.is_empty());
-        tramp_arena.reserve_exact(TRAMP_ARENA_CAPACITY);
+        vm_tramp_arena_init(tramp_arena);
     }
     let base = tramp_arena.len();
     if base
@@ -383,6 +379,14 @@ fn vm_exc_table_covers(code: &crate::bytecode::FnCode, insn_pc: usize) -> bool {
 }
 
 impl Interpreter {
+    /// Cold helper for cross-module trampoline calls (`!Rc::ptr_eq(&self.env, &callee_env)`):
+    /// keeps `Rc::clone` out of the inlined `vm_tramp_commit_frame` fast path (#4208).
+    #[cold]
+    #[inline(never)]
+    fn vm_tramp_swap_env(&mut self, callee_env: &pyrust_core::EnvRef) -> pyrust_core::EnvRef {
+        std::mem::replace(&mut self.env, Rc::clone(callee_env))
+    }
+
     /// Finalize a call-trampoline frame switch after parameters have been bound
     /// into `self.tramp_arena[base .. base + num_regs]`.
     #[allow(clippy::too_many_arguments)]
@@ -413,7 +417,7 @@ impl Interpreter {
         let saved_env = if Rc::ptr_eq(&self.env, &view_fn.env) {
             None
         } else {
-            Some(std::mem::replace(&mut self.env, Rc::clone(&view_fn.env)))
+            Some(self.vm_tramp_swap_env(&view_fn.env))
         };
         // Freevar-only closures (`own_cell_count == 0`) borrow `f.closure_cells`
         // directly with zero allocation; `VmFrameView`'s `FrameOwner` keeps `f`
@@ -844,11 +848,11 @@ impl Interpreter {
     }
 
     /// Out-of-line entry for `CallFastCallee::BoundMethod` in `Insn::Call`
-    /// (#4167): skips `probe_builtin_vectorcall` and `func_val.clone()` on the
-    /// hot path, enters `vm_tramp_try_method_owned` directly, and handles
-    /// variadic (`*args`/`**kwargs`), hooks-armed, and generic fallback calls
-    /// while keeping `run_bytecode_inner_impl` compact and `CallFastCallee`
-    /// free of a second `Drop` payload.
+    /// (#4167, #4208): validates hooks and the trampoline gate *before*
+    /// cloning `function`/`receiver` or allocating `Value::py_instance`, runs
+    /// the single gate check directly into `tramp_arena`, and outlines
+    /// variadic / hooks-armed / generic fallbacks into a `#[cold]` helper so
+    /// their stack frames never inflate the hot `bm_call0` path.
     #[inline(never)]
     fn vm_exec_bound_method_call(
         &mut self,
@@ -857,20 +861,112 @@ impl Interpreter {
         argc: u8,
         st: &mut UnwindState,
     ) -> Result<TrampEnter<()>> {
-        let fast_target = match st.regs[func_reg as usize].kind() {
-            ValueKind::BoundMethod { function, receiver }
-                if vm_tramp_arity_may_fit(function.trampoline_arity.get(), (argc as usize) + 1) =>
-            {
-                Some((Rc::clone(function), Value::py_instance(Rc::clone(receiver))))
-            }
-            _ => None,
+        let nsupplied = (argc as usize) + 1;
+        let fast_entry = if self.vm_hooks_flags & VM_HOOK_FRAME_EVENTS == 0
+            && st.exc_handlers.is_empty()
+            && let ValueKind::BoundMethod { function, receiver } = st.regs[func_reg as usize].kind()
+            && let Some((callee_code, base)) = vm_tramp_check_gate(
+                function,
+                st.exc_handlers,
+                nsupplied,
+                0,
+                &mut self.tramp_arena,
+            ) {
+            Some((
+                base,
+                callee_code.num_regs as usize,
+                callee_code.num_locals,
+                callee_code.num_iters,
+                callee_code.is_class_method,
+                callee_code as *const crate::bytecode::FnCode,
+                function.trampoline_arity.get() as usize,
+                Rc::clone(function),
+                Rc::clone(receiver),
+            ))
+        } else {
+            None
         };
-        if let Some((f, recv)) = fast_target {
-            match self.vm_tramp_try_method_owned(func_reg, f, recv, func_reg + 1, argc, st)? {
-                TrampEnter::Fallback(()) => {}
-                other => return Ok(other),
+        if let Some((
+            base,
+            num_regs,
+            callee_num_locals,
+            callee_num_iters,
+            callee_is_class_method,
+            callee_code_ptr,
+            arity,
+            f,
+            recv_rc,
+        )) = fast_entry
+        {
+            // SAFETY: `st.call_depth_cell` was installed from
+            // `call_depth_cell()` on the current OS thread at
+            // `run_bytecode_inner`.
+            let Some(depth_guard) = (unsafe {
+                CallDepthGuard::try_enter_with(st.call_depth_cell, max_call_depth(self))
+            }) else {
+                return Ok(TrampEnter::UnwindErr(self.recursion_limit_error()?));
+            };
+            debug_assert_eq!(self.tramp_arena.len(), base);
+            // SAFETY: `vm_tramp_check_gate` verified `base + num_regs <= capacity`,
+            // `arity <= num_regs`, and `param_binds[0..arity] == Reg(0..arity)`.
+            unsafe {
+                let dst_ptr = self.tramp_arena.as_mut_ptr().add(base);
+                dst_ptr.write(Value::py_instance(recv_rc));
+                if argc != 0 {
+                    let args_base = func_reg + 1;
+                    let start = args_base as usize;
+                    let args_slice = &(**st.regs)[start..start + argc as usize];
+                    for (i, arg) in args_slice.iter().enumerate() {
+                        if arg.is_unset() {
+                            return Ok(TrampEnter::VmErr(vm_tramp_cleanup_unset_arg(
+                                dst_ptr,
+                                1 + i,
+                                st.regs,
+                                args_base + i as u32,
+                                *st.num_locals,
+                            )));
+                        }
+                        dst_ptr.add(1 + i).write(arg.clone());
+                    }
+                }
+                if nsupplied < arity {
+                    vm_tramp_write_omitted_defaults_uninit(dst_ptr, &f, nsupplied, arity);
+                }
+                for i in arity..num_regs {
+                    dst_ptr.add(i).write(Value::unset());
+                }
+                self.tramp_arena.set_len(base + num_regs);
             }
+            self.vm_tramp_commit_frame(
+                func_reg,
+                base,
+                num_regs,
+                callee_code_ptr,
+                callee_num_locals,
+                callee_num_iters,
+                callee_is_class_method,
+                f,
+                depth_guard,
+                None,
+                st,
+            );
+            return Ok(TrampEnter::Entered);
         }
+        self.vm_exec_bound_method_call_slow(code, func_reg, argc, st)
+    }
+
+    /// Cold fallback for [`Self::vm_exec_bound_method_call`] when hooks are
+    /// armed, dynamic exception handlers are active, or the bound method is
+    /// variadic / trampoline-ineligible (#4208).
+    #[cold]
+    #[inline(never)]
+    fn vm_exec_bound_method_call_slow(
+        &mut self,
+        code: &crate::bytecode::FnCode,
+        func_reg: u32,
+        argc: u8,
+        st: &mut UnwindState,
+    ) -> Result<TrampEnter<()>> {
         let site_pc = *st.pc - 1;
         let func_val = st.regs[func_reg as usize].clone();
         if let ValueKind::BoundMethod { function, receiver } = func_val.kind() {
@@ -2217,66 +2313,162 @@ impl Interpreter {
         }
     }
 
+    /// Cold generator-drive return check for [`Self::vm_tramp_return`] (#4208):
+    /// returns `Ok(())` if the driven generator at `gen_drive_stack.last()`
+    /// consumed `value`, or hands `value` back via `Err(value)` when a nested
+    /// trampolined call inside the generator is returning instead.
+    #[cold]
+    #[inline(never)]
+    fn vm_tramp_try_gen_drive_return(
+        &mut self,
+        value: Value,
+        st: &mut UnwindState,
+    ) -> std::result::Result<(), Value> {
+        if self
+            .gen_drive_stack
+            .last()
+            .is_some_and(|g| g.tramp_floor as usize == self.tramp_stack.len())
+        {
+            self.vm_gen_drive_return(value, st);
+            Ok(())
+        } else {
+            Err(value)
+        }
+    }
+
+    /// Cold return path for [`Self::vm_tramp_return`] when the returning
+    /// trampoline frame has parked iterator slots (loop-bearing callee,
+    /// constructor, or binary dunder), a cross-module `saved_env`, a
+    /// `CallMemo` key, or active `vm_frame_caches` (#4208).
+    #[cold]
+    #[inline(never)]
+    fn vm_tramp_return_slow(&mut self, value: Value, st: &mut UnwindState) -> Option<Value> {
+        if let Some(top) = self.tramp_stack.last()
+            && top.parked_iter_slots != NO_PARKED_ITER_SLOTS
+        {
+            let parked_handle = top.parked_iter_slots;
+            if top.dst & TRAMP_DST_NONPLAIN_RETURN != 0 {
+                if top.dst & TRAMP_DST_CONSTRUCTOR != 0 {
+                    self.vm_tramp_constructor_return(value, st);
+                } else {
+                    self.vm_tramp_dunder_return(value, st);
+                }
+                return None;
+            }
+            self.vm_tramp_unpark_iter_slots(parked_handle, st.iters, st.iter_next_cache);
+        }
+        let saved = self.tramp_stack.pop().unwrap();
+        let detached_view = self.detach_vm_frame_view();
+        let memo_key = saved.memo_key;
+        Value::truncate_values(&mut self.tramp_arena, *st.tramp_active_base);
+        *st.tramp_active_base = saved.saved_base;
+        *st.regs = saved.saved_regs;
+        *st.cells = saved.saved_cells;
+        *st.pc = saved.saved_pc;
+        // Restore the caller's code / locals / env BEFORE dropping the
+        // detached frame view (whose `FrameOwner` keeps the callee's
+        // `FnCode` alive, #2924) and finalizing any escaping frame cache
+        // (#3028).
+        *st.code_ptr = saved.saved_code_ptr;
+        *st.num_locals = saved.saved_num_locals;
+        if let Some(saved_env) = saved.saved_env {
+            self.env = saved_env;
+        }
+        // SAFETY: `st.call_depth_cell` was obtained from `call_depth_cell()`
+        // on the current OS thread at `run_bytecode_inner_impl` entry.
+        unsafe { saved._depth_guard.leave_with(st.call_depth_cell) };
+        drop(detached_view);
+        self.finish_pop_vm_frame_view();
+        if let Some(key) = memo_key {
+            self.finish_memoized_call(*key, &value);
+        }
+        st.regs[(saved.dst & !TRAMP_DST_FOR_ITER_NEXT) as usize] = value;
+        None
+    }
+
     /// Return `value` from the active frame: finalize a driven generator (#2253),
     /// pop a call-trampoline frame (#2234), or return `Some(value)` to exit the
     /// bottom VM frame.
+    ///
+    /// Fast path (#4208): for plain intra-module loop-free returns with no
+    /// active `vm_frame_caches` or `CallMemo` key, reads only the scalar fields
+    /// directly out of the popped `TrampFrame` and drops `VmFrameView` in place
+    /// (avoiding an 88 B `TrampFrame` + 48 B `VmFrameView` stack copy and all
+    /// cold drop glue inside `run_bytecode_inner_impl`).
     #[inline(always)]
-    fn vm_tramp_return(&mut self, value: Value, st: &mut UnwindState) -> Option<Value> {
-        if self.gen_drive_stack.len() > st.gen_base
-            && self
-                .gen_drive_stack
-                .last()
-                .is_some_and(|g| g.tramp_floor as usize == self.tramp_stack.len())
-        {
-            self.vm_gen_drive_return(value, st);
-            return None;
+    fn vm_tramp_return(&mut self, mut value: Value, st: &mut UnwindState) -> Option<Value> {
+        if self.gen_drive_stack.len() > st.gen_base {
+            match self.vm_tramp_try_gen_drive_return(value, st) {
+                Ok(()) => return None,
+                Err(v) => value = v,
+            }
         }
-        if self.tramp_stack.len() > st.tramp_base {
-            // First, while nothing of the frame is live across the out-of-line
-            // call: the loop-free path keeps just this test. A constructor
-            // frame (#3567) or binary-operator dunder frame (#3572) never
-            // carries `NO_PARKED_ITER_SLOTS`, so it leaves here for its own
-            // return; `TRAMP_DST_FOR_ITER_NEXT` returns inline below (#4167).
-            if let Some(top) = self.tramp_stack.last()
-                && top.parked_iter_slots != NO_PARKED_ITER_SLOTS
+        let tramp_len = self.tramp_stack.len();
+        if tramp_len > st.tramp_base {
+            // SAFETY: `tramp_len > st.tramp_base >= 0`, so `tramp_len - 1` is in bounds.
+            let top = unsafe { &*self.tramp_stack.as_ptr().add(tramp_len - 1) };
+            if top.parked_iter_slots != NO_PARKED_ITER_SLOTS
+                || top.saved_env.is_some()
+                || top.memo_key.is_some()
+                || self.vm_frame_caches.is_some()
             {
-                let parked_handle = top.parked_iter_slots;
-                if top.dst & TRAMP_DST_NONPLAIN_RETURN != 0 {
-                    if top.dst & TRAMP_DST_CONSTRUCTOR != 0 {
-                        self.vm_tramp_constructor_return(value, st);
-                    } else {
-                        self.vm_tramp_dunder_return(value, st);
-                    }
-                    return None;
-                }
-                self.vm_tramp_unpark_iter_slots(parked_handle, st.iters, st.iter_next_cache);
+                return self.vm_tramp_return_slow(value, st);
             }
-            let saved = self.tramp_stack.pop().unwrap();
-            let detached_view = self.detach_vm_frame_view();
-            let memo_key = saved.memo_key;
+            debug_assert_eq!(top.dst & TRAMP_DST_NONPLAIN_RETURN, 0);
+            // SAFETY: `top` is exclusively owned, `saved_env` and `memo_key`
+            // are verified `None` (no drop needed), and `tramp_frame_fields`
+            // enforces field exhaustiveness at compile time.
+            let (
+                depth_guard,
+                saved_regs,
+                saved_cells,
+                saved_pc,
+                dst,
+                saved_base,
+                saved_code_ptr,
+                saved_num_locals,
+            ) = unsafe {
+                let frame = self.tramp_stack.as_ptr().add(tramp_len - 1);
+                self.tramp_stack.set_len(tramp_len - 1);
+                (
+                    std::ptr::read(std::ptr::addr_of!((*frame)._depth_guard)),
+                    std::ptr::read(std::ptr::addr_of!((*frame).saved_regs)),
+                    std::ptr::read(std::ptr::addr_of!((*frame).saved_cells)),
+                    std::ptr::read(std::ptr::addr_of!((*frame).saved_pc)),
+                    std::ptr::read(std::ptr::addr_of!((*frame).dst)),
+                    std::ptr::read(std::ptr::addr_of!((*frame).saved_base)),
+                    std::ptr::read(std::ptr::addr_of!((*frame).saved_code_ptr)),
+                    std::ptr::read(std::ptr::addr_of!((*frame).saved_num_locals)),
+                )
+            };
             Value::truncate_values(&mut self.tramp_arena, *st.tramp_active_base);
-            *st.tramp_active_base = saved.saved_base;
-            *st.regs = saved.saved_regs;
-            *st.cells = saved.saved_cells;
-            *st.pc = saved.saved_pc;
-            // Restore the caller's code / locals / env BEFORE dropping the
-            // detached frame view (whose `FrameOwner` keeps the callee's
-            // `FnCode` alive, #2924) and finalizing any escaping frame cache
-            // (#3028).
-            *st.code_ptr = saved.saved_code_ptr;
-            *st.num_locals = saved.saved_num_locals;
-            if let Some(saved_env) = saved.saved_env {
-                self.env = saved_env;
-            }
+            *st.tramp_active_base = saved_base;
+            *st.regs = saved_regs;
+            *st.cells = saved_cells;
+            *st.pc = saved_pc;
+            *st.code_ptr = saved_code_ptr;
+            *st.num_locals = saved_num_locals;
             // SAFETY: `st.call_depth_cell` was obtained from `call_depth_cell()`
             // on the current OS thread at `run_bytecode_inner_impl` entry.
-            unsafe { saved._depth_guard.leave_with(st.call_depth_cell) };
-            drop(detached_view);
-            self.finish_pop_vm_frame_view();
-            if let Some(key) = memo_key {
-                self.finish_memoized_call(*key, &value);
+            unsafe { depth_guard.leave_with(st.call_depth_cell) };
+            // Pop and drop the callee's `VmFrameView` in place AFTER restoring
+            // `code_ptr` (#2924); `vm_frame_caches` is verified `None`, so no
+            // locals sync or cache truncation applies.
+            let vlen = self.vm_frame_views.len();
+            if vlen != 0 {
+                // SAFETY: `vlen > 0`, so `vlen - 1` is an initialized element;
+                // shrinking `len` before `drop_in_place` prevents double-drop.
+                unsafe {
+                    let view_ptr = self.vm_frame_views.as_mut_ptr().add(vlen - 1);
+                    self.vm_frame_views.set_len(vlen - 1);
+                    debug_assert!(
+                        (*view_ptr).gen_frame().is_none(),
+                        "generator frame views must use the direct hot-path pop"
+                    );
+                    std::ptr::drop_in_place(view_ptr);
+                }
             }
-            st.regs[(saved.dst & !TRAMP_DST_FOR_ITER_NEXT) as usize] = value;
+            st.regs[(dst & !TRAMP_DST_FOR_ITER_NEXT) as usize] = value;
             return None;
         }
         Some(value)

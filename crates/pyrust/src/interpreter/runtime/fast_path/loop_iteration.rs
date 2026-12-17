@@ -99,10 +99,37 @@ pub(super) fn advance_loop_fast_state(
                 }
             }
         }
+        IterState::StrAsciiIndexed { value, pos } => {
+            advance_str_ascii_indexed(value, pos, regs, dst)
+        }
         IterState::PlainGenerator(_) => LoopFastOutcome::PlainGenerator,
         IterState::MapFast(_) => LoopFastOutcome::MapFast,
         IterState::UserDefined(_) => LoopFastOutcome::UserDefined,
         other => advance_loop_fast_state_slow(other, code, regs, pc, dst),
+    }
+}
+
+/// Hot out-of-line step for [`IterState::StrAsciiIndexed`] (#4208): emits
+/// single-byte inline ASCII strings via [`Value::string_ascii_byte`] directly
+/// from `as_bytes()[current]`, avoiding UTF-8/slice construction and `#[cold]`
+/// `.text` placement while staying `#[inline(never)]` so
+/// `run_bytecode_inner_impl`'s stack frame does not grow.
+#[inline(never)]
+fn advance_str_ascii_indexed(
+    value: &Value,
+    pos: &mut usize,
+    regs: &mut RegSlice,
+    dst: crate::bytecode::Reg,
+) -> LoopFastOutcome {
+    let current = *pos;
+    let bytes = value.as_str().map_or(&[][..], str::as_bytes);
+    if let Some(&byte) = bytes.get(current) {
+        debug_assert!(byte < 0x80, "StrAsciiIndexed must only wrap ASCII strings");
+        *pos = current + 1;
+        regs[dst as usize] = Value::string_ascii_byte(byte);
+        LoopFastOutcome::Advanced
+    } else {
+        LoopFastOutcome::Exhausted
     }
 }
 
@@ -209,17 +236,6 @@ fn advance_loop_fast_state_slow(
             unpack_pc,
             base,
         } => advance_value_indexed_pair(value, pos, regs, pc, dst, *unpack_pc, *base),
-        IterState::StrAsciiIndexed { value, pos } => {
-            let current = *pos;
-            let string = value.as_str().unwrap_or("");
-            if current < string.len() {
-                let value = Value::string(&string[current..current + 1]);
-                *pos = current + 1;
-                advanced_item!(value)
-            } else {
-                LoopFastOutcome::Exhausted
-            }
-        }
         IterState::BytesIndexed { value, pos } => {
             let current = *pos;
             let item = match value.kind() {
@@ -389,6 +405,7 @@ fn advance_loop_fast_state_slow(
         }
         IterState::Range { .. }
         | IterState::ValueIndexed { .. }
+        | IterState::StrAsciiIndexed { .. }
         | IterState::PlainGenerator(_)
         | IterState::MapFast(_)
         | IterState::UserDefined(_) => {

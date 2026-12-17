@@ -781,6 +781,44 @@ impl Value {
         Value::opaque(Opaque::UserFunction(f))
     }
 
+    /// Construct a GC-tracked regular `UserFunction` `Value`, reusing a parked
+    /// `Rc<UserFunction>` shell from `POOL_USER_FUNCTION` when available (#4208).
+    #[allow(clippy::too_many_arguments)]
+    #[inline]
+    pub fn user_function_regular_pooled(
+        cold_meta: Rc<FnColdMeta>,
+        module: Value,
+        doc: Value,
+        annotations: UserFunctionAnnotations,
+        params: UserFunctionParams,
+        param_binds: Rc<Vec<ParamBind>>,
+        memo_positional_parameter_count: u16,
+        trampoline_arity: u16,
+        self_bind: Option<u32>,
+        env: EnvRef,
+        closure_cells: smallvec::SmallVec<[crate::CellSlot; 2]>,
+        is_memo_pure: bool,
+        precompiled_code: Option<Rc<dyn Any>>,
+        builtins_override: Option<Value>,
+    ) -> Self {
+        Self::user_function(UserFunction::new_regular_pooled(
+            cold_meta,
+            module,
+            doc,
+            annotations,
+            params,
+            param_binds,
+            memo_positional_parameter_count,
+            trampoline_arity,
+            self_bind,
+            env,
+            closure_cells,
+            is_memo_pure,
+            precompiled_code,
+            builtins_override,
+        ))
+    }
+
     /// Construct a built-in function value.  Stored as a `UserFunction` with
     /// `kind = Builtin(name)` so the function machinery is unified (one Opaque
     /// variant for both user and built-in functions).  The per-name
@@ -1316,5 +1354,104 @@ impl Value {
             )
         };
         Value::from_bits(encode_nanbox_heap_pointer(TAG_OPAQUE_BITS, ptr))
+    }
+}
+
+impl UserFunction {
+    /// Construct a GC-tracked regular `Rc<UserFunction>`, reusing a parked shell
+    /// from `POOL_USER_FUNCTION` when available (#4208).
+    ///
+    /// Every created function receives a fresh monotonic [`next_fn_id()`] so
+    /// identity- and id-keyed caches (`CallMemo`, `fn_cache`) never alias across
+    /// recycled shells, and is registered with the cyclic GC via [`gc_track`].
+    #[allow(clippy::too_many_arguments)]
+    #[inline]
+    pub fn new_regular_pooled(
+        cold_meta: Rc<FnColdMeta>,
+        module: Value,
+        doc: Value,
+        annotations: UserFunctionAnnotations,
+        params: UserFunctionParams,
+        param_binds: Rc<Vec<ParamBind>>,
+        memo_positional_parameter_count: u16,
+        trampoline_arity: u16,
+        self_bind: Option<u32>,
+        env: EnvRef,
+        closure_cells: smallvec::SmallVec<[crate::CellSlot; 2]>,
+        is_memo_pure: bool,
+        precompiled_code: Option<Rc<dyn Any>>,
+        builtins_override: Option<Value>,
+    ) -> Rc<Self> {
+        let func = match crate::pool::pool_user_function_take() {
+            Some(mut rc) => {
+                let slot = Rc::get_mut(&mut rc).expect("recycled UserFunction is uniquely owned");
+                debug_assert!(!slot.gc.is_tracked());
+                debug_assert!(slot.name_overrides.get_mut().is_none());
+                debug_assert!(slot.attrs.get_mut().is_none());
+                debug_assert!(slot.defaults_override.get_mut().is_none());
+                debug_assert!(slot.closure_cells.is_empty());
+                debug_assert!(slot.precompiled_code.is_none());
+                debug_assert!(slot.wrapped_func.is_none());
+                slot.id = next_fn_id();
+                slot.kind = UserFunctionKind::Regular;
+                slot.cold_meta = cold_meta;
+                *slot.module.get_mut() = module;
+                *slot.doc.get_mut() = doc;
+                *slot.annotations.get_mut() = annotations;
+                slot.params = params;
+                slot.param_binds = param_binds;
+                slot.memo_positional_parameter_count = memo_positional_parameter_count;
+                *slot.trampoline_arity.get_mut() = trampoline_arity;
+                slot.self_bind = self_bind;
+                slot.env = env;
+                slot.closure_cells = closure_cells;
+                *slot.is_memo_pure.get_mut() = is_memo_pure;
+                *slot.iterable_coroutine.get_mut() = false;
+                *slot.code_rebound.get_mut() = false;
+                slot.precompiled_code = precompiled_code;
+                if let Some(builtins_val) = builtins_override {
+                    let ov = Box::new(FnNameOverrides {
+                        builtins: Some(builtins_val),
+                        ..FnNameOverrides::default()
+                    });
+                    *slot.name_overrides.get_mut() = Some(ov);
+                }
+                rc
+            }
+            None => {
+                let name_overrides = builtins_override.map(|builtins_val| {
+                    Box::new(FnNameOverrides {
+                        builtins: Some(builtins_val),
+                        ..FnNameOverrides::default()
+                    })
+                });
+                Rc::new(Self {
+                    id: next_fn_id(),
+                    kind: UserFunctionKind::Regular,
+                    cold_meta,
+                    name_overrides: RefCell::new(name_overrides),
+                    module: RefCell::new(module),
+                    doc: RefCell::new(doc),
+                    attrs: RefCell::new(None),
+                    annotations: RefCell::new(annotations),
+                    defaults_override: RefCell::new(None),
+                    params,
+                    param_binds,
+                    memo_positional_parameter_count,
+                    trampoline_arity: Cell::new(trampoline_arity),
+                    self_bind,
+                    env,
+                    closure_cells,
+                    is_memo_pure: Cell::new(is_memo_pure),
+                    iterable_coroutine: Cell::new(false),
+                    code_rebound: Cell::new(false),
+                    gc: GcLink::new(),
+                    precompiled_code,
+                    wrapped_func: None,
+                })
+            }
+        };
+        gc_track(&func);
+        func
     }
 }
