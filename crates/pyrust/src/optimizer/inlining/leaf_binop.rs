@@ -1,5 +1,12 @@
 // ─── Guarded leaf-call inlining ────────────────────────────────────────────────
 
+use std::collections::{HashMap, HashSet};
+
+use crate::ast::BinaryOp;
+use crate::bytecode::{CallInlineBinOpDesc, FnProto, Insn, InsnDesc, Reg, push_desc};
+use crate::optimizer::control_flow::{SourceLocs, SourceLocsBuilder, rewrite_offsets_with};
+use crate::optimizer::register_analysis::collect_writes;
+
 /// Insert a `CallInlineBinOp` guard before eligible two-argument leaf calls.
 ///
 /// Python function bindings are observable through live namespace aliases, so
@@ -33,7 +40,7 @@
 /// Jumps that target the sequence head are redirected to the guard (a loop
 /// whose body starts at the call keeps the guard on its hot path); jumps into
 /// the middle of the sequence simply run the original tail unoptimized.
-fn pass_inline_leaf_binop(
+pub(in crate::optimizer) fn pass_inline_leaf_binop(
     insns: Vec<Insn>,
     locs: &mut SourceLocs,
     descs: &mut Vec<InsnDesc>,

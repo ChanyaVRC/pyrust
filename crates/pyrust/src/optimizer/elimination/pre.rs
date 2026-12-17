@@ -1,5 +1,7 @@
 // ─── Partial Redundancy Elimination (PRE / Lazy Code Motion) ──────────────────
 
-include!("pre/types.rs");
-include!("pre/dataflow.rs");
-include!("pre/rewrite.rs");
+mod dataflow;
+mod rewrite;
+mod types;
+
+pub(in crate::optimizer) use rewrite::pass_pre;

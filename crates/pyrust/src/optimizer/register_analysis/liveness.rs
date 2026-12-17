@@ -1,15 +1,23 @@
 // ─── Register liveness helpers ────────────────────────────────────────────────
 
+use super::reads::{for_each_read, insn_reads_reg};
+use super::writes::for_each_write;
+#[cfg(test)]
+use super::writes::insn_writes_reg;
+use crate::bytecode::{Insn, InsnDesc};
+use crate::optimizer::control_flow::insn_jump_off;
+use crate::optimizer::effects::{insn_may_raise, is_control_flow, is_terminator};
+
 /// Returns `true` if `insn` is a backward branch (offset `< 0`), i.e. a loop
 /// back-edge.
 #[inline]
-fn insn_is_back_edge(insn: &Insn) -> bool {
+pub(in crate::optimizer) fn insn_is_back_edge(insn: &Insn) -> bool {
     crate::bytecode::insn_meta::insn_effects(insn)
         .contains(crate::bytecode::insn_meta::InsnEffects::BACK_EDGE)
 }
 
 #[cfg(test)]
-fn slice_has_back_edge(insns: &[Insn]) -> bool {
+pub(in crate::optimizer) fn slice_has_back_edge(insns: &[Insn]) -> bool {
     insns.iter().any(insn_is_back_edge)
 }
 
@@ -24,7 +32,12 @@ fn slice_has_back_edge(insns: &[Insn]) -> bool {
 /// only reason within a straight-line run.  Scans a tiny fixed window — a
 /// scratch temp is always overwritten within a couple of instructions, and an
 /// unbounded scan would reintroduce the O(n²) blowup this pass avoids (#2002).
-fn scratch_dead_after(insns: &[Insn], descs: &[InsnDesc], start: usize, r: u32) -> bool {
+pub(in crate::optimizer) fn scratch_dead_after(
+    insns: &[Insn],
+    descs: &[InsnDesc],
+    start: usize,
+    r: u32,
+) -> bool {
     const WINDOW: usize = 6;
     let end = (start + WINDOW).min(insns.len());
     for insn in &insns[start..end] {
@@ -66,7 +79,7 @@ fn scratch_dead_after(insns: &[Insn], descs: &[InsnDesc], start: usize, r: u32) 
 ///   exception regions are consistent (pass `Some(&[])` when the stream has no
 ///   `SetupExcept`), or `None` to conservatively treat any raising instruction
 ///   as potentially reaching a read of `reg`.
-fn temp_reg_live_from_cfg(
+pub(in crate::optimizer) fn temp_reg_live_from_cfg(
     insns: &[Insn],
     descs: &[InsnDesc],
     keep: Option<&[bool]>,
@@ -163,14 +176,14 @@ fn temp_reg_live_from_cfg(
 /// Stack-backed bitset for dense temp-register offsets (`r - num_locals`).
 /// Covers the first 256 temps with zero heap allocations and spills to a
 /// `Vec<u64>` only for unusually wide frames (issue #2905).
-struct TempBitset {
+pub(in crate::optimizer) struct TempBitset {
     inline: [u64; 4],
     overflow: Vec<u64>,
 }
 
 impl TempBitset {
     #[inline]
-    fn new() -> Self {
+    pub(in crate::optimizer) fn new() -> Self {
         Self {
             inline: [0; 4],
             overflow: Vec::new(),
@@ -178,7 +191,7 @@ impl TempBitset {
     }
 
     #[inline]
-    fn clear(&mut self) {
+    pub(in crate::optimizer) fn clear(&mut self) {
         self.inline = [0; 4];
         if !self.overflow.is_empty() {
             self.overflow.fill(0);
@@ -186,7 +199,7 @@ impl TempBitset {
     }
 
     #[inline]
-    fn insert(&mut self, bit: usize) {
+    pub(in crate::optimizer) fn insert(&mut self, bit: usize) {
         if bit < 256 {
             self.inline[bit >> 6] |= 1u64 << (bit & 63);
         } else {
@@ -199,7 +212,7 @@ impl TempBitset {
     }
 
     #[inline]
-    fn contains(&self, bit: usize) -> bool {
+    pub(in crate::optimizer) fn contains(&self, bit: usize) -> bool {
         if bit < 256 {
             (self.inline[bit >> 6] & (1u64 << (bit & 63))) != 0
         } else {
@@ -213,14 +226,14 @@ impl TempBitset {
 
 /// Small stack-backed `bool` buffer (zero heap allocation for functions with
 /// `<= 128` instructions, issue #2905).
-enum InlineBoolBuf {
+pub(in crate::optimizer) enum InlineBoolBuf {
     Inline([bool; 128]),
     Heap(Vec<bool>),
 }
 
 impl InlineBoolBuf {
     #[inline]
-    fn new(len: usize, init: bool) -> Self {
+    pub(in crate::optimizer) fn new(len: usize, init: bool) -> Self {
         if len <= 128 {
             Self::Inline([init; 128])
         } else {
@@ -229,7 +242,7 @@ impl InlineBoolBuf {
     }
 
     #[inline]
-    fn as_slice(&self) -> &[bool] {
+    pub(in crate::optimizer) fn as_slice(&self) -> &[bool] {
         match self {
             Self::Inline(arr) => arr.as_slice(),
             Self::Heap(vec) => vec.as_slice(),
@@ -237,7 +250,7 @@ impl InlineBoolBuf {
     }
 
     #[inline]
-    fn as_mut_slice(&mut self) -> &mut [bool] {
+    pub(in crate::optimizer) fn as_mut_slice(&mut self) -> &mut [bool] {
         match self {
             Self::Inline(arr) => arr.as_mut_slice(),
             Self::Heap(vec) => vec.as_mut_slice(),
@@ -248,7 +261,7 @@ impl InlineBoolBuf {
     /// when `self` is already `Heap` and avoiding heap allocation whenever
     /// `len <= 128`.
     #[inline]
-    fn reset(&mut self, len: usize, init: bool) {
+    pub(in crate::optimizer) fn reset(&mut self, len: usize, init: bool) {
         match self {
             Self::Inline(arr) if len <= 128 => {
                 arr[..len].fill(init);
@@ -330,7 +343,7 @@ impl TempSlotBuf {
 ///
 /// Registers below `num_locals` are never reported: named locals are visible
 /// through `globals()` / `locals()` frame views without a bytecode read.
-fn load_const_dead_after_use(
+pub(in crate::optimizer) fn load_const_dead_after_use(
     insns: &[Insn],
     descs: &[InsnDesc],
     num_locals: u32,
@@ -426,7 +439,11 @@ fn load_const_dead_after_use(
 /// instruction that writes `r`? Retained for the dead-store-elimination
 /// reference equivalence test.
 #[cfg(test)]
-fn reg_is_read_before_next_write(insns: &[Insn], descs: &[InsnDesc], r: u32) -> bool {
+pub(in crate::optimizer) fn reg_is_read_before_next_write(
+    insns: &[Insn],
+    descs: &[InsnDesc],
+    r: u32,
+) -> bool {
     for insn in insns {
         if insn_reads_reg(insn, descs, r) {
             return true;

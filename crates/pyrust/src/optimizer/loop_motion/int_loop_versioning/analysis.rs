@@ -1,5 +1,23 @@
 // ─── Int-loop candidate discovery, eligibility, and soundness checks ──────────
 
+use std::collections::HashMap;
+
+use crate::bytecode::{Insn, InsnDesc, MAX_FRAME_REGS, Reg};
+use crate::optimizer::control_flow::insn_jump_off;
+use crate::optimizer::effects::is_terminator;
+use crate::optimizer::register_analysis::{insn_reads_reg, insn_writes_reg};
+use crate::value::Value;
+
+use super::closed_form::closed_form_for;
+use super::types::{
+    INT_LOOP_LEN_HEADER_TRIPLE, INT_LOOP_MAX_GUARDS, INT_LOOP_MAX_REGION, IntLoopCandidate,
+    IntLoopCandidateKind, IntLoopContinueLatch, IntLoopCountedLatch, IntLoopFastVariant,
+    IntLoopPairUnpack, IntLoopRegionInsn, LenHoistSafety, classify_int_loop_region_insn,
+    flip_int_cmp_op, int_loop_arith_op, int_loop_cmp_op, int_loop_const_arith_op,
+    int_loop_const_is_int, int_loop_imm_arith_op, int_loop_latch_step, int_loop_target,
+    int_loop_writes_reg,
+};
+
 /// Detect the `LoadGlobal len` + `Move` + `Call` triple a `while … len(seq)`
 /// header opens with, returning `(callee, seq, name_idx)`.
 ///
@@ -42,7 +60,7 @@ fn detect_len_header(
 }
 
 /// Scan `insns` for eligible innermost int-loop versioning candidates.
-fn find_int_loop_candidates(
+pub(super) fn find_int_loop_candidates(
     insns: &[Insn],
     descs: &[InsnDesc],
     consts: &[Value],
@@ -842,7 +860,7 @@ fn find_int_loop_candidates(
 /// overwrites before its first copy but whose entry value is unrelated to the
 /// binding — cannot be traced to such a copy, so the candidate is declined.
 /// Any other untraced source is published as is, as before.
-fn stub_sync_sources(
+pub(in crate::optimizer) fn stub_sync_sources(
     insns: &[Insn],
     walk_start: usize,
     back: usize,

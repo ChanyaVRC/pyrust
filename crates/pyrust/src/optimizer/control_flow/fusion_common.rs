@@ -1,9 +1,17 @@
 // ─── Shared helpers for late-stage fusion passes (#4154, #4163, #4187) ───────
 
+use crate::bytecode::{Insn, InsnDesc};
+use crate::optimizer::effects::{insn_may_raise, is_control_flow, is_terminator};
+use crate::optimizer::register_analysis::{
+    TempBitset, for_each_read, for_each_write, insn_reads_reg,
+};
+
+use super::ctx::BytecodeCtx;
+
 /// Dynamic-handler bail guard shared by late-stage post-`exc_table` passes
 /// (`pass_type_is_fusion`, `pass_builtin_call_fusion`, `pass_rotate_for_loops`).
 #[inline]
-fn fusion_has_dynamic_except_bail(
+pub(in crate::optimizer) fn fusion_has_dynamic_except_bail(
     insns: &[Insn],
     exc_table: &[u32],
     ctx: &mut BytecodeCtx,
@@ -16,7 +24,7 @@ fn fusion_has_dynamic_except_bail(
 ///
 /// Borrows `ctx`'s cached `is_jump_target` directly with zero allocation when
 /// `exc_table` is empty.
-fn fusion_jump_targets<'a>(
+pub(super) fn fusion_jump_targets<'a>(
     insns: &[Insn],
     exc_table: &[u32],
     ctx: &'a mut BytecodeCtx,
@@ -38,7 +46,7 @@ fn fusion_jump_targets<'a>(
 /// Block-local temp liveness pre-scan shared by late-stage fusion passes:
 /// returns the bitset of temp registers (`r >= num_locals`) that may escape
 /// across a control-flow or exception edge.
-fn compute_fusion_escaping_temps(
+pub(super) fn compute_fusion_escaping_temps(
     insns: &[Insn],
     descs: &[InsnDesc],
     is_jump_target: &[bool],
@@ -76,7 +84,7 @@ fn compute_fusion_escaping_temps(
 /// target and that the whole fused sequence shares one exception handler and
 /// one source line.
 #[inline]
-fn fusion_interior_ok(
+pub(super) fn fusion_interior_ok(
     start: usize,
     end: usize,
     is_jump_target: &[bool],
@@ -107,7 +115,7 @@ fn fusion_interior_ok(
 /// branch, or guarded raising instruction precedes the overwrite.  When `None`,
 /// any escaping temp is conservatively treated as live.
 #[allow(clippy::too_many_arguments)]
-fn fusion_temp_dead_after(
+pub(super) fn fusion_temp_dead_after(
     insns: &[Insn],
     descs: &[InsnDesc],
     is_jump_target: &[bool],

@@ -1,5 +1,22 @@
 // ─── PRE planning, materialization, and driver ────────────────────────────────
 
+use std::collections::HashMap;
+
+use crate::bytecode::{Insn, InsnDesc, MAX_FRAME_REGS};
+use crate::optimizer::control_flow::{
+    BytecodeCtx, EMPTY_CARET_SPAN, SourceLocs, SourceLocsBuilder, insn_jump_off,
+};
+use crate::optimizer::effects::{
+    debug_assert_no_late_stage_insns, insn_ends_basic_block, is_terminator,
+};
+use crate::optimizer::register_analysis::{for_each_read, for_each_write};
+use crate::value::Value;
+
+use super::dataflow::{
+    pre_analyze_types, pre_build_cfg, pre_compute_dataflow, pre_discover_exprs, pre_jump_target,
+};
+use super::types::{PreCfg, PreDataflow, PreExpr, PreExprPlan, PreTypeMap, pre_step_types};
+
 /// Step 7: Plan compensation insertions & verify strict safety + profitability
 /// independently for each candidate expression.
 #[allow(clippy::too_many_arguments)]
@@ -452,7 +469,7 @@ fn pre_materialize(
 ///    register is initialized and fresh along every executable path reaching
 ///    each `Move(dst, temp)` replacement and that at least one original
 ///    computation is strictly eliminated.
-fn pass_pre(
+pub(in crate::optimizer) fn pass_pre(
     insns: Vec<Insn>,
     locs: &mut SourceLocs,
     descs: &[InsnDesc],

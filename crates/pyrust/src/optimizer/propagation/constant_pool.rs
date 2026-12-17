@@ -1,8 +1,14 @@
 // ─── Constant-pool compaction ─────────────────────────────────────────────────
 
+use crate::bytecode::{DescIdx, Insn, InsnDesc};
+use crate::value::Value;
+
 /// Compact the descriptor side-table to only entries still referenced by
 /// `insns`, rewriting every instruction's [`DescIdx`] accordingly.
-fn pass_compact_descs(mut insns: Vec<Insn>, descs: Vec<InsnDesc>) -> (Vec<Insn>, Vec<InsnDesc>) {
+pub(in crate::optimizer) fn pass_compact_descs(
+    mut insns: Vec<Insn>,
+    descs: Vec<InsnDesc>,
+) -> (Vec<Insn>, Vec<InsnDesc>) {
     if descs.is_empty() {
         return (insns, descs);
     }
@@ -43,7 +49,7 @@ fn pass_compact_descs(mut insns: Vec<Insn>, descs: Vec<InsnDesc>) -> (Vec<Insn>,
 /// live and visited exactly once.
 ///
 /// Reference: CPython `flowgraph.c` `remove_unused_consts()`.
-fn pass_compact_consts(
+pub(in crate::optimizer) fn pass_compact_consts(
     mut insns: Vec<Insn>,
     descs: &mut [InsnDesc],
     consts: Vec<Value>,

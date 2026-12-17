@@ -1,5 +1,15 @@
 // ─── String concat chain merging ──────────────────────────────────────────────
 
+use std::collections::{HashMap, HashSet};
+
+use crate::bytecode::{Insn, InsnDesc, MAX_FRAME_REGS};
+use crate::optimizer::effects::may_invalidate_named_locals;
+use crate::optimizer::register_analysis::{for_each_read, for_each_write};
+use crate::value::{Value, ValueKind};
+
+use super::compaction::{SourceLocs, SourceLocsBuilder, rewrite_offsets};
+use super::ctx::BytecodeCtx;
+
 /// Apply the per-instruction transfer function for the `str_regs` dataflow used
 /// by [`pass_concat_merge`].  Updates `str_regs` (the set of registers known to
 /// hold a `str`) to reflect the effect of executing `insn`.
@@ -9,7 +19,7 @@
 /// intentionally one-directional (no fixpoint over back-edges) — the caller
 /// clears the set at every basic-block boundary, so a register staying in the
 /// set always means "definitely a str on this straight-line path".
-fn apply_str_regs_transfer(
+pub(in crate::optimizer) fn apply_str_regs_transfer(
     insn: &Insn,
     descs: &[InsnDesc],
     consts: &[Value],
@@ -148,7 +158,7 @@ fn apply_str_regs_transfer(
 /// Run [`pass_concat_merge_once`] to fixed-point: keep merging until no new
 /// chain can be fused.  A single pass handles only the first eligible chain;
 /// iterating ensures all chains in a function are folded.
-fn pass_concat_merge(
+pub(in crate::optimizer) fn pass_concat_merge(
     mut insns: Vec<Insn>,
     locs: &mut SourceLocs,
     descs: &[InsnDesc],

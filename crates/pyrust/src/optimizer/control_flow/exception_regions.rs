@@ -1,5 +1,10 @@
 // ─── Active exception-handler regions ─────────────────────────────────────────
 
+use crate::bytecode::Insn;
+use crate::optimizer::effects::is_terminator;
+
+use super::insn_jump_off;
+
 /// Compute the active exception-handler stack at entry to every instruction.
 ///
 /// Each stack stores absolute handler PCs, outermost first and innermost last.
@@ -12,7 +17,9 @@
 /// stacks.  Such a stream cannot be represented by a single per-PC zero-cost
 /// exception table, and transformations such as cross-jumping must leave it
 /// unchanged rather than making the ambiguity worse.
-fn analyze_active_handler_stacks(insns: &[Insn]) -> Option<Vec<Option<Vec<usize>>>> {
+pub(in crate::optimizer) fn analyze_active_handler_stacks(
+    insns: &[Insn],
+) -> Option<Vec<Option<Vec<usize>>>> {
     let n = insns.len();
     let mut stack_in: Vec<Option<Vec<usize>>> = vec![None; n];
     let mut work = Vec::new();

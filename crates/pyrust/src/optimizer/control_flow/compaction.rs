@@ -1,5 +1,9 @@
 // ─── Lockstep source-location metadata & compaction ────────────────────────────
 
+use crate::bytecode::Insn;
+
+use super::insn_jump_off;
+
 pub(crate) const EMPTY_CARET_SPAN: crate::ast::CaretSpan = (0, 0, 0, 0);
 
 /// Parallel per-instruction source-location metadata (`linenos` and PEP 657

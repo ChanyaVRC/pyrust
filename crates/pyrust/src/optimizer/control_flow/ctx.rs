@@ -1,7 +1,14 @@
 // ─── Shared cached bytecode CFG analysis context (Phase 2D, #4187) ───────────
 
+use crate::bytecode::Insn;
+use crate::optimizer::effects::is_terminator;
+use crate::optimizer::register_analysis::InlineBoolBuf;
+
+use super::exception_regions::analyze_active_handler_stacks;
+use super::insn_jump_off;
+
 /// Per-PC active exception-handler stack entry (`None` for unreachable PCs).
-type HandlerStackSlot = Option<Vec<usize>>;
+pub(in crate::optimizer) type HandlerStackSlot = Option<Vec<usize>>;
 
 /// Lazy cache slot for [`analyze_active_handler_stacks`].
 enum HandlerStacksCache {
@@ -29,7 +36,7 @@ enum HandlerStacksCache {
 /// `handler_stacks` is computed lazily on first demand and invalidated
 /// alongside the CFG summary whenever a pass mutates control flow or
 /// instruction indices.
-pub(crate) struct BytecodeCtx {
+pub(in crate::optimizer) struct BytecodeCtx {
     cfg_valid: bool,
     cfg_len: usize,
     is_jump_target: InlineBoolBuf,

@@ -1,4 +1,43 @@
-use super::*;
+use std::collections::{HashMap, HashSet};
+use std::rc::Rc;
+
+use crate::ast::BinaryOp;
+use crate::bytecode::{
+    FnCode, Insn, InsnDesc, ListExtendCallDesc, MAX_FRAME_REGS, NO_ARGS_SPLAT, NO_ASSERT_MSG,
+    NO_METACLASS, Reg, push_desc,
+};
+use crate::value::{Value, ValueKind};
+
+use super::constant_folding::{
+    pass_binop_const_fusion, pass_cmpjump_fusion, pass_const_branch_elim, pass_dead_code,
+    pass_fold_const_tuple, pass_str_method_const_fold, pass_thread_jumps,
+};
+use super::control_flow::{
+    BytecodeCtx, EMPTY_CARET_SPAN, EXC_NO_HANDLER, SourceLocs, analyze_active_handler_stacks,
+    apply_str_regs_transfer, build_exc_table, build_exc_table_with_locs, compact,
+    has_exception_handlers, insn_jump_off, pass_builtin_call_fusion, pass_concat_merge,
+    pass_cross_jump, pass_rotate_for_loops, pass_type_is_fusion,
+};
+use super::effects::{
+    is_control_flow, is_late_stage_guard_insn, is_terminator, may_invalidate_named_locals,
+};
+use super::elimination::{pass_dead_store_elim, pass_pre};
+use super::inlining::pass_inline_leaf_binop;
+use super::loop_motion::{
+    INT_LOOP_LEN_HEADER_TRIPLE, IntLoopRegionInsn, IntLoopVersioningResult, LenHoistSafety,
+    classify_int_loop_region_insn, collect_complete_loop_intervals, pass_exit_inline,
+    pass_int_loop_version, pass_licm, pass_not_invert, stub_sync_sources,
+};
+use super::optimize;
+use super::pipeline::optimize_fn_code_with_ctx;
+use super::propagation::{
+    pass_compact_consts, pass_compact_descs, pass_copy_prop, pass_loop_inversion,
+    pass_thread_loop_exit_backedges, pass_trivial_nop,
+};
+use super::register_analysis::{
+    collect_reads, collect_writes, for_each_write, insn_reads_reg, reg_is_read_before_next_write,
+    scratch_dead_after, slice_has_back_edge,
+};
 
 fn compile_fn(src: &str) -> FnCode {
     use crate::{interpreter::collect_local_names, lexer::Lexer, parser::Parser};

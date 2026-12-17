@@ -1,5 +1,12 @@
 // ─── Cross-jumping (tail merging) ─────────────────────────────────────────────
 
+use crate::bytecode::Insn;
+use crate::optimizer::effects::is_terminator;
+
+use super::compaction::{SourceLocs, compact_with_locs};
+use super::ctx::BytecodeCtx;
+use super::insn_jump_off;
+
 /// Tail-merge identical block suffixes: when two or more basic blocks end in
 /// an identical sequence of ≥ 2 instructions, replace the duplicate copy with
 /// an unconditional `Jump` to the surviving copy.  Runs to a fixed point so
@@ -49,7 +56,7 @@
 /// - Any tail where a duplicate-side instruction is itself a jump target.
 /// - Tails reached under different exception-handler stacks.
 /// - Tails with different line or column metadata.
-fn pass_cross_jump(
+pub(in crate::optimizer) fn pass_cross_jump(
     mut insns: Vec<Insn>,
     locs: &mut SourceLocs,
     ctx: &mut BytecodeCtx,

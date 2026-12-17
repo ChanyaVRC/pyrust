@@ -1,5 +1,14 @@
 // ─── Constant-register propagation into CmpJump/BinOp ────────────────────────
 
+use std::collections::{HashMap, HashSet};
+
+use super::reads::collect_reads;
+use super::writes::collect_writes;
+use crate::bytecode::{Insn, InsnDesc};
+use crate::optimizer::control_flow::{SourceLocs, compact_with_locs};
+use crate::optimizer::effects::debug_assert_no_late_stage_insns;
+use crate::value::Value;
+
 /// Convert `BinOp`, `BinOpInPlace`, and `CmpJump*` instructions that use a
 /// write-once `LoadConst` register on the RHS to their `*Const`/`*Imm` variants.
 ///
@@ -40,7 +49,7 @@
 /// shared namespace dictionary can replace that register through the runtime's
 /// namespace mirror while user code is re-entered.  Temporaries are not exposed
 /// through that mirror, so write-once is a valid immutability proof for them.
-fn pass_const_reg_prop(
+pub(in crate::optimizer) fn pass_const_reg_prop(
     insns: Vec<Insn>,
     locs: &mut SourceLocs,
     descs: &[InsnDesc],

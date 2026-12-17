@@ -27,14 +27,19 @@
 // - Canonical sequence subscripts lowered to `GetItemSeqIntOrExit` side exits
 //   with `JumpIfNotSeq` entry guards on invariant base registers (#3729).
 
-const INT_LOOP_MAX_REGION: usize = 48;
-const INT_LOOP_MAX_GUARDS: usize = 8;
+use crate::ast::BinaryOp;
+use crate::bytecode::{Insn, IntRangeExactGuard, Reg};
+use crate::optimizer::control_flow::insn_jump_off;
+use crate::value::{Value, ValueKind};
+
+pub(super) const INT_LOOP_MAX_REGION: usize = 48;
+pub(super) const INT_LOOP_MAX_GUARDS: usize = 8;
 /// `LoadGlobal len` + `Move` + `Call` — the instructions a `len(seq)` loop
 /// bound occupies ahead of the comparison that tests it.
-const INT_LOOP_LEN_HEADER_TRIPLE: usize = 3;
+pub(in crate::optimizer) const INT_LOOP_LEN_HEADER_TRIPLE: usize = 3;
 
-struct IntLoopVersioningResult {
-    insns: Vec<Insn>,
+pub(in crate::optimizer) struct IntLoopVersioningResult {
+    pub(in crate::optimizer) insns: Vec<Insn>,
     /// Exclusive end of the source-derived main stream. Instructions after
     /// this boundary are out-of-line fast copies and must never participate in
     /// source-origin matching, even when they are structurally identical to an
@@ -42,7 +47,7 @@ struct IntLoopVersioningResult {
     /// Length of the original/main-stream prefix before out-of-line fast copies.
     /// Retained for unit tests inspecting the main stream vs fast-copy suffix.
     #[allow(dead_code)]
-    source_prefix_len: usize,
+    pub(in crate::optimizer) source_prefix_len: usize,
 }
 
 /// The compile-time closed form of a counted loop whose body is a proven
@@ -53,19 +58,19 @@ struct IntLoopVersioningResult {
 /// runtime.  Nothing here depends on the *provenance* of the range: the
 /// argument trace only proposes a triple, and the runtime guard confirms the
 /// iterator really is it.
-struct ClosedForm {
+pub(super) struct ClosedForm {
     /// Exact iterator state the copy is specialized for.
-    guard: IntRangeExactGuard,
+    pub(super) guard: IntRangeExactGuard,
     /// The loop variable, and the last value the range yields into it.  The
     /// original loop leaves that value bound after a non-empty run.
-    var: Reg,
-    var_final: i64,
+    pub(super) var: Reg,
+    pub(super) var_final: i64,
     /// `(accumulator, total delta)` in first-write order, matching the order
     /// the exit stub's deferred syncs publish them.
-    acc_deltas: Vec<(Reg, i64)>,
+    pub(super) acc_deltas: Vec<(Reg, i64)>,
     /// Constant-pool slots allocated once the candidate search releases the
     /// pool: `var_final` first, then one per accumulator delta.
-    const_slots: Vec<u16>,
+    pub(super) const_slots: Vec<u16>,
 }
 
 /// The single typed policy for instructions admitted by the int-loop region
@@ -74,7 +79,7 @@ struct ClosedForm {
 /// enum. Adding a new eligible opcode therefore requires an explicit safety
 /// decision before the code compiles.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-enum IntLoopRegionInsn {
+pub(in crate::optimizer) enum IntLoopRegionInsn {
     Copy {
         dst: Reg,
         src: Reg,
@@ -139,7 +144,7 @@ enum IntLoopRegionInsn {
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-enum LenHoistSafety {
+pub(in crate::optimizer) enum LenHoistSafety {
     ProvenNonMutating,
     SequenceRegisterWrite,
 }
@@ -150,7 +155,7 @@ impl IntLoopRegionInsn {
     /// `Subscript` to `GetItemSeqIntOrExit`; every represented operation is
     /// consequently non-reentrant and non-mutating except that a destination
     /// write may replace the sequence register itself.
-    fn len_hoist_safety(self, seq: Reg) -> LenHoistSafety {
+    pub(in crate::optimizer) fn len_hoist_safety(self, seq: Reg) -> LenHoistSafety {
         let writes_seq = match self {
             Self::Copy { dst, .. }
             | Self::LoadConst { dst, .. }
@@ -173,7 +178,9 @@ impl IntLoopRegionInsn {
     }
 }
 
-fn classify_int_loop_region_insn(insn: &Insn) -> Option<IntLoopRegionInsn> {
+pub(in crate::optimizer) fn classify_int_loop_region_insn(
+    insn: &Insn,
+) -> Option<IntLoopRegionInsn> {
     Some(match *insn {
         Insn::Move(dst, src) => IntLoopRegionInsn::Copy { dst, src },
         Insn::LoadConst(dst, idx) => IntLoopRegionInsn::LoadConst { dst, idx },
@@ -210,7 +217,7 @@ fn classify_int_loop_region_insn(insn: &Insn) -> Option<IntLoopRegionInsn> {
     })
 }
 
-enum IntLoopCandidateKind {
+pub(super) enum IntLoopCandidateKind {
     /// Inverted while loop: conditional header, conditional back-edge.
     Inverted,
     /// Bottom-tested loop with no separate header: the region opens with the
@@ -241,7 +248,7 @@ enum IntLoopCandidateKind {
 /// One out-of-line copy of a candidate region, reached through its own
 /// iterator-kind guard chain.
 #[derive(Clone, Copy, PartialEq, Eq)]
-enum IntLoopFastVariant {
+pub(super) enum IntLoopFastVariant {
     /// No iterator guard: the inverted-while copy.
     Plain,
     /// `for … in range(…)`: the canonical machine-int cursor always yields
@@ -269,24 +276,24 @@ enum IntLoopFastVariant {
 
 /// A `for a, b in …` loop whose `ForIter` is immediately followed by
 /// `Unpack(base, dst, 2)`.
-struct IntLoopPairUnpack {
+pub(super) struct IntLoopPairUnpack {
     /// Target base register of the rewritten `Unpack` in the fast copy: either
     /// the original scratch `base` or the first of two consecutive fast locals
     /// (`local_0`, `local_0 + 1`) when unpacking straight into fast locals.
-    fast_base: Reg,
+    pub(super) fast_base: Reg,
     /// First original instruction after the prefix of eliminated moves/syncs.
     /// Side exits from per-iteration `JumpIfNotInt` resume here (`head + 2`
     /// when not direct-unpacking; the first body instruction after the prefix
     /// when direct-unpacking).
-    side_exit_resume: usize,
+    pub(super) side_exit_resume: usize,
     /// Whether element 0 (`fast_base`) is consumed as an int by the fast copy.
-    first_needs_int: bool,
+    pub(super) first_needs_int: bool,
     /// Whether element 1 (`fast_base + 1`) is consumed as an int by the fast
     /// copy.
-    second_needs_int: bool,
+    pub(super) second_needs_int: bool,
     /// Old indices of dead temp `Move` instructions inside
     /// `side_exit_resume..back` that the fast copy omits.
-    dead_moves: Vec<usize>,
+    pub(super) dead_moves: Vec<usize>,
 }
 
 /// A back-edge counter update fused into the loop's comparison jump as
@@ -295,87 +302,87 @@ struct IntLoopPairUnpack {
 /// Covers inverted/bottom-tested loops (`BinOpImm`/`BinOpConst` + `CmpJump*`)
 /// as well as `len`-header loops (`BinOpImm`/`BinOpConst` + rotated header
 /// comparison against the guarded entry length).
-struct IntLoopCountedLatch {
+pub(super) struct IntLoopCountedLatch {
     /// Old index of the `BinOpImm`/`BinOpConst` update the fusion consumes.
-    step_pc: usize,
-    var: Reg,
-    op: BinaryOp,
-    stop: Reg,
-    imm: i16,
+    pub(super) step_pc: usize,
+    pub(super) var: Reg,
+    pub(super) op: BinaryOp,
+    pub(super) stop: Reg,
+    pub(super) imm: i16,
     /// Whether the fused latch jumps back on a true comparison.
-    jump_when_true: bool,
+    pub(super) jump_when_true: bool,
     /// Jump offset in the original stream (recomputed during fast-copy emission).
-    orig_off: i32,
+    pub(super) orig_off: i32,
 }
 
 /// An interior `continue` counter update (`BinOpImm`/`BinOpConst` + optional
 /// `SyncModuleGlobal`s + `Jump -> head`) threaded through the loop header's
 /// comparison into `CountCmpJump{True,False} -> body` + `Jump -> exit`.
-struct IntLoopContinueLatch {
+pub(super) struct IntLoopContinueLatch {
     /// Old index of the `BinOpImm`/`BinOpConst` update the fusion consumes.
-    step_pc: usize,
+    pub(super) step_pc: usize,
     /// Old index of the `Jump -> head` that closes the `continue` path.
-    jump_pc: usize,
-    var: Reg,
-    op: BinaryOp,
-    stop: Reg,
-    imm: i16,
+    pub(super) jump_pc: usize,
+    pub(super) var: Reg,
+    pub(super) op: BinaryOp,
+    pub(super) stop: Reg,
+    pub(super) imm: i16,
     /// Whether the fused latch jumps to the loop body on a true comparison.
-    jump_when_true: bool,
+    pub(super) jump_when_true: bool,
     /// Original target of the header's loop-exit branch.
-    exit_target: usize,
+    pub(super) exit_target: usize,
 }
 
-struct IntLoopCandidate {
-    kind: IntLoopCandidateKind,
-    head: usize,
-    back: usize,
-    guards: Vec<Reg>,
+pub(super) struct IntLoopCandidate {
+    pub(super) kind: IntLoopCandidateKind,
+    pub(super) head: usize,
+    pub(super) back: usize,
+    pub(super) guards: Vec<Reg>,
     /// Invariant subscript base registers guarded once at loop entry with
     /// `JumpIfNotSeq` ahead of the variant chain so non-sequence containers
     /// (dicts, custom mappings, sequence subclasses) divert directly to the
     /// unversioned loop without per-iteration `GetItemSeqIntOrExit` side exits
     /// (#3729).
-    seq_guards: Vec<Reg>,
+    pub(super) seq_guards: Vec<Reg>,
     /// Deferred syncs the exit stubs publish, in first-write order.  A sync
     /// the region reads from a scratch copy source is published from the fast
     /// local it was copied into (see `stub_sync_sources`).
-    syncs: Vec<(Reg, u16)>,
+    pub(super) syncs: Vec<(Reg, u16)>,
     /// Present for a `for a, b in …` pair loop.
-    pair: Option<IntLoopPairUnpack>,
+    pub(super) pair: Option<IntLoopPairUnpack>,
     /// `(tmp_reg, const_idx)`: the back-edge compares against a constant
     /// pool slot; the guard block materialises it once into `tmp_reg` so
     /// the fused `CountCmpJump*` can use the register form.
-    const_fuse: Option<(Reg, u16)>,
+    pub(super) const_fuse: Option<(Reg, u16)>,
     /// One appended fast copy per entry, in guard-chain order.
-    variants: Vec<IntLoopFastVariant>,
+    pub(super) variants: Vec<IntLoopFastVariant>,
     /// Present when the body folds to a closed form; drives the
     /// `IntLoopFastVariant::ClosedForm` copy at the head of the guard chain.
-    closed_form: Option<ClosedForm>,
+    pub(super) closed_form: Option<ClosedForm>,
     /// Present when the back-edge counter update fuses with the loop's
     /// comparison into `CountCmpJump{True,False}`.
-    counted_latch: Option<IntLoopCountedLatch>,
+    pub(super) counted_latch: Option<IntLoopCountedLatch>,
     /// Interior `continue` paths whose counter updates fuse with the loop's
     /// header comparison into `CountCmpJump{True,False}` + `Jump -> exit`,
     /// sorted by ascending `step_pc` (disjoint `[step_pc..=jump_pc]` ranges).
-    continue_latches: Vec<IntLoopContinueLatch>,
+    pub(super) continue_latches: Vec<IntLoopContinueLatch>,
 }
 
 impl IntLoopCandidate {
     /// Instructions each variant's guard chain contributes (after any shared
     /// sequence-base guards).
-    fn per_variant_guard_len(&self) -> usize {
+    pub(super) fn per_variant_guard_len(&self) -> usize {
         self.shape_guard_len() + self.guards.len() + usize::from(self.const_fuse.is_some()) + 1
     }
 
     /// Instructions the guard block contributes ahead of the original head.
-    fn guard_block_len(&self) -> usize {
+    pub(super) fn guard_block_len(&self) -> usize {
         self.seq_guards.len() + self.variants.len() * self.per_variant_guard_len()
     }
 
     /// Guard-block instructions the candidate's *shape* contributes, ahead
     /// of the per-register `JumpIfNotInt` chain.
-    fn shape_guard_len(&self) -> usize {
+    pub(super) fn shape_guard_len(&self) -> usize {
         match self.kind {
             IntLoopCandidateKind::Inverted | IntLoopCandidateKind::BottomTested => 0,
             IntLoopCandidateKind::ForIter { .. } => 1,
@@ -387,7 +394,7 @@ impl IntLoopCandidate {
     /// Index of the comparison that decides whether the loop body runs.
     /// It is the region's first instruction except for a `len` header,
     /// whose call triple precedes it.
-    fn header(&self) -> usize {
+    pub(super) fn header(&self) -> usize {
         match self.kind {
             IntLoopCandidateKind::LenHeaderWhile { .. } => self.head + INT_LOOP_LEN_HEADER_TRIPLE,
             _ => self.head,
@@ -398,14 +405,14 @@ impl IntLoopCandidate {
 /// A fast-copy entry: either a rewritten copy of the original instruction
 /// at some old index, or a synthesized guard whose failure edge is the
 /// deferred-sync side-exit stub for the given old index.
-enum IntLoopFastEntry {
+pub(super) enum IntLoopFastEntry {
     Copied(usize, Insn),
     SideExit(usize, Insn),
 }
 
 /// Jump target of an instruction, as an absolute index.
 #[inline]
-fn int_loop_target(i: usize, insn: &Insn) -> Option<usize> {
+pub(super) fn int_loop_target(i: usize, insn: &Insn) -> Option<usize> {
     let off = insn_jump_off(insn)?;
     Some((i as i64 + 1 + off as i64) as usize)
 }
@@ -413,7 +420,7 @@ fn int_loop_target(i: usize, insn: &Insn) -> Option<usize> {
 /// Whether `insn` writes register `r`.  Whitelisted region instructions report
 /// their real destination; anything else is assumed to clobber.
 #[inline]
-fn int_loop_writes_reg(insn: &Insn, r: Reg) -> bool {
+pub(super) fn int_loop_writes_reg(insn: &Insn, r: Reg) -> bool {
     match insn {
         Insn::Jump(..)
         | Insn::JumpIfFalse(..)
@@ -438,14 +445,14 @@ fn int_loop_writes_reg(insn: &Insn, r: Reg) -> bool {
 }
 
 #[inline]
-fn int_loop_const_is_int(consts: &[Value], idx: u16) -> bool {
+pub(super) fn int_loop_const_is_int(consts: &[Value], idx: u16) -> bool {
     consts
         .get(idx as usize)
         .is_some_and(|v| !v.is_unset() && matches!(v.kind(), ValueKind::Int(_)))
 }
 
 #[inline]
-fn int_loop_cmp_op(op: &BinaryOp) -> bool {
+pub(super) fn int_loop_cmp_op(op: &BinaryOp) -> bool {
     matches!(
         op,
         BinaryOp::Eq | BinaryOp::Ne | BinaryOp::Lt | BinaryOp::Le | BinaryOp::Gt | BinaryOp::Ge
@@ -457,7 +464,7 @@ fn int_loop_cmp_op(op: &BinaryOp) -> bool {
 ///
 /// Rejects `Sub` of `i16::MIN` (whose negation `+32768` overflows `i16`).
 #[inline]
-fn int_loop_latch_step(insn: &Insn, consts: &[Value]) -> Option<(Reg, i16)> {
+pub(super) fn int_loop_latch_step(insn: &Insn, consts: &[Value]) -> Option<(Reg, i16)> {
     match *insn {
         Insn::BinOpImm(dst, src, op, imm, _) if dst == src => {
             let step = match op {
@@ -486,7 +493,7 @@ fn int_loop_latch_step(insn: &Insn, consts: &[Value]) -> Option<(Reg, i16)> {
 
 /// Swap operand order of an exact-int comparison (`lhs op rhs` == `rhs flipped lhs`).
 #[inline]
-fn flip_int_cmp_op(op: BinaryOp) -> Option<BinaryOp> {
+pub(super) fn flip_int_cmp_op(op: BinaryOp) -> Option<BinaryOp> {
     match op {
         BinaryOp::Eq => Some(BinaryOp::Eq),
         BinaryOp::Ne => Some(BinaryOp::Ne),
@@ -500,7 +507,7 @@ fn flip_int_cmp_op(op: BinaryOp) -> Option<BinaryOp> {
 
 /// Int-family-closed operations that cannot raise on int operands.
 #[inline]
-fn int_loop_arith_op(op: &BinaryOp) -> bool {
+pub(super) fn int_loop_arith_op(op: &BinaryOp) -> bool {
     matches!(
         op,
         BinaryOp::Add
@@ -515,12 +522,12 @@ fn int_loop_arith_op(op: &BinaryOp) -> bool {
 /// Division-family ops additionally require a known non-zero divisor, so they
 /// are admitted only in immediate/constant form.
 #[inline]
-fn int_loop_imm_arith_op(op: &BinaryOp, imm: i16) -> bool {
+pub(super) fn int_loop_imm_arith_op(op: &BinaryOp, imm: i16) -> bool {
     int_loop_arith_op(op) || (matches!(op, BinaryOp::FloorDiv | BinaryOp::Mod) && imm != 0)
 }
 
 #[inline]
-fn int_loop_const_arith_op(consts: &[Value], op: &BinaryOp, idx: u16) -> bool {
+pub(super) fn int_loop_const_arith_op(consts: &[Value], op: &BinaryOp, idx: u16) -> bool {
     int_loop_arith_op(op)
         || (matches!(op, BinaryOp::FloorDiv | BinaryOp::Mod)
             && consts
@@ -531,7 +538,7 @@ fn int_loop_const_arith_op(consts: &[Value], op: &BinaryOp, idx: u16) -> bool {
 
 /// Replace the single jump offset carried by `insn` with `off`.
 #[inline]
-fn replace_jump_offset(mut insn: Insn, off: i32) -> Insn {
+pub(in crate::optimizer) fn replace_jump_offset(mut insn: Insn, off: i32) -> Insn {
     crate::bytecode::insn_meta::set_jump_offset(&mut insn, off);
     insn
 }

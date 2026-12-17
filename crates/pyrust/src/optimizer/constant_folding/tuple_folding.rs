@@ -1,5 +1,10 @@
 // ─── Constant tuple folding ────────────────────────────────────────────────────
 
+use crate::bytecode::{Insn, InsnDesc};
+use crate::optimizer::control_flow::{BytecodeCtx, SourceLocs, compact_with_locs};
+use crate::optimizer::register_analysis::temp_reg_live_from_cfg;
+use crate::value::Value;
+
 /// Fold a sequence of `LoadConst` instructions feeding a `BuildTuple` into a
 /// single `LoadConst` pointing to a pre-built tuple constant.
 ///
@@ -27,7 +32,7 @@
 /// - Every deleted `LoadConst(base+j, c_j)` is verified dead after the
 ///   `BuildTuple` (including along back-edges and active exception handlers),
 ///   or overwritten by `dst == base+j`; live element loads are preserved.
-fn pass_fold_const_tuple(
+pub(in crate::optimizer) fn pass_fold_const_tuple(
     insns: Vec<Insn>,
     locs: &mut SourceLocs,
     descs: &[InsnDesc],

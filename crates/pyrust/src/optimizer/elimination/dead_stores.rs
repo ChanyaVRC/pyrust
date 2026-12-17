@@ -1,3 +1,14 @@
+use std::collections::HashSet;
+
+use crate::bytecode::{Insn, InsnDesc};
+use crate::optimizer::control_flow::{BytecodeCtx, SourceLocs, compact_with_locs};
+use crate::optimizer::effects::{
+    debug_assert_no_late_stage_insns, is_control_flow, is_terminator, may_invalidate_named_locals,
+};
+use crate::optimizer::register_analysis::{
+    InlineBoolBuf, TempBitset, for_each_read, for_each_write, insn_is_back_edge,
+};
+
 /// Remove writes to temp registers whose stored value is never read before
 /// the next write to the same register.
 ///
@@ -18,7 +29,7 @@
 ///   guard.
 /// - A back-edge guard (`slice_has_back_edge`) prevents removing a store that
 ///   is the initial value consumed by a later loop iteration.
-fn pass_dead_store_elim(
+pub(in crate::optimizer) fn pass_dead_store_elim(
     insns: Vec<Insn>,
     locs: &mut SourceLocs,
     descs: &[InsnDesc],

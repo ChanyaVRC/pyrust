@@ -1,5 +1,13 @@
 // ─── Loop exit / back-edge threading (`while True` + `break`) ──────────────────
 
+use std::collections::HashMap;
+
+use crate::bytecode::Insn;
+use crate::optimizer::control_flow::{
+    BytecodeCtx, SourceLocs, compact_with_locs, insn_jump_off, rewrite_offsets_with,
+};
+use crate::optimizer::loop_motion::{INT_LOOP_LEN_HEADER_TRIPLE, replace_jump_offset};
+
 /// A comparison-fused conditional jump (the only family whose source line is
 /// recovered through the binop-derived origin map, so retargeting or
 /// duplicating one keeps its traceback attribution exact).
@@ -95,7 +103,7 @@ fn is_single_exit_insn(insn: &Insn) -> bool {
 /// crosses a `try`/`with` region boundary, and only comparison-fused jumps
 /// are touched so source-line attribution of a raising comparison is
 /// recovered by the binop-origin map.
-fn pass_thread_loop_exit_backedges(
+pub(in crate::optimizer) fn pass_thread_loop_exit_backedges(
     insns: Vec<Insn>,
     locs: &mut SourceLocs,
     ctx: &mut BytecodeCtx,

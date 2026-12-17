@@ -1,5 +1,13 @@
 // ─── Copy propagation ─────────────────────────────────────────────────────────
 
+use crate::bytecode::{
+    DictMergeKwCallDesc, Insn, InsnDesc, ListExtendCallDesc, MatchExceptStarDesc, NO_ASSERT_MSG,
+    SetItemKwCallDesc, push_desc,
+};
+use crate::optimizer::control_flow::BytecodeCtx;
+use crate::optimizer::effects::{debug_assert_no_late_stage_insns, may_invalidate_named_locals};
+use crate::optimizer::register_analysis::{for_each_write, kwcall_name_subst};
+
 /// Eliminate `Move(dst, src)` instructions by substituting `src` for all reads
 /// of `dst` within the same basic block.
 ///
@@ -16,7 +24,7 @@
 ///
 /// Reference: GCC `-ftree-copy-prop`; Shi/Gregg/Beatty/Ertl *VEE'05*.
 #[cfg(test)]
-fn pass_copy_prop(
+pub(in crate::optimizer) fn pass_copy_prop(
     insns: Vec<Insn>,
     descs: &mut Vec<InsnDesc>,
     num_locals: u32,
@@ -25,7 +33,7 @@ fn pass_copy_prop(
     pass_copy_prop_tracked(insns, descs, num_locals, ctx).0
 }
 
-fn pass_copy_prop_tracked(
+pub(in crate::optimizer) fn pass_copy_prop_tracked(
     mut insns: Vec<Insn>,
     descs: &mut Vec<InsnDesc>,
     num_locals: u32,

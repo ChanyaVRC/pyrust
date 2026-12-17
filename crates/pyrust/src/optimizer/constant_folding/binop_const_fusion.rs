@@ -1,5 +1,11 @@
 // ─── BinOp-const fusion ────────────────────────────────────────────────────────
 
+use crate::bytecode::{Insn, InsnDesc};
+use crate::optimizer::control_flow::{BytecodeCtx, SourceLocs, compact_with_locs};
+use crate::optimizer::register_analysis::{
+    InlineBoolBuf, for_each_read, insn_is_back_edge, load_const_dead_after_use, scratch_dead_after,
+};
+
 /// Fuse `LoadConst(r, c) + BinOp(dst, lhs, op, r)` → `BinOpConst(dst, lhs, op, c)`
 /// when `r` is a temp register (`r >= num_locals`), and `r` is not read by any
 /// instruction after the BinOp (forward liveness check).
@@ -12,7 +18,7 @@
 /// The liveness guard is necessary for patterns like chained comparisons where the
 /// same intermediate value is used as both an operand of the first comparison and
 /// the left-hand side of the next comparison.
-fn pass_binop_const_fusion(
+pub(in crate::optimizer) fn pass_binop_const_fusion(
     insns: Vec<Insn>,
     locs: &mut SourceLocs,
     descs: &[InsnDesc],
