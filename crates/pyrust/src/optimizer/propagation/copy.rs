@@ -1,8 +1,10 @@
 // ─── Copy propagation ─────────────────────────────────────────────────────────
 
 use crate::bytecode::{
-    DictMergeKwCallDesc, Insn, InsnDesc, ListExtendCallDesc, MatchExceptStarDesc, NO_ASSERT_MSG,
-    SetItemKwCallDesc, push_desc,
+    CallExArgsDesc, CallMethodExpandedDesc, CallMethodKwDesc, CallSuperMethodDesc,
+    DictMergeKwCallDesc, Insn, InsnDesc, ListExtendCallDesc, MakeClassDesc,
+    MatchClassPositionalDesc, MatchExceptStarDesc, NO_ARGS_SPLAT, NO_ASSERT_MSG, NO_KWARGS,
+    NO_METACLASS, SetItemKwCallDesc, push_desc,
 };
 use crate::optimizer::control_flow::BytecodeCtx;
 use crate::optimizer::effects::{debug_assert_no_late_stage_insns, may_invalidate_named_locals};
@@ -191,10 +193,59 @@ pub(in crate::optimizer) fn pass_copy_prop_tracked(
             }
             Insn::ImportFromAttr(dst, obj, n) => Insn::ImportFromAttr(dst, s(&copies, obj), n),
             Insn::GetItem(dst, obj, idx) => Insn::GetItem(dst, s(&copies, obj), s(&copies, idx)),
+            // `base..base+3` is the contiguous (start, stop, step) window; only
+            // `obj` is a standalone read operand.
+            Insn::GetSlice(dst, obj, base) => Insn::GetSlice(dst, s(&copies, obj), base),
             Insn::GetIter(slot, src) => Insn::GetIter(slot, s(&copies, src)),
             Insn::BuildListReserve(dst, src) => Insn::BuildListReserve(dst, s(&copies, src)),
             Insn::BuildDictReserve(dst, src) => Insn::BuildDictReserve(dst, s(&copies, src)),
             Insn::GetAwaitable(dst, src) => Insn::GetAwaitable(dst, s(&copies, src)),
+            Insn::FormatValue(dst, src) => Insn::FormatValue(dst, s(&copies, src)),
+            Insn::FormatValueSpec(dst, src, spec) => {
+                Insn::FormatValueSpec(dst, s(&copies, src), s(&copies, spec))
+            }
+            Insn::MatchSeqExcluded(dst, subj) => Insn::MatchSeqExcluded(dst, s(&copies, subj)),
+            Insn::MatchMapping(dst, subj) => Insn::MatchMapping(dst, s(&copies, subj)),
+            Insn::MatchClassPositional(desc_idx) => {
+                let old = *descs[desc_idx as usize].as_match_class_positional();
+                let updated = MatchClassPositionalDesc {
+                    subj: s(&copies, old.subj),
+                    cls: s(&copies, old.cls),
+                    ..old
+                };
+                if updated == old {
+                    Insn::MatchClassPositional(desc_idx)
+                } else {
+                    Insn::MatchClassPositional(push_desc(
+                        descs,
+                        InsnDesc::MatchClassPositional(updated),
+                    ))
+                }
+            }
+            Insn::MakeTypeAlias(dst, name_idx, value_reg, params_reg) => {
+                Insn::MakeTypeAlias(dst, name_idx, s(&copies, value_reg), s(&copies, params_reg))
+            }
+            // `bases_base..+bases_n` and `kwarg_base..+kwarg_n` are contiguous
+            // windows; only the optional explicit `meta_reg` is standalone.
+            Insn::MakeClass(desc_idx) => {
+                let old = *descs[desc_idx as usize].as_make_class();
+                let updated = MakeClassDesc {
+                    meta_reg: if old.meta_reg == NO_METACLASS {
+                        NO_METACLASS
+                    } else {
+                        s(&copies, old.meta_reg)
+                    },
+                    ..old
+                };
+                if updated == old {
+                    Insn::MakeClass(desc_idx)
+                } else {
+                    Insn::MakeClass(push_desc(descs, InsnDesc::MakeClass(updated)))
+                }
+            }
+            Insn::ImportStar(mod_reg) => Insn::ImportStar(s(&copies, mod_reg)),
+            Insn::LoadExcTraceback(dst, exc) => Insn::LoadExcTraceback(dst, s(&copies, exc)),
+            Insn::PushExcContext(src) => Insn::PushExcContext(s(&copies, src)),
             Insn::Unpack(dst, src, n) => Insn::Unpack(dst, s(&copies, src), n),
             Insn::UnpackEx {
                 src,
@@ -239,6 +290,90 @@ pub(in crate::optimizer) fn pass_copy_prop_tracked(
                 callee: s(&copies, callee),
                 name_idx,
             },
+            // Method / super-method / splat calls: substitute only standalone
+            // pure-read operands; contiguous argument windows (`args_base..`,
+            // `func..=func+argc`) and destination registers stay untouched.
+            // Descriptor-backed opcodes use copy-on-write (`push_desc`) so any
+            // shared `DescIdx` never mutates a sibling instruction.
+            Insn::CallMethod {
+                dst,
+                obj,
+                name_idx,
+                args_base,
+                nargs,
+            } => Insn::CallMethod {
+                dst,
+                obj: s(&copies, obj),
+                name_idx,
+                args_base,
+                nargs,
+            },
+            Insn::CallMethodKw(desc_idx) => {
+                let old = *descs[desc_idx as usize].as_call_method_kw();
+                let updated = CallMethodKwDesc {
+                    obj: s(&copies, old.obj),
+                    ..old
+                };
+                if updated == old {
+                    Insn::CallMethodKw(desc_idx)
+                } else {
+                    Insn::CallMethodKw(push_desc(descs, InsnDesc::CallMethodKw(updated)))
+                }
+            }
+            Insn::CallMethodExpanded(desc_idx) => {
+                let old = *descs[desc_idx as usize].as_call_method_expanded();
+                let updated = CallMethodExpandedDesc {
+                    obj: s(&copies, old.obj),
+                    pos_list: s(&copies, old.pos_list),
+                    kw_dict: s(&copies, old.kw_dict),
+                    ..old
+                };
+                if updated == old {
+                    Insn::CallMethodExpanded(desc_idx)
+                } else {
+                    Insn::CallMethodExpanded(push_desc(
+                        descs,
+                        InsnDesc::CallMethodExpanded(updated),
+                    ))
+                }
+            }
+            Insn::CallSuperMethod(desc_idx) => {
+                let old = *descs[desc_idx as usize].as_call_super_method();
+                let updated = CallSuperMethodDesc {
+                    func: s(&copies, old.func),
+                    recv: s(&copies, old.recv),
+                    ..old
+                };
+                if updated == old {
+                    Insn::CallSuperMethod(desc_idx)
+                } else {
+                    Insn::CallSuperMethod(push_desc(descs, InsnDesc::CallSuperMethod(updated)))
+                }
+            }
+            // `func` is both the contiguous argument-window base and the
+            // in-place result register; only `args_splat` / `kwargs` are
+            // standalone optional reads.
+            Insn::CallExArgs(desc_idx) => {
+                let old = *descs[desc_idx as usize].as_call_ex_args();
+                let updated = CallExArgsDesc {
+                    args_splat: if old.args_splat == NO_ARGS_SPLAT {
+                        NO_ARGS_SPLAT
+                    } else {
+                        s(&copies, old.args_splat)
+                    },
+                    kwargs: if old.kwargs == NO_KWARGS {
+                        NO_KWARGS
+                    } else {
+                        s(&copies, old.kwargs)
+                    },
+                    ..old
+                };
+                if updated == old {
+                    Insn::CallExArgs(desc_idx)
+                } else {
+                    Insn::CallExArgs(push_desc(descs, InsnDesc::CallExArgs(updated)))
+                }
+            }
             // Only the context manager is a pure read; `dst` / `method` are the
             // two registers this instruction defines (#4033).
             Insn::LoadSpecialForWith {
@@ -254,11 +389,22 @@ pub(in crate::optimizer) fn pass_copy_prop_tracked(
                 name_idx,
                 proto,
             },
+            // `func` is both the contiguous argument-window base (`func..=func+argc`)
+            // and the in-place result register; only `method` is a standalone read.
+            Insn::CallSpecialForWith { func, method, argc } => Insn::CallSpecialForWith {
+                func,
+                method: s(&copies, method),
+                argc,
+            },
             Insn::StoreGlobal(n, src) => Insn::StoreGlobal(n, s(&copies, src)),
             Insn::StoreCell(n, src) => Insn::StoreCell(n, s(&copies, src)),
             Insn::SyncModuleGlobal(reg, name_idx) => {
                 Insn::SyncModuleGlobal(s(&copies, reg), name_idx)
             }
+            Insn::Yield { src, dst } => Insn::Yield {
+                src: s(&copies, src),
+                dst,
+            },
             // Do NOT substitute `sent_reg`: VM `YieldFrom` clobbers
             // `regs[sent_reg]` in place (with `None` on yield and with the
             // caller's `.send(v)` payload on resume), so redirecting it onto
