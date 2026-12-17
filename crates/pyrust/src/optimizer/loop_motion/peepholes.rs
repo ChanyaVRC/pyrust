@@ -24,8 +24,13 @@
 ///
 /// Only single-instruction terminals are inlined to avoid shifting instruction
 /// offsets (which would require a separate offset-fixup pass).
-fn pass_exit_inline(mut insns: Vec<Insn>, locs: &mut SourceLocs) -> Vec<Insn> {
+fn pass_exit_inline(
+    mut insns: Vec<Insn>,
+    locs: &mut SourceLocs,
+    ctx: &mut BytecodeCtx,
+) -> Vec<Insn> {
     let n = insns.len();
+    let mut changed = false;
     for i in 0..n {
         if let Insn::Jump(k) = insns[i] {
             let target = (i as i64 + 1 + k as i64) as usize;
@@ -34,15 +39,20 @@ fn pass_exit_inline(mut insns: Vec<Insn>, locs: &mut SourceLocs) -> Vec<Insn> {
                     Insn::Return(r) => {
                         insns[i] = Insn::Return(*r);
                         locs.copy_slot(i, target);
+                        changed = true;
                     }
                     Insn::ReturnNone => {
                         insns[i] = Insn::ReturnNone;
                         locs.copy_slot(i, target);
+                        changed = true;
                     }
                     _ => {}
                 }
             }
         }
+    }
+    if changed {
+        ctx.invalidate_cfg();
     }
     insns
 }
@@ -79,6 +89,7 @@ fn pass_not_invert(
     locs: &mut SourceLocs,
     descs: &[InsnDesc],
     num_locals: u32,
+    ctx: &mut BytecodeCtx,
 ) -> Vec<Insn> {
     use crate::ast::UnaryOp;
 
@@ -106,25 +117,8 @@ fn pass_not_invert(
     // test after a ternary).  Replacing that test with one of the UnaryOp's
     // source register would change the incoming path's condition.  Only fuse
     // when fallthrough from the UnaryOp is the conditional's sole entry.
-    let mut is_jump_target_buf = InlineBoolBuf::new(n, false);
-    let is_jump_target = &mut is_jump_target_buf.as_mut_slice()[..n];
-    for (idx, insn) in transformed.iter().enumerate() {
-        if let Some(offset) = insn_jump_off(insn) {
-            let target = idx as i64 + 1 + offset as i64;
-            if target >= 0 && (target as usize) < n {
-                is_jump_target[target as usize] = true;
-            }
-        }
-    }
-
-    let handler_stacks = if transformed
-        .iter()
-        .any(|i| matches!(i, Insn::SetupExcept(_)))
-    {
-        analyze_active_handler_stacks(&transformed)
-    } else {
-        Some(Vec::new())
-    };
+    let (is_jump_target, _, handler_stacks) = ctx.jump_targets_and_except_stacks(&transformed);
+    let mut inverted_any = false;
 
     let mut i = 0;
     while i + 1 < n {
@@ -155,7 +149,7 @@ fn pass_not_invert(
                 &transformed,
                 descs,
                 Some(&keep),
-                handler_stacks.as_deref(),
+                handler_stacks,
                 i + 2,
                 reg,
             );
@@ -165,13 +159,14 @@ fn pass_not_invert(
                     &transformed,
                     descs,
                     Some(&keep),
-                    handler_stacks.as_deref(),
+                    handler_stacks,
                     target as usize,
                     reg,
                 );
             if !live_fallthrough && !live_target {
                 keep[i] = false;
                 transformed[i + 1] = new_insn;
+                inverted_any = true;
                 if locs.line_at(i + 1) == 0 {
                     locs.set_line(i + 1, locs.line_at(i));
                 }
@@ -198,5 +193,10 @@ fn pass_not_invert(
         }
         i += 1;
     }
-    compact_with_locs(transformed, locs, &keep)
+    if !inverted_any {
+        return transformed;
+    }
+    let out = compact_with_locs(transformed, locs, &keep);
+    ctx.invalidate_cfg();
+    out
 }

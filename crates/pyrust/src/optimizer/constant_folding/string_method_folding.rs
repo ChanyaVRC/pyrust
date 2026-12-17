@@ -18,6 +18,7 @@ fn pass_str_method_const_fold(
     consts: &mut Vec<Value>,
     names: &[pyrust_core::Symbol],
     num_locals: u32,
+    ctx: &mut BytecodeCtx,
 ) -> Vec<Insn> {
     /// Maximum output byte length folded at compile time for expanding string
     /// methods (`zfill`, `center`, `ljust`, `rjust`, `expandtabs`, `replace`).
@@ -199,18 +200,8 @@ fn pass_str_method_const_fold(
         return insns;
     }
 
-    // Build the set of basic-block entry points (branch targets).
-    let n = insns.len();
-    let mut is_bb_start_buf = InlineBoolBuf::new(n, false);
-    let is_bb_start = &mut is_bb_start_buf.as_mut_slice()[..n];
-    for (i, insn) in insns.iter().enumerate() {
-        if let Some(k) = insn_jump_off(insn) {
-            let target = (i as i64 + 1 + k as i64) as usize;
-            if target < n {
-                is_bb_start[target] = true;
-            }
-        }
-    }
+    // Reuse cached basic-block entry points (branch targets) from BytecodeCtx.
+    let is_bb_start = ctx.is_jump_target(&insns);
 
     // reg → const-pool index for registers known to hold a constant.
     let mut const_regs: HashMap<u32, u16> = HashMap::new();

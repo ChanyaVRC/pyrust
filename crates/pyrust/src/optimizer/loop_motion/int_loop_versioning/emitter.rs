@@ -513,6 +513,7 @@ fn emit_int_loop_fast_copies(
     }
 }
 
+#[allow(clippy::too_many_arguments)]
 fn pass_int_loop_version(
     insns: Vec<Insn>,
     locs: &mut SourceLocs,
@@ -521,9 +522,10 @@ fn pass_int_loop_version(
     names: &[pyrust_core::Symbol],
     num_locals: u32,
     num_regs: &mut u32,
+    ctx: &mut BytecodeCtx,
 ) -> IntLoopVersioningResult {
     let n = insns.len();
-    if n == 0 || !insns.iter().any(insn_is_back_edge) {
+    if n == 0 || !ctx.has_back_edges(&insns) {
         return IntLoopVersioningResult {
             insns,
             source_prefix_len: n,
@@ -559,5 +561,7 @@ fn pass_int_loop_version(
 
     materialize_closed_form_consts(&mut candidates, consts);
     let layout = emit_int_loop_guards_and_main(&insns, locs, descs, &candidates);
-    emit_int_loop_fast_copies(&insns, locs, &candidates, layout)
+    let result = emit_int_loop_fast_copies(&insns, locs, &candidates, layout);
+    ctx.invalidate_cfg();
+    result
 }

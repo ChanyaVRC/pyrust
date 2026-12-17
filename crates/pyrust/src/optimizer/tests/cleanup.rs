@@ -9,7 +9,7 @@ fn dce_removes_instructions_after_return() {
         Insn::LoadNone(1), // unreachable
         Insn::Return(1),   // unreachable
     ];
-    let out = pass_dead_code(insns, &mut SourceLocs::empty());
+    let out = pass_dead_code(insns, &mut SourceLocs::empty(), &mut BytecodeCtx::new());
     assert_eq!(out.len(), 2);
     assert!(matches!(out[0], Insn::LoadNone(0)));
     assert!(matches!(out[1], Insn::Return(0)));
@@ -26,7 +26,7 @@ fn dce_keeps_instructions_after_conditional_jump() {
         Insn::LoadNone(1),
         Insn::Return(0),
     ];
-    let out = pass_dead_code(insns, &mut SourceLocs::empty());
+    let out = pass_dead_code(insns, &mut SourceLocs::empty(), &mut BytecodeCtx::new());
     assert_eq!(out.len(), 3, "all instructions reachable");
 }
 
@@ -38,7 +38,7 @@ fn dce_removes_dead_code_after_unconditional_jump() {
         Insn::LoadNone(0), // unreachable
         Insn::Return(1),
     ];
-    let out = pass_dead_code(insns, &mut SourceLocs::empty());
+    let out = pass_dead_code(insns, &mut SourceLocs::empty(), &mut BytecodeCtx::new());
     assert_eq!(out.len(), 2);
     assert!(
         matches!(out[0], Insn::Jump(0)),
@@ -186,7 +186,13 @@ fn not_invert_jumpiffalse_becomes_jumpiftrue() {
         Insn::JumpIfFalse(5, 1),
         Insn::Return(0),
     ];
-    let out = pass_not_invert(insns, &mut SourceLocs::empty(), &[], 2);
+    let out = pass_not_invert(
+        insns,
+        &mut SourceLocs::empty(),
+        &[],
+        2,
+        &mut BytecodeCtx::new(),
+    );
     assert_eq!(out.len(), 2, "UnaryOp should be removed");
     assert!(
         matches!(out[0], Insn::JumpIfTrue(0, 1)),
@@ -203,7 +209,13 @@ fn not_invert_jumpiftrue_becomes_jumpiffalse() {
         Insn::JumpIfTrue(5, 1),
         Insn::Return(0),
     ];
-    let out = pass_not_invert(insns, &mut SourceLocs::empty(), &[], 2);
+    let out = pass_not_invert(
+        insns,
+        &mut SourceLocs::empty(),
+        &[],
+        2,
+        &mut BytecodeCtx::new(),
+    );
     assert_eq!(out.len(), 2, "UnaryOp should be removed");
     assert!(
         matches!(out[0], Insn::JumpIfFalse(0, 1)),
@@ -220,7 +232,13 @@ fn not_invert_skips_when_reg_is_local() {
         Insn::JumpIfFalse(1, 1),
         Insn::Return(0),
     ];
-    let out = pass_not_invert(insns, &mut SourceLocs::empty(), &[], 3);
+    let out = pass_not_invert(
+        insns,
+        &mut SourceLocs::empty(),
+        &[],
+        3,
+        &mut BytecodeCtx::new(),
+    );
     assert_eq!(out.len(), 3, "no fusion when r is a local");
 }
 
@@ -233,7 +251,13 @@ fn not_invert_skips_when_reg_read_after() {
         Insn::JumpIfFalse(5, 0),
         Insn::Return(5), // reads r=5 → live
     ];
-    let out = pass_not_invert(insns, &mut SourceLocs::empty(), &[], 2);
+    let out = pass_not_invert(
+        insns,
+        &mut SourceLocs::empty(),
+        &[],
+        2,
+        &mut BytecodeCtx::new(),
+    );
     assert_eq!(out.len(), 3, "no fusion when r is live after branch");
 }
 
@@ -253,7 +277,13 @@ fn not_invert_fuses_when_reg_not_reused() {
         Insn::Move(2, 0),
         Insn::Return(2),
     ];
-    let out = pass_not_invert(insns, &mut SourceLocs::empty(), &[], 2);
+    let out = pass_not_invert(
+        insns,
+        &mut SourceLocs::empty(),
+        &[],
+        2,
+        &mut BytecodeCtx::new(),
+    );
     // UnaryOp should be removed; JumpIfFalse→JumpIfTrue
     assert_eq!(out.len(), 3, "UnaryOp should be removed");
     assert!(
@@ -291,7 +321,13 @@ fn binop_const_fusion_skips_when_back_edge_present() {
         Insn::ForIter(6, 0, -2),
         Insn::Return(3),
     ];
-    let out = pass_binop_const_fusion(insns, &mut SourceLocs::empty(), &[], 2);
+    let out = pass_binop_const_fusion(
+        insns,
+        &mut SourceLocs::empty(),
+        &[],
+        2,
+        &mut BytecodeCtx::new(),
+    );
     // LoadConst must survive — r5 is live on the back-edge
     assert!(
         matches!(out[0], Insn::LoadConst(5, 0)),
@@ -312,7 +348,7 @@ fn copy_prop_eliminates_move() {
         Insn::Return(2),
     ];
     let mut descs = Vec::new();
-    let out = pass_copy_prop(insns, &mut descs, 0);
+    let out = pass_copy_prop(insns, &mut descs, 0, &mut BytecodeCtx::new());
     assert!(
         matches!(out[2], Insn::BinOp(2, 0, BinaryOp::Add, 3)),
         "r1 should be substituted with r0 in BinOp"
@@ -329,7 +365,7 @@ fn copy_prop_kills_alias_on_move_overwrite() {
         Insn::Return(1),
     ];
     let mut descs = Vec::new();
-    let out = pass_copy_prop(insns, &mut descs, 0);
+    let out = pass_copy_prop(insns, &mut descs, 0, &mut BytecodeCtx::new());
     assert!(
         matches!(out[4], Insn::Return(1)),
         "r1 alias must be killed when r0 is overwritten"
@@ -347,7 +383,7 @@ fn copy_prop_kills_alias_on_binop_write() {
         Insn::Return(1),
     ];
     let mut descs = Vec::new();
-    let out = pass_copy_prop(insns, &mut descs, 0);
+    let out = pass_copy_prop(insns, &mut descs, 0, &mut BytecodeCtx::new());
     assert!(
         matches!(out[4], Insn::Return(1)),
         "r1→r0 alias must be killed when BinOp writes r0"
@@ -365,7 +401,7 @@ fn copy_prop_does_not_substitute_dict_update_receiver() {
         Insn::Return(5),
     ];
     let mut descs = Vec::new();
-    let out = pass_copy_prop(insns, &mut descs, 0);
+    let out = pass_copy_prop(insns, &mut descs, 0, &mut BytecodeCtx::new());
     assert!(
         matches!(out[4], Insn::DictUpdate(5, 4)),
         "DictUpdate: receiver unchanged, src substituted"
@@ -397,7 +433,7 @@ fn copy_prop_invalidates_named_local_alias_on_call() {
     ];
     // num_locals=2: r0 and r1 are named locals; r2+ are temps.
     let mut descs = Vec::new();
-    let out = pass_copy_prop(insns, &mut descs, 2);
+    let out = pass_copy_prop(insns, &mut descs, 2, &mut BytecodeCtx::new());
     // After Call, copies[r0 → r5] must be evicted. The BinOpConst at [3]
     // must still use r0, not the aliased r5.
     assert!(
@@ -437,7 +473,7 @@ fn copy_prop_substitutes_yieldfrom_iter_and_preserves_sent_reg() {
         Insn::Return(6),
     ];
     let mut descs = Vec::new();
-    let out = pass_copy_prop(insns, &mut descs, 0);
+    let out = pass_copy_prop(insns, &mut descs, 0, &mut BytecodeCtx::new());
     assert!(
         matches!(
             out[5],
@@ -552,7 +588,7 @@ fn copy_prop_substitutes_descriptor_reads_cow_and_kills_dst() {
         Insn::MakeClass(d1),
         Insn::Return(3),
     ];
-    let out = pass_copy_prop(insns, &mut descs, 0);
+    let out = pass_copy_prop(insns, &mut descs, 0, &mut BytecodeCtx::new());
     let Insn::ListExtendCall(new_d0) = out[2] else {
         panic!("expected ListExtendCall");
     };
@@ -601,7 +637,13 @@ fn dse_preserves_stores_read_by_descriptor_backed_insns() {
         Insn::MakeClass(d),
         Insn::Return(2),
     ];
-    let out = pass_dead_store_elim(insns, &mut SourceLocs::empty(), &descs, 2);
+    let out = pass_dead_store_elim(
+        insns,
+        &mut SourceLocs::empty(),
+        &descs,
+        2,
+        &mut BytecodeCtx::new(),
+    );
     assert_eq!(
         out.len(),
         4,

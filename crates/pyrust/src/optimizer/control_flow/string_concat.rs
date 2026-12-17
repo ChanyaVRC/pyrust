@@ -155,14 +155,16 @@ fn pass_concat_merge(
     num_locals: u32,
     num_regs: &mut u32,
     consts: &[Value],
+    ctx: &mut BytecodeCtx,
 ) -> Vec<Insn> {
     loop {
         let (next, changed) =
-            pass_concat_merge_once(insns, locs, descs, num_locals, num_regs, consts);
+            pass_concat_merge_once(insns, locs, descs, num_locals, num_regs, consts, ctx);
         insns = next;
         if !changed {
             return insns;
         }
+        ctx.invalidate_cfg();
     }
 }
 
@@ -176,6 +178,7 @@ fn pass_concat_merge_once(
     num_locals: u32,
     num_regs: &mut u32,
     consts: &[Value],
+    ctx: &mut BytecodeCtx,
 ) -> (Vec<Insn>, bool) {
     use crate::ast::BinaryOp;
 
@@ -200,17 +203,8 @@ fn pass_concat_merge_once(
         return (insns, false);
     }
 
-    // Mark BB starts (jump targets): we must not merge across them.
-    let mut is_bb_start_buf = InlineBoolBuf::new(n, false);
-    let is_bb_start = &mut is_bb_start_buf.as_mut_slice()[..n];
-    for (i, insn) in insns.iter().enumerate() {
-        if let Some(k) = insn_jump_off(insn) {
-            let target = (i as i64 + 1 + k as i64) as usize;
-            if target < n {
-                is_bb_start[target] = true;
-            }
-        }
-    }
+    // Reuse cached jump targets from BytecodeCtx: we must not merge across them.
+    let is_bb_start = ctx.is_jump_target(&insns);
 
     // Compute use-count per register (number of instruction sites that read it).
     let mut use_count: HashMap<u32, usize> = HashMap::new();

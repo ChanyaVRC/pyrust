@@ -95,9 +95,16 @@ fn is_single_exit_insn(insn: &Insn) -> bool {
 /// crosses a `try`/`with` region boundary, and only comparison-fused jumps
 /// are touched so source-line attribution of a raising comparison is
 /// recovered by the binop-origin map.
-fn pass_thread_loop_exit_backedges(insns: Vec<Insn>, locs: &mut SourceLocs) -> Vec<Insn> {
-    let insns = rotate_top_break_loops(insns, locs);
-    thread_bottom_break_backedges(insns, locs)
+fn pass_thread_loop_exit_backedges(
+    insns: Vec<Insn>,
+    locs: &mut SourceLocs,
+    ctx: &mut BytecodeCtx,
+) -> Vec<Insn> {
+    if insns.len() < 4 || !ctx.has_uncond_back_edge(&insns) {
+        return insns;
+    }
+    let insns = rotate_top_break_loops(insns, locs, ctx);
+    thread_bottom_break_backedges(insns, locs, ctx)
 }
 
 /// Whether the loop opening at `l` has a header-style test among its first
@@ -134,16 +141,16 @@ fn loop_has_exit_header(insns: &[Insn], l: usize, back: usize) -> bool {
         || (matches!(insns[l], Insn::LoadGlobal(..)) && exits_past(l + INT_LOOP_LEN_HEADER_TRIPLE))
 }
 
-fn thread_bottom_break_backedges(insns: Vec<Insn>, locs: &mut SourceLocs) -> Vec<Insn> {
+fn thread_bottom_break_backedges(
+    insns: Vec<Insn>,
+    locs: &mut SourceLocs,
+    ctx: &mut BytecodeCtx,
+) -> Vec<Insn> {
     let n = insns.len();
-    if n < 4
-        || !insns
-            .iter()
-            .any(|insn| matches!(insn, Insn::Jump(k) if *k < 0))
-    {
+    if n < 4 || !ctx.has_uncond_back_edge(&insns) {
         return insns;
     }
-    let Some(stacks) = analyze_active_handler_stacks(&insns) else {
+    let Some(stacks) = ctx.handler_stacks(&insns) else {
         return insns;
     };
     let incoming_counts = |insns: &[Insn]| {
@@ -245,7 +252,9 @@ fn thread_bottom_break_backedges(insns: Vec<Insn>, locs: &mut SourceLocs) -> Vec
     if retargeted.is_empty() && !inverted {
         return insns;
     }
-    compact_with_locs(out, locs, &keep)
+    let compacted = compact_with_locs(out, locs, &keep);
+    ctx.invalidate_cfg();
+    compacted
 }
 
 /// Locate the first `while True: if c: break; body` loop that can be rotated:
@@ -313,23 +322,28 @@ fn rotate_top_break_loop(insns: Vec<Insn>, locs: &mut SourceLocs, h: usize, b: u
     out
 }
 
-fn rotate_top_break_loops(mut insns: Vec<Insn>, locs: &mut SourceLocs) -> Vec<Insn> {
+fn rotate_top_break_loops(
+    mut insns: Vec<Insn>,
+    locs: &mut SourceLocs,
+    ctx: &mut BytecodeCtx,
+) -> Vec<Insn> {
     // Each rotation consumes one `C(+1); X` header, so this terminates; the
     // bound only guards against a logic error ever looping forever.
     for _ in 0..insns.len() {
-        if !insns
-            .iter()
-            .any(|insn| matches!(insn, Insn::Jump(k) if *k < 0))
-        {
+        if !ctx.has_uncond_back_edge(&insns) {
             break;
         }
-        let Some(stacks) = analyze_active_handler_stacks(&insns) else {
-            break;
+        let rotation = {
+            let Some(stacks) = ctx.handler_stacks(&insns) else {
+                break;
+            };
+            find_top_break_rotation(&insns, stacks)
         };
-        let Some((h, b)) = find_top_break_rotation(&insns, &stacks) else {
+        let Some((h, b)) = rotation else {
             break;
         };
         insns = rotate_top_break_loop(insns, locs, h, b);
+        ctx.invalidate_cfg();
     }
     insns
 }

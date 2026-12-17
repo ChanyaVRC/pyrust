@@ -1,49 +1,5 @@
 // ─── Peephole fusion for `type(x) is T` / `type(x) is not T` (#4154) ─────────
 
-/// Returns `true` when temp register `r` (`>= num_locals`) is provably dead on
-/// every path strictly after `after_pc`.
-fn type_is_temp_dead_after(
-    insns: &[Insn],
-    descs: &[InsnDesc],
-    is_jump_target: &[bool],
-    escaping_temps: &TempBitset,
-    num_locals: u32,
-    after_pc: usize,
-    r: u32,
-) -> bool {
-    if r < num_locals || escaping_temps.contains((r - num_locals) as usize) {
-        return false;
-    }
-    for idx in (after_pc + 1)..insns.len() {
-        if is_jump_target[idx] {
-            return true;
-        }
-        if insn_reads_reg(&insns[idx], descs, r) {
-            return false;
-        }
-        if !matches!(
-            insns[idx],
-            Insn::MatchClassPositional(_) | Insn::CallInlineBinOp(..)
-        ) {
-            let mut killed = false;
-            for_each_write(&insns[idx], descs, |w| {
-                if w == r {
-                    killed = true;
-                }
-            });
-            if killed {
-                return true;
-            }
-        }
-        if is_terminator(&insns[idx])
-            || matches!(insns[idx], Insn::Jump(_) | Insn::RaiseExceptStarResidual(_))
-        {
-            return true;
-        }
-    }
-    true
-}
-
 /// Fuse global `type(arg) is T` / `type(arg) is not T` expressions and
 /// conditional branches into [`Insn::TypeIsGlobal`] / [`Insn::TypeIsGlobalJump`]
 /// (#4154).
@@ -55,6 +11,7 @@ fn type_is_temp_dead_after(
 /// - Compaction updates jump offsets, `exc_table`, `lineno_table`, and
 ///   `col_table` in lockstep.
 /// - Subsequent `pass_rotate_for_loops` still rotates enclosing `for` loops.
+#[allow(clippy::too_many_arguments)]
 fn pass_type_is_fusion(
     mut insns: Vec<Insn>,
     locs: &mut SourceLocs,
@@ -62,174 +19,97 @@ fn pass_type_is_fusion(
     names: &[pyrust_core::Symbol],
     num_locals: u32,
     exc_table: &mut Vec<u32>,
+    ctx: &mut BytecodeCtx,
 ) -> Vec<Insn> {
     let n = insns.len();
-    if n < 4 {
-        return insns;
-    }
-    // Same dynamic-handler bail guard as `pass_rotate_for_loops`.
-    if exc_table.is_empty()
-        && insns
-            .iter()
-            .any(|insn| matches!(insn, Insn::SetupExcept(_)))
-    {
+    if n < 4 || fusion_has_dynamic_except_bail(&insns, exc_table, ctx) {
         return insns;
     }
     if !names.iter().any(|name| name.as_str() == "type") {
         return insns;
     }
 
-    // Collect every branch target and exception-handler target.
-    let mut is_jump_target = vec![false; n + 1];
-    is_jump_target[0] = true;
-    for (idx, insn) in insns.iter().enumerate() {
-        if let Some(off) = insn_jump_off(insn) {
-            let target = (idx as i64 + 1 + i64::from(off)) as usize;
-            if target <= n {
-                is_jump_target[target] = true;
-            }
-        }
-    }
-    for &handler in exc_table.iter() {
-        if handler != crate::bytecode::EXC_NO_HANDLER && (handler as usize) <= n {
-            is_jump_target[handler as usize] = true;
-        }
-    }
-
-    // Block-local temp liveness: identify temp registers that may escape across
-    // a control-flow or exception edge.
-    let mut defined_temps = TempBitset::new();
-    let mut escaping_temps = TempBitset::new();
-    for (idx, insn) in insns.iter().enumerate() {
-        if is_jump_target[idx] {
-            defined_temps.clear();
-        }
-        for_each_read(insn, descs, |r| {
-            if r >= num_locals && !defined_temps.contains((r - num_locals) as usize) {
-                escaping_temps.insert((r - num_locals) as usize);
-            }
-        });
-        if !matches!(
-            insn,
-            Insn::DeleteLocal(..) | Insn::MatchClassPositional(_) | Insn::CallInlineBinOp(..)
-        ) {
-            for_each_write(insn, descs, |w| {
-                if w >= num_locals {
-                    defined_temps.insert((w - num_locals) as usize);
-                }
-            });
-        }
-        if is_terminator(insn) || matches!(insn, Insn::Jump(_) | Insn::RaiseExceptStarResidual(_)) {
-            defined_temps.clear();
-        }
-    }
-
     let mut keep = vec![true; n];
     let mut fused_any = false;
-    let mut i = 0usize;
-    while i + 3 < n {
-        let Insn::LoadGlobal(call_reg, type_name_idx) = insns[i] else {
-            i += 1;
-            continue;
-        };
-        if names
-            .get(type_name_idx as usize)
-            .is_none_or(|name| name.as_str() != "type")
-        {
-            i += 1;
-            continue;
-        }
+    {
+        let is_jump_target = fusion_jump_targets(&insns, exc_table, ctx);
+        let escaping_temps =
+            compute_fusion_escaping_temps(&insns, descs, &is_jump_target, num_locals);
 
-        // Support both the 5-insn shape (`LoadGlobal type; Move arg; Call 1;
-        // LoadGlobal T; BinOp/CmpJump`) and the 4-insn shape when `arg` was
-        // already materialized directly in `call_reg + 1`.
-        let (has_move, arg_reg, call_idx) = if i + 4 < n
-            && let Insn::Move(arg_slot, src) = insns[i + 1]
-            && arg_slot == call_reg + 1
-            && src != call_reg
-            && matches!(insns[i + 2], Insn::Call(c, 1) if c == call_reg)
-        {
-            (true, src, i + 2)
-        } else if matches!(insns[i + 1], Insn::Call(c, 1) if c == call_reg) {
-            (false, call_reg + 1, i + 1)
-        } else {
-            i += 1;
-            continue;
-        };
-
-        let target_load_idx = call_idx + 1;
-        let cmp_idx = call_idx + 2;
-        if cmp_idx >= n {
-            i += 1;
-            continue;
-        }
-        let Insn::LoadGlobal(target_reg, target_name_idx) = insns[target_load_idx] else {
-            i += 1;
-            continue;
-        };
-        if target_reg == call_reg {
-            i += 1;
-            continue;
-        }
-
-        // Reject if any interior instruction is a jump/handler target, or if
-        // the sequence spans multiple source lines or exception handlers.
-        let mut interior_ok = true;
-        for k in (i + 1)..=cmp_idx {
-            if is_jump_target[k] {
-                interior_ok = false;
-                break;
-            }
-            if !exc_table.is_empty() && exc_table[k] != exc_table[i] {
-                interior_ok = false;
-                break;
-            }
-            if !locs.linenos.is_empty() && locs.linenos[k] != locs.linenos[i] {
-                interior_ok = false;
-                break;
-            }
-        }
-        if !interior_ok {
-            i += 1;
-            continue;
-        }
-
-        let fused = match insns[cmp_idx] {
-            Insn::BinOp(dst, lhs, op @ (BinaryOp::Is | BinaryOp::IsNot), rhs)
-                if lhs == call_reg && rhs == target_reg =>
+        let mut i = 0usize;
+        while i + 3 < n {
+            let Insn::LoadGlobal(call_reg, type_name_idx) = insns[i] else {
+                i += 1;
+                continue;
+            };
+            if names
+                .get(type_name_idx as usize)
+                .is_none_or(|name| name.as_str() != "type")
             {
-                let call_ok = call_reg == dst
-                    || type_is_temp_dead_after(
+                i += 1;
+                continue;
+            }
+
+            // Support both the 5-insn shape (`LoadGlobal type; Move arg; Call 1;
+            // LoadGlobal T; BinOp/CmpJump`) and the 4-insn shape when `arg` was
+            // already materialized directly in `call_reg + 1`.
+            let (has_move, arg_reg, call_idx) = if i + 4 < n
+                && let Insn::Move(arg_slot, src) = insns[i + 1]
+                && arg_slot == call_reg + 1
+                && src != call_reg
+                && matches!(insns[i + 2], Insn::Call(c, 1) if c == call_reg)
+            {
+                (true, src, i + 2)
+            } else if matches!(insns[i + 1], Insn::Call(c, 1) if c == call_reg) {
+                (false, call_reg + 1, i + 1)
+            } else {
+                i += 1;
+                continue;
+            };
+
+            let target_load_idx = call_idx + 1;
+            let cmp_idx = call_idx + 2;
+            if cmp_idx >= n {
+                i += 1;
+                continue;
+            }
+            let Insn::LoadGlobal(target_reg, target_name_idx) = insns[target_load_idx] else {
+                i += 1;
+                continue;
+            };
+            if target_reg == call_reg {
+                i += 1;
+                continue;
+            }
+
+            if !fusion_interior_ok(i, cmp_idx, &is_jump_target, exc_table, &locs.linenos) {
+                i += 1;
+                continue;
+            }
+
+            let temp_dead = |dst: Option<u32>, r: u32| -> bool {
+                dst == Some(r)
+                    || fusion_temp_dead_after(
                         &insns,
                         descs,
                         &is_jump_target,
                         &escaping_temps,
+                        None,
                         num_locals,
                         cmp_idx,
-                        call_reg,
-                    );
-                let move_ok = !has_move
-                    || (call_reg + 1 == dst)
-                    || type_is_temp_dead_after(
-                        &insns,
-                        descs,
-                        &is_jump_target,
-                        &escaping_temps,
-                        num_locals,
-                        cmp_idx,
-                        call_reg + 1,
-                    );
-                let target_ok = target_reg == dst
-                    || type_is_temp_dead_after(
-                        &insns,
-                        descs,
-                        &is_jump_target,
-                        &escaping_temps,
-                        num_locals,
-                        cmp_idx,
-                        target_reg,
-                    );
-                if call_ok && move_ok && target_ok {
+                        r,
+                    )
+            };
+            let temps_dead = |dst: Option<u32>| -> bool {
+                temp_dead(dst, call_reg)
+                    && (!has_move || temp_dead(dst, call_reg + 1))
+                    && temp_dead(dst, target_reg)
+            };
+
+            let fused = match insns[cmp_idx] {
+                Insn::BinOp(dst, lhs, op @ (BinaryOp::Is | BinaryOp::IsNot), rhs)
+                    if lhs == call_reg && rhs == target_reg && temps_dead(Some(dst)) =>
+                {
                     Some(Insn::TypeIsGlobal {
                         dst,
                         arg: arg_reg,
@@ -237,42 +117,10 @@ fn pass_type_is_fusion(
                         target_name_idx,
                         is_not: matches!(op, BinaryOp::IsNot),
                     })
-                } else {
-                    None
                 }
-            }
-            Insn::CmpJumpIfFalse(lhs, op @ (BinaryOp::Is | BinaryOp::IsNot), rhs, offset)
-                if lhs == call_reg && rhs == target_reg =>
-            {
-                let call_ok = type_is_temp_dead_after(
-                    &insns,
-                    descs,
-                    &is_jump_target,
-                    &escaping_temps,
-                    num_locals,
-                    cmp_idx,
-                    call_reg,
-                );
-                let move_ok = !has_move
-                    || type_is_temp_dead_after(
-                        &insns,
-                        descs,
-                        &is_jump_target,
-                        &escaping_temps,
-                        num_locals,
-                        cmp_idx,
-                        call_reg + 1,
-                    );
-                let target_ok = type_is_temp_dead_after(
-                    &insns,
-                    descs,
-                    &is_jump_target,
-                    &escaping_temps,
-                    num_locals,
-                    cmp_idx,
-                    target_reg,
-                );
-                if call_ok && move_ok && target_ok {
+                Insn::CmpJumpIfFalse(lhs, op @ (BinaryOp::Is | BinaryOp::IsNot), rhs, offset)
+                    if lhs == call_reg && rhs == target_reg && temps_dead(None) =>
+                {
                     // CmpJumpIfFalse(Is) jumps when matched == false;
                     // CmpJumpIfFalse(IsNot) jumps when matched == true.
                     Some(Insn::TypeIsGlobalJump {
@@ -282,42 +130,10 @@ fn pass_type_is_fusion(
                         jump_if_match: matches!(op, BinaryOp::IsNot),
                         offset,
                     })
-                } else {
-                    None
                 }
-            }
-            Insn::CmpJumpIfTrue(lhs, op @ (BinaryOp::Is | BinaryOp::IsNot), rhs, offset)
-                if lhs == call_reg && rhs == target_reg =>
-            {
-                let call_ok = type_is_temp_dead_after(
-                    &insns,
-                    descs,
-                    &is_jump_target,
-                    &escaping_temps,
-                    num_locals,
-                    cmp_idx,
-                    call_reg,
-                );
-                let move_ok = !has_move
-                    || type_is_temp_dead_after(
-                        &insns,
-                        descs,
-                        &is_jump_target,
-                        &escaping_temps,
-                        num_locals,
-                        cmp_idx,
-                        call_reg + 1,
-                    );
-                let target_ok = type_is_temp_dead_after(
-                    &insns,
-                    descs,
-                    &is_jump_target,
-                    &escaping_temps,
-                    num_locals,
-                    cmp_idx,
-                    target_reg,
-                );
-                if call_ok && move_ok && target_ok {
+                Insn::CmpJumpIfTrue(lhs, op @ (BinaryOp::Is | BinaryOp::IsNot), rhs, offset)
+                    if lhs == call_reg && rhs == target_reg && temps_dead(None) =>
+                {
                     // CmpJumpIfTrue(Is) jumps when matched == true;
                     // CmpJumpIfTrue(IsNot) jumps when matched == false.
                     Some(Insn::TypeIsGlobalJump {
@@ -327,23 +143,21 @@ fn pass_type_is_fusion(
                         jump_if_match: matches!(op, BinaryOp::Is),
                         offset,
                     })
-                } else {
-                    None
                 }
-            }
-            _ => None,
-        };
+                _ => None,
+            };
 
-        if let Some(fused_insn) = fused {
-            for k in keep.iter_mut().take(cmp_idx).skip(i) {
-                *k = false;
+            if let Some(fused_insn) = fused {
+                for k in keep.iter_mut().take(cmp_idx).skip(i) {
+                    *k = false;
+                }
+                insns[cmp_idx] = fused_insn;
+                locs.clear_col(cmp_idx);
+                fused_any = true;
+                i = cmp_idx + 1;
+            } else {
+                i += 1;
             }
-            insns[cmp_idx] = fused_insn;
-            locs.clear_col(cmp_idx);
-            fused_any = true;
-            i = cmp_idx + 1;
-        } else {
-            i += 1;
         }
     }
 
@@ -351,32 +165,7 @@ fn pass_type_is_fusion(
         return insns;
     }
 
-    // Build old→new index map matching `compact_with_locs()` so `exc_table`
-    // and `locs` stay 1:1 with the compacted stream.
-    let mut to_new = vec![0usize; n + 1];
-    let mut cnt = 0usize;
-    for idx in 0..n {
-        to_new[idx] = cnt;
-        if keep[idx] {
-            cnt += 1;
-        }
-    }
-    to_new[n] = cnt;
-
-    if !exc_table.is_empty() {
-        let mut new_exc = Vec::with_capacity(cnt);
-        for (idx, &handler) in exc_table.iter().enumerate() {
-            if keep[idx] {
-                let remapped = if handler == crate::bytecode::EXC_NO_HANDLER {
-                    handler
-                } else {
-                    to_new[handler as usize] as u32
-                };
-                new_exc.push(remapped);
-            }
-        }
-        *exc_table = new_exc;
-    }
-
-    compact_with_locs(insns, locs, &keep)
+    let out = compact_with_locs_and_exc_table(insns, locs, exc_table, &keep);
+    ctx.invalidate_cfg();
+    out
 }

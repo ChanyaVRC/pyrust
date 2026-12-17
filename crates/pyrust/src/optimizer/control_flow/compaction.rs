@@ -276,6 +276,61 @@ pub(crate) fn compact_with_locs(
         .collect()
 }
 
+/// Remove instructions where `keep[i]` is `false`, rewrite all jump offsets,
+/// compact parallel [`SourceLocs`] in lockstep, and remap `exc_table` entries
+/// and handler targets in a single `to_new` pass.
+///
+/// Preserves the O(1)-allocation early return when every entry in `keep` is
+/// `true`.
+pub(crate) fn compact_with_locs_and_exc_table(
+    insns: Vec<Insn>,
+    locs: &mut SourceLocs,
+    exc_table: &mut Vec<u32>,
+    keep: &[bool],
+) -> Vec<Insn> {
+    let n = insns.len();
+    debug_assert_eq!(n, keep.len());
+    locs.debug_assert_aligned(n);
+    debug_assert!(exc_table.is_empty() || exc_table.len() == n);
+    if keep.iter().all(|&k| k) {
+        return insns;
+    }
+
+    let mut to_new = vec![0usize; n + 1];
+    let mut cnt = 0usize;
+    for i in 0..n {
+        to_new[i] = cnt;
+        if keep[i] {
+            cnt += 1;
+        }
+    }
+    to_new[n] = cnt;
+
+    if !exc_table.is_empty() {
+        let mut new_exc = Vec::with_capacity(cnt);
+        for (idx, &handler) in exc_table.iter().enumerate() {
+            if keep[idx] {
+                let remapped = if handler == crate::bytecode::EXC_NO_HANDLER {
+                    handler
+                } else {
+                    to_new[handler as usize] as u32
+                };
+                new_exc.push(remapped);
+            }
+        }
+        *exc_table = new_exc;
+    }
+
+    locs.compact_in_place(keep);
+
+    insns
+        .into_iter()
+        .enumerate()
+        .filter(|(i, _)| keep[*i])
+        .map(|(old_i, insn)| rewrite_offsets(insn, old_i, &to_new))
+        .collect()
+}
+
 /// Rewrite all jump offsets in `insn` using the old→new index table.
 /// `old_i` is the pre-compaction index of `insn` (which is guaranteed to be kept).
 pub(crate) fn rewrite_offsets(insn: Insn, old_i: usize, to_new: &[usize]) -> Insn {

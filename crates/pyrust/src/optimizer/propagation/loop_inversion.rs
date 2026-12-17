@@ -40,9 +40,17 @@
 ///   (`k == 1` would mean the body is just the Jump itself, which pass_dead_code
 ///   would already have removed or which is a degenerate loop with no real body.)
 /// - `j + k < n`: the back-edge index must be in bounds.
-fn pass_loop_inversion(insns: Vec<Insn>, locs: &mut SourceLocs) -> Vec<Insn> {
+fn pass_loop_inversion(
+    insns: Vec<Insn>,
+    locs: &mut SourceLocs,
+    ctx: &mut BytecodeCtx,
+) -> Vec<Insn> {
+    if !ctx.has_uncond_back_edge(&insns) {
+        return insns;
+    }
     let mut out = insns;
     let n = out.len();
+    let mut changed = false;
     for j in 0..n {
         // Match the loop header: CmpJumpIfFalseConst, CmpJumpIfFalse,
         // CmpJumpIfTrueConst, or CmpJumpIfTrue.
@@ -68,6 +76,7 @@ fn pass_loop_inversion(insns: Vec<Insn>, locs: &mut SourceLocs) -> Vec<Insn> {
                 // The inverted back-edge re-runs the header test at `j` and must
                 // inherit its source line and PEP 657 caret span.
                 locs.copy_slot(back, j);
+                changed = true;
             }
             Insn::CmpJumpIfFalse(r, op, b, k) => {
                 if k < 2 {
@@ -83,6 +92,7 @@ fn pass_loop_inversion(insns: Vec<Insn>, locs: &mut SourceLocs) -> Vec<Insn> {
                 }
                 out[back] = Insn::CmpJumpIfTrue(r, op, b, -k);
                 locs.copy_slot(back, j);
+                changed = true;
             }
             // Case: `while True: if cond: break; body` shape.
             //
@@ -111,6 +121,7 @@ fn pass_loop_inversion(insns: Vec<Insn>, locs: &mut SourceLocs) -> Vec<Insn> {
                 // new_offset = -k  because  (j+k) + 1 + (-k) = j+1. ✓
                 out[back] = Insn::CmpJumpIfFalseConst(r, op, c, -k);
                 locs.copy_slot(back, j);
+                changed = true;
             }
             Insn::CmpJumpIfTrue(r, op, b, k) => {
                 if k < 2 {
@@ -126,9 +137,13 @@ fn pass_loop_inversion(insns: Vec<Insn>, locs: &mut SourceLocs) -> Vec<Insn> {
                 }
                 out[back] = Insn::CmpJumpIfFalse(r, op, b, -k);
                 locs.copy_slot(back, j);
+                changed = true;
             }
             _ => {}
         }
+    }
+    if changed {
+        ctx.invalidate_cfg();
     }
     out
 }

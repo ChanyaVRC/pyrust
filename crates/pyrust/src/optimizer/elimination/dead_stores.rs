@@ -23,9 +23,19 @@ fn pass_dead_store_elim(
     locs: &mut SourceLocs,
     descs: &[InsnDesc],
     num_locals: u32,
+    ctx: &mut BytecodeCtx,
 ) -> Vec<Insn> {
     debug_assert_no_late_stage_insns(&insns, "pass_dead_store_elim");
     let n = insns.len();
+    let has_removable_store = insns.iter().any(|insn| {
+        matches!(
+            insn,
+            Insn::LoadConst(r, _) | Insn::LoadNone(r) | Insn::Move(r, _) if *r >= num_locals
+        )
+    });
+    if !has_removable_store {
+        return insns;
+    }
     let mut keep = vec![true; n];
 
     // Pre-scan: record every temp register (>= num_locals) that is read at least
@@ -37,9 +47,7 @@ fn pass_dead_store_elim(
     // when a later, unrelated loop leaves a back-edge visible after them.
     let mut read_anywhere: HashSet<u32> = HashSet::new();
     let mut max_reg: u32 = num_locals;
-    let mut is_jump_target = vec![false; n + 1];
-    is_jump_target[0] = true;
-    for (idx, insn) in insns.iter().enumerate() {
+    for insn in &insns {
         for_each_read(insn, descs, |r| {
             max_reg = max_reg.max(r);
             if r >= num_locals {
@@ -49,13 +57,9 @@ fn pass_dead_store_elim(
         for_each_write(insn, descs, |w| {
             max_reg = max_reg.max(w);
         });
-        if let Some(off) = insn_jump_off(insn) {
-            let target = (idx as i64 + 1 + i64::from(off)) as usize;
-            if target <= n {
-                is_jump_target[target] = true;
-            }
-        }
     }
+    let has_back_edges = ctx.has_back_edges(&insns);
+    let is_jump_target = ctx.is_jump_target(&insns);
 
     // Forward block-local pass (#4154):
     // 1. Identify which temp registers (>= num_locals) are strictly block-local
@@ -75,7 +79,7 @@ fn pass_dead_store_elim(
     let mut init_list: Vec<u32> = Vec::new();
     let mut move_src_initialized = vec![false; n];
     for (idx, insn) in insns.iter().enumerate() {
-        if is_jump_target[idx] {
+        if idx == 0 || is_jump_target[idx] {
             defined_temps.clear();
             for r in init_list.drain(..) {
                 init_regs[r as usize] = false;
@@ -133,11 +137,18 @@ fn pass_dead_store_elim(
     // index `> i` is a backward branch.  Computing this once turns the per-store
     // `slice_has_back_edge(&insns[i + 1..])` lookup (an O(n) tail scan) into an
     // O(1) array read, so this pass stays linear instead of O(n²) on long
-    // single-block instruction streams (issue #2002).
-    let mut back_edge_after = vec![false; n + 1];
-    for i in (0..n).rev() {
-        back_edge_after[i] = back_edge_after[i + 1] || insn_is_back_edge(&insns[i]);
-    }
+    // single-block instruction streams (issue #2002).  Skipped completely when
+    // `ctx.has_back_edges` is false.
+    let back_edge_after_buf = if has_back_edges {
+        let mut buf = InlineBoolBuf::new(n + 1, false);
+        let slice = &mut buf.as_mut_slice()[..=n];
+        for i in (0..n).rev() {
+            slice[i] = slice[i + 1] || insn_is_back_edge(&insns[i]);
+        }
+        Some(buf)
+    } else {
+        None
+    };
 
     // The dead-store decision for a store at index `i` to register `r` mirrors
     // `reg_is_read_before_next_write(&insns[i + 1..], r)`, which returns at the
@@ -184,7 +195,10 @@ fn pass_dead_store_elim(
                 // Block-local temp never read before the next jump target or
                 // unconditional overwrite ⇒ provably dead even inside a loop.
                 keep[i] = false;
-            } else if back_edge_after[i + 1] {
+            } else if back_edge_after_buf
+                .as_ref()
+                .is_some_and(|buf| buf.as_slice()[i + 1])
+            {
                 // A back-edge could carry the value into the next iteration.
             } else {
                 let read = next_read[r as usize];
@@ -226,10 +240,14 @@ fn pass_dead_store_elim(
             cf_pos = i;
             cf_is_cf = true;
         }
-        if is_jump_target[i] {
+        if i == 0 || is_jump_target[i] {
             next_target = i;
         }
     }
 
-    compact_with_locs(insns, locs, &keep)
+    let out = compact_with_locs(insns, locs, &keep);
+    if out.len() != n {
+        ctx.invalidate_cfg();
+    }
+    out
 }

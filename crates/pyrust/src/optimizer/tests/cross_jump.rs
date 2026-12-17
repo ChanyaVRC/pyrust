@@ -25,7 +25,7 @@ fn cross_jump_merges_identical_return_tails() {
         Insn::Return(6),                                  // [6] duplicate end
     ];
 
-    let out = pass_cross_jump(insns, &mut SourceLocs::empty());
+    let out = pass_cross_jump(insns, &mut SourceLocs::empty(), &mut BytecodeCtx::new());
 
     // After merging: [5] and [6] are collapsed to Jump([4]→[2]).
     // The output should be shorter by 1 instruction (one BinOpConst removed,
@@ -55,7 +55,7 @@ fn cross_jump_skips_tail_length_one() {
         Insn::Return(2),         // [4] ← same Return discriminant but different reg
     ];
     let n = insns.len();
-    let out = pass_cross_jump(insns, &mut SourceLocs::empty());
+    let out = pass_cross_jump(insns, &mut SourceLocs::empty(), &mut BytecodeCtx::new());
     // Return(1) vs Return(2) differ → no merge.
     assert_eq!(out.len(), n, "no merge for length-1 or differing tails");
 }
@@ -79,7 +79,7 @@ fn cross_jump_does_not_merge_across_jump_target_in_dup_tail() {
         Insn::Return(1),         // [4] duplicate tail
     ];
     let n = insns.len();
-    let out = pass_cross_jump(insns, &mut SourceLocs::empty());
+    let out = pass_cross_jump(insns, &mut SourceLocs::empty(), &mut BytecodeCtx::new());
     assert_eq!(
         out.len(),
         n,
@@ -105,7 +105,7 @@ fn cross_jump_does_not_merge_tail_with_jump_offset_insn() {
         Insn::Return(0),                                  // [4]
     ];
     let n = insns.len();
-    let out = pass_cross_jump(insns, &mut SourceLocs::empty());
+    let out = pass_cross_jump(insns, &mut SourceLocs::empty(), &mut BytecodeCtx::new());
     // The CmpJumpIfFalseConst has a jump-offset field; merge must not fire.
     assert_eq!(
         out.len(),
@@ -134,7 +134,11 @@ fn cross_jump_does_not_merge_across_exception_handler_stacks() {
         Insn::Return(2),         // [10]
     ];
 
-    let out = pass_cross_jump(insns.clone(), &mut SourceLocs::empty());
+    let out = pass_cross_jump(
+        insns.clone(),
+        &mut SourceLocs::empty(),
+        &mut BytecodeCtx::new(),
+    );
     assert_eq!(
         out, insns,
         "identical tails in different exception regions must remain distinct"
@@ -161,7 +165,11 @@ fn cross_jump_leaves_inconsistent_handler_cfg_unchanged() {
         "fixture must contain a real handler-stack conflict"
     );
     assert_eq!(
-        pass_cross_jump(insns.clone(), &mut SourceLocs::empty()),
+        pass_cross_jump(
+            insns.clone(),
+            &mut SourceLocs::empty(),
+            &mut BytecodeCtx::new()
+        ),
         insns,
         "an inconsistent handler CFG must be returned unchanged"
     );
@@ -189,7 +197,7 @@ fn cross_jump_does_not_merge_different_caret_spans() {
     cols[5] = (1, 20, 1, 25);
 
     let mut locs = SourceLocs { linenos, cols };
-    let out = pass_cross_jump(insns.clone(), &mut locs);
+    let out = pass_cross_jump(insns.clone(), &mut locs, &mut BytecodeCtx::new());
     assert_eq!(
         out, insns,
         "same-line tails with different caret spans must remain distinct"
@@ -287,7 +295,7 @@ fn cross_jump_three_arms_fixed_point() {
         Insn::Return(7),                                  // [13] /
     ];
     let before_count = insns.len();
-    let out = pass_cross_jump(insns, &mut SourceLocs::empty());
+    let out = pass_cross_jump(insns, &mut SourceLocs::empty(), &mut BytecodeCtx::new());
 
     // Two merges must fire -> instruction count drops by at least 2.
     assert!(

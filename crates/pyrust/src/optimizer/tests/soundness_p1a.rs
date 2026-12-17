@@ -52,7 +52,13 @@ fn s1_dse_preserves_temp_store_before_match_except_star_branch() {
         Insn::Return(4),
         Insn::Return(4),
     ];
-    let out = pass_dead_store_elim(insns, &mut SourceLocs::empty(), &descs, 3);
+    let out = pass_dead_store_elim(
+        insns,
+        &mut SourceLocs::empty(),
+        &descs,
+        3,
+        &mut BytecodeCtx::new(),
+    );
     assert_eq!(
         out.len(),
         5,
@@ -81,7 +87,13 @@ fn s1_dse_preserves_temp_store_before_yield_from() {
         Insn::Return(4),
         Insn::Return(4),
     ];
-    let out = pass_dead_store_elim(insns, &mut SourceLocs::empty(), &[], 3);
+    let out = pass_dead_store_elim(
+        insns,
+        &mut SourceLocs::empty(),
+        &[],
+        3,
+        &mut BytecodeCtx::new(),
+    );
     assert!(
         matches!(out[1], Insn::LoadConst(4, 0)),
         "store before YieldFrom must not be eliminated: {out:?}"
@@ -102,7 +114,13 @@ fn s1_dse_treats_raise_except_star_residual_as_terminator() {
         Insn::LoadConst(4, 1),
         Insn::Return(4),
     ];
-    let out = pass_dead_store_elim(insns, &mut SourceLocs::empty(), &[], 2);
+    let out = pass_dead_store_elim(
+        insns,
+        &mut SourceLocs::empty(),
+        &[],
+        2,
+        &mut BytecodeCtx::new(),
+    );
     assert_eq!(
         out.len(),
         4,
@@ -130,7 +148,7 @@ fn s2_copy_prop_does_not_substitute_yield_from_sent_reg() {
         },
         Insn::Return(4),
     ];
-    let out = pass_copy_prop(insns, &mut descs, 0);
+    let out = pass_copy_prop(insns, &mut descs, 0, &mut BytecodeCtx::new());
     assert!(
         matches!(
             out[2],
@@ -162,7 +180,7 @@ fn s2_copy_prop_does_not_substitute_yield_from_sent_reg() {
         },
         Insn::Return(6),
     ];
-    let out2 = pass_copy_prop(insns2, &mut descs, 0);
+    let out2 = pass_copy_prop(insns2, &mut descs, 0, &mut BytecodeCtx::new());
     assert!(
         matches!(out2[3], Insn::Return(6)),
         "alias 6 -> 4 reading sent_reg must be killed across YieldFrom: {:?}",
@@ -182,7 +200,7 @@ fn s2_copy_prop_does_not_alias_yield_from_iter_onto_sent() {
         },
         Insn::Return(5),
     ];
-    let out = pass_copy_prop(insns, &mut descs, 0);
+    let out = pass_copy_prop(insns, &mut descs, 0, &mut BytecodeCtx::new());
     assert!(
         matches!(
             out[1],
@@ -216,7 +234,13 @@ fn s3_licm_does_not_hoist_loop_carried_load_const() {
         Insn::Return(1),
     ];
     let before = insns.clone();
-    let out = pass_licm(insns, &mut SourceLocs::empty(), &[], 5);
+    let out = pass_licm(
+        insns,
+        &mut SourceLocs::empty(),
+        &[],
+        5,
+        &mut BytecodeCtx::new(),
+    );
     assert_eq!(
         out, before,
         "loop-carried LoadConst read before def must not be hoisted"
@@ -238,7 +262,13 @@ fn s3_licm_does_not_hoist_load_const_live_on_zero_trip_exit() {
         Insn::Return(5),
     ];
     let before = insns.clone();
-    let out = pass_licm(insns, &mut SourceLocs::empty(), &[], 5);
+    let out = pass_licm(
+        insns,
+        &mut SourceLocs::empty(),
+        &[],
+        5,
+        &mut BytecodeCtx::new(),
+    );
     assert_eq!(
         out, before,
         "LoadConst whose dst is live on zero-trip exit must not be hoisted"
@@ -269,7 +299,13 @@ fn s3_licm_stops_hoist_bound_at_jump_return_and_raise() {
             Insn::Return(1),
         ];
         let before = insns.clone();
-        let out = pass_licm(insns, &mut SourceLocs::empty(), &[], 5);
+        let out = pass_licm(
+            insns,
+            &mut SourceLocs::empty(),
+            &[],
+            5,
+            &mut BytecodeCtx::new(),
+        );
         assert_eq!(
             out, before,
             "hoist_bound must stop at {barrier:?} and not hoist LoadConst after it"
@@ -295,7 +331,13 @@ fn s3_licm_external_entry_jump_targets_hoisted_preheader() {
         Insn::Jump(-4),
         Insn::Return(1),
     ];
-    let out = pass_licm(insns, &mut SourceLocs::empty(), &[], 5);
+    let out = pass_licm(
+        insns,
+        &mut SourceLocs::empty(),
+        &[],
+        5,
+        &mut BytecodeCtx::new(),
+    );
     assert!(matches!(out[2], Insn::LoadConst(5, 0)));
     assert!(matches!(out[3], Insn::ForIter(0, 0, 2)));
     // External entry [0] must still target [2] (the hoisted LoadConst), offset = 2 - 1 = 1.
@@ -329,7 +371,13 @@ fn s4_not_invert_preserves_unary_not_when_read_across_backedge() {
         Insn::Return(1),
     ];
     let before = insns.clone();
-    let out = pass_not_invert(insns, &mut SourceLocs::empty(), &[], 2);
+    let out = pass_not_invert(
+        insns,
+        &mut SourceLocs::empty(),
+        &[],
+        2,
+        &mut BytecodeCtx::new(),
+    );
     assert_eq!(
         out, before,
         "pass_not_invert must not drop UnaryOp(r2, Not, _) when r2 is read across a backward branch"
@@ -349,7 +397,13 @@ fn s4_not_invert_preserves_self_inverting_loop_backedge() {
         Insn::ReturnNone,
     ];
     let before = insns.clone();
-    let out = pass_not_invert(insns, &mut SourceLocs::empty(), &[], 2);
+    let out = pass_not_invert(
+        insns,
+        &mut SourceLocs::empty(),
+        &[],
+        2,
+        &mut BytecodeCtx::new(),
+    );
     assert_eq!(
         out, before,
         "pass_not_invert must not drop self-inverting UnaryOp on a back-edge"
@@ -366,7 +420,13 @@ fn s4_not_invert_still_fuses_dead_temp_with_backedge() {
         Insn::JumpIfTrue(2, -2),
         Insn::Return(1),
     ];
-    let out = pass_not_invert(insns, &mut SourceLocs::empty(), &[], 2);
+    let out = pass_not_invert(
+        insns,
+        &mut SourceLocs::empty(),
+        &[],
+        2,
+        &mut BytecodeCtx::new(),
+    );
     assert_eq!(
         out.len(),
         2,
@@ -400,6 +460,7 @@ fn s5_concat_merge_evicts_multi_write_unpack_from_str_regs() {
         2,
         &mut num_regs,
         &consts,
+        &mut BytecodeCtx::new(),
     );
     assert!(
         !out.iter().any(|i| matches!(i, Insn::Concat { .. })),
@@ -470,7 +531,14 @@ fn s6_tuple_fold_keeps_live_element_load_const_forward_and_backedge() {
         Insn::BinOp(5, 4, BinaryOp::Add, 3),
         Insn::Return(5),
     ];
-    let out = pass_fold_const_tuple(insns, &mut SourceLocs::empty(), &[], 2, &mut consts);
+    let out = pass_fold_const_tuple(
+        insns,
+        &mut SourceLocs::empty(),
+        &[],
+        2,
+        &mut consts,
+        &mut BytecodeCtx::new(),
+    );
     assert!(
         out.iter().any(|i| matches!(i, Insn::LoadConst(3, 1))),
         "live element LoadConst(r3, 1) must be preserved: {out:?}"
@@ -495,7 +563,14 @@ fn s6_tuple_fold_keeps_live_element_load_const_forward_and_backedge() {
         Insn::Jump(-6),                      // [5] -> [0]
         Insn::Return(4),                     // [6]
     ];
-    let out2 = pass_fold_const_tuple(loop_insns, &mut SourceLocs::empty(), &[], 2, &mut consts2);
+    let out2 = pass_fold_const_tuple(
+        loop_insns,
+        &mut SourceLocs::empty(),
+        &[],
+        2,
+        &mut consts2,
+        &mut BytecodeCtx::new(),
+    );
     assert!(
         out2.iter().any(|i| matches!(i, Insn::LoadConst(3, 1))),
         "element LoadConst live across a back-edge must not be deleted: {out2:?}"
@@ -530,6 +605,7 @@ fn s6_tuple_fold_keeps_live_element_load_const_forward_and_backedge() {
         &descs,
         2,
         &mut consts3,
+        &mut BytecodeCtx::new(),
     );
     assert!(
         out3.iter().any(|i| matches!(i, Insn::LoadConst(3, 1))),
@@ -576,7 +652,13 @@ fn s7_scratch_dead_after_stops_at_exception_barriers() {
 fn s8_dse_keeps_dead_move_from_uninitialized_slot_all_three_branches() {
     // Branch 1: `!read_anywhere` fast path — r2 is never read anywhere, r0 is unset.
     let b1 = vec![Insn::Move(2, 0), Insn::ReturnNone];
-    let out1 = pass_dead_store_elim(b1, &mut SourceLocs::empty(), &[], 2);
+    let out1 = pass_dead_store_elim(
+        b1,
+        &mut SourceLocs::empty(),
+        &[],
+        2,
+        &mut BytecodeCtx::new(),
+    );
     assert_eq!(
         out1.len(),
         2,
@@ -592,7 +674,13 @@ fn s8_dse_keeps_dead_move_from_uninitialized_slot_all_three_branches() {
         Insn::Jump(-4), // back-edge -> [0]
         Insn::Return(2),
     ];
-    let out2 = pass_dead_store_elim(b2, &mut SourceLocs::empty(), &[], 2);
+    let out2 = pass_dead_store_elim(
+        b2,
+        &mut SourceLocs::empty(),
+        &[],
+        2,
+        &mut BytecodeCtx::new(),
+    );
     assert!(
         out2.iter().any(|i| matches!(i, Insn::Move(2, 1))),
         "uninitialized Move must not be deleted on block-local temp path: {out2:?}"
@@ -604,7 +692,13 @@ fn s8_dse_keeps_dead_move_from_uninitialized_slot_all_three_branches() {
         Insn::LoadConst(2, 0), // kills r2 before Return(2)
         Insn::Return(2),
     ];
-    let out3 = pass_dead_store_elim(b3, &mut SourceLocs::empty(), &[], 2);
+    let out3 = pass_dead_store_elim(
+        b3,
+        &mut SourceLocs::empty(),
+        &[],
+        2,
+        &mut BytecodeCtx::new(),
+    );
     assert_eq!(
         out3.len(),
         3,
@@ -614,7 +708,13 @@ fn s8_dse_keeps_dead_move_from_uninitialized_slot_all_three_branches() {
 
     // Positive control: when source IS proven initialized in the block, dead Move IS removed.
     let ok = vec![Insn::LoadConst(0, 0), Insn::Move(2, 0), Insn::ReturnNone];
-    let out_ok = pass_dead_store_elim(ok, &mut SourceLocs::empty(), &[], 2);
+    let out_ok = pass_dead_store_elim(
+        ok,
+        &mut SourceLocs::empty(),
+        &[],
+        2,
+        &mut BytecodeCtx::new(),
+    );
     assert_eq!(
         out_ok.len(),
         2,
@@ -653,6 +753,7 @@ fn s9_str_method_fold_caps_expanding_methods_at_4096_bytes() {
             &mut consts,
             &names,
             2,
+            &mut BytecodeCtx::new(),
         );
         (out, consts)
     };
@@ -754,6 +855,7 @@ fn bonus_pre_respects_max_frame_regs() {
         &consts,
         5,
         &mut num_regs,
+        &mut BytecodeCtx::new(),
     );
     assert_eq!(
         num_regs, MAX_FRAME_REGS,

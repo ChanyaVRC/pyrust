@@ -48,6 +48,7 @@ mod cleanup;
 mod concat_and_loop_inversion;
 mod constant_folding;
 mod cross_jump;
+mod ctx_p2d;
 mod elimination;
 mod for_loop_rotation;
 mod inlining;

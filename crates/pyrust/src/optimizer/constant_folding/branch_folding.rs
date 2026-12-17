@@ -48,7 +48,12 @@ fn eval_const_cmp(lv: &Value, op: crate::ast::BinaryOp, rv: &Value) -> Option<bo
 ///
 /// The unconditional jumps are then cleaned up by `pass_dead_code` (removes
 /// unreachable instructions) and `pass_trivial_nop` (removes `Jump(0)`).
-fn pass_const_branch_elim(insns: Vec<Insn>, locs: &mut SourceLocs, consts: &[Value]) -> Vec<Insn> {
+fn pass_const_branch_elim(
+    insns: Vec<Insn>,
+    locs: &mut SourceLocs,
+    consts: &[Value],
+    ctx: &mut BytecodeCtx,
+) -> Vec<Insn> {
     let n = insns.len();
     if n < 2 {
         return insns;
@@ -76,16 +81,8 @@ fn pass_const_branch_elim(insns: Vec<Insn>, locs: &mut SourceLocs, consts: &[Val
     // definition, so folding from it would force the else-arm's value onto the
     // incoming then-arm path.  Keep every externally targeted conditional
     // intact, matching the same guard used by unary/cmp-jump fusion.
-    let mut is_jump_target_buf = InlineBoolBuf::new(n, false);
-    let is_jump_target = &mut is_jump_target_buf.as_mut_slice()[..n];
-    for (idx, insn) in out.iter().enumerate() {
-        if let Some(offset) = insn_jump_off(insn) {
-            let target = idx as i64 + 1 + offset as i64;
-            if target >= 0 && (target as usize) < n {
-                is_jump_target[target as usize] = true;
-            }
-        }
-    }
+    let is_jump_target = ctx.is_jump_target(&out);
+    let mut changed = false;
 
     let mut i = 0;
     while i + 1 < n {
@@ -123,11 +120,15 @@ fn pass_const_branch_elim(insns: Vec<Insn>, locs: &mut SourceLocs, consts: &[Val
             if let Some(new_jump) = replacement {
                 out[i + 1] = new_jump;
                 locs.clear_col(i + 1);
+                changed = true;
                 i += 2;
                 continue;
             }
         }
         i += 1;
+    }
+    if changed {
+        ctx.invalidate_cfg();
     }
     out
 }

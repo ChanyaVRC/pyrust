@@ -67,6 +67,7 @@ fn pre_eliminates_partial_redundancy_in_diamond_with_else() {
         &consts,
         5,
         &mut num_regs,
+        &mut BytecodeCtx::new(),
     );
 
     // The join block's `BinOp(4, 1, Mul, 2)` must be replaced by `Move(4, temp)`.
@@ -113,6 +114,7 @@ fn pre_eliminates_partial_redundancy_in_diamond_without_else() {
         &consts,
         5,
         &mut num_regs,
+        &mut BytecodeCtx::new(),
     );
 
     // Total `Mul` count drops from 2 down to 1!
@@ -165,6 +167,7 @@ fn pre_hoists_loop_invariant_pure_expression_out_of_do_while_loop() {
         &consts,
         5,
         &mut num_regs,
+        &mut BytecodeCtx::new(),
     );
 
     assert_eq!(
@@ -223,6 +226,7 @@ fn pre_does_not_hoist_when_operand_is_killed_on_one_branch() {
         &consts,
         5,
         &mut num_regs,
+        &mut BytecodeCtx::new(),
     );
 
     // Note: in `else`, `a = 99` kills `a` BEFORE exit, so `ant_in[else] = 0`,
@@ -280,6 +284,7 @@ fn pre_does_not_hoist_when_not_anticipated_on_early_return_branch() {
         &consts,
         5,
         &mut num_regs,
+        &mut BytecodeCtx::new(),
     );
 
     assert_eq!(
@@ -327,6 +332,7 @@ fn pre_never_hoists_across_try_except_boundary() {
         &consts,
         5,
         &mut num_regs,
+        &mut BytecodeCtx::new(),
     );
 
     assert_eq!(
@@ -369,6 +375,7 @@ fn pre_never_hoists_division_by_unknown_or_zero_divisor() {
         &consts,
         5,
         &mut num_regs,
+        &mut BytecodeCtx::new(),
     );
 
     assert_eq!(
@@ -399,6 +406,7 @@ fn pre_never_deduplicates_untyped_user_operands() {
         &consts,
         5,
         &mut num_regs,
+        &mut BytecodeCtx::new(),
     );
 
     assert_eq!(

@@ -10,7 +10,14 @@ fn fold_const_tuple_two_consts() {
         Insn::BuildTuple(4, 2, 2),
         Insn::Return(4),
     ];
-    let out = pass_fold_const_tuple(insns, &mut SourceLocs::empty(), &[], 2, &mut consts);
+    let out = pass_fold_const_tuple(
+        insns,
+        &mut SourceLocs::empty(),
+        &[],
+        2,
+        &mut consts,
+        &mut BytecodeCtx::new(),
+    );
     assert_eq!(out.len(), 2);
     assert!(matches!(out[0], Insn::LoadConst(4, _)));
     let new_idx = match out[0] {
@@ -35,7 +42,14 @@ fn fold_const_tuple_skips_local_regs() {
         Insn::BuildTuple(5, 1, 2),
         Insn::Return(5),
     ];
-    let out = pass_fold_const_tuple(insns, &mut SourceLocs::empty(), &[], 3, &mut consts);
+    let out = pass_fold_const_tuple(
+        insns,
+        &mut SourceLocs::empty(),
+        &[],
+        3,
+        &mut consts,
+        &mut BytecodeCtx::new(),
+    );
     assert_eq!(
         out.len(),
         4,
@@ -54,7 +68,13 @@ fn dse_removes_overwritten_load_const() {
         Insn::LoadConst(2, 1), // live — r2 used by Return
         Insn::Return(2),
     ];
-    let out = pass_dead_store_elim(insns, &mut SourceLocs::empty(), &[], 2);
+    let out = pass_dead_store_elim(
+        insns,
+        &mut SourceLocs::empty(),
+        &[],
+        2,
+        &mut BytecodeCtx::new(),
+    );
     assert_eq!(out.len(), 2, "dead LoadConst should be removed");
     assert!(matches!(out[0], Insn::LoadConst(2, 1)));
     assert!(matches!(out[1], Insn::Return(2)));
@@ -64,7 +84,13 @@ fn dse_removes_overwritten_load_const() {
 fn dse_keeps_store_that_is_read() {
     // LoadConst(r2, 0) is read by Return — must be kept.
     let insns = vec![Insn::LoadConst(2, 0), Insn::Return(2)];
-    let out = pass_dead_store_elim(insns, &mut SourceLocs::empty(), &[], 2);
+    let out = pass_dead_store_elim(
+        insns,
+        &mut SourceLocs::empty(),
+        &[],
+        2,
+        &mut BytecodeCtx::new(),
+    );
     assert_eq!(out.len(), 2, "live LoadConst must not be removed");
 }
 
@@ -76,7 +102,13 @@ fn dse_keeps_local_register_writes() {
         Insn::LoadConst(0, 1), // overwrites r0
         Insn::Return(0),
     ];
-    let out = pass_dead_store_elim(insns, &mut SourceLocs::empty(), &[], 2);
+    let out = pass_dead_store_elim(
+        insns,
+        &mut SourceLocs::empty(),
+        &[],
+        2,
+        &mut BytecodeCtx::new(),
+    );
     assert_eq!(out.len(), 3, "local register writes must not be removed");
 }
 
@@ -93,7 +125,13 @@ fn dse_skips_when_back_edge_present_and_register_is_read() {
         Insn::Jump(-2),        // back-edge
         Insn::Return(2),
     ];
-    let out = pass_dead_store_elim(insns, &mut SourceLocs::empty(), &[], 2);
+    let out = pass_dead_store_elim(
+        insns,
+        &mut SourceLocs::empty(),
+        &[],
+        2,
+        &mut BytecodeCtx::new(),
+    );
     assert_eq!(
         out.len(),
         3,
@@ -111,7 +149,13 @@ fn dse_removes_dead_move() {
         Insn::BinOp(3, 2, BinaryOp::Add, 2), // overwrites r3
         Insn::Return(3),
     ];
-    let out = pass_dead_store_elim(insns, &mut SourceLocs::empty(), &[], 2);
+    let out = pass_dead_store_elim(
+        insns,
+        &mut SourceLocs::empty(),
+        &[],
+        2,
+        &mut BytecodeCtx::new(),
+    );
     assert_eq!(out.len(), 3, "dead Move should be removed");
     assert!(matches!(out[1], Insn::BinOp(3, 2, BinaryOp::Add, 2)));
 }
@@ -138,7 +182,13 @@ fn dse_keeps_then_branch_write_across_jump() {
         Insn::LoadConst(2, 1),
         Insn::Return(2),
     ];
-    let out = pass_dead_store_elim(insns, &mut SourceLocs::empty(), &[], 2);
+    let out = pass_dead_store_elim(
+        insns,
+        &mut SourceLocs::empty(),
+        &[],
+        2,
+        &mut BytecodeCtx::new(),
+    );
     assert_eq!(
         out.len(),
         5,
@@ -171,7 +221,13 @@ fn dse_global_read_count_removes_zero_read_temp_inside_loop() {
         Insn::Jump(-3),        // back-edge: target = 2+1-3 = 0
         Insn::Return(2),
     ];
-    let out = pass_dead_store_elim(insns, &mut SourceLocs::empty(), &[], 2);
+    let out = pass_dead_store_elim(
+        insns,
+        &mut SourceLocs::empty(),
+        &[],
+        2,
+        &mut BytecodeCtx::new(),
+    );
     assert_eq!(
         out.len(),
         3,
@@ -206,7 +262,13 @@ fn dse_keeps_dead_call_memo() {
         Insn::CallMemo(2, 0),   // r2 = some_pure_fn() — result dead
         Insn::ReturnNone,
     ];
-    let out = pass_dead_store_elim(insns, &mut SourceLocs::empty(), &[], 2);
+    let out = pass_dead_store_elim(
+        insns,
+        &mut SourceLocs::empty(),
+        &[],
+        2,
+        &mut BytecodeCtx::new(),
+    );
     assert_eq!(out.len(), 3, "dead CallMemo must be preserved");
     assert!(
         out.iter().any(|i| matches!(i, Insn::CallMemo(..))),
@@ -315,7 +377,13 @@ fn dse_keeps_call_memo_whose_result_is_used() {
         Insn::CallMemo(2, 0),   // r2 = some_fn() — result used by Return
         Insn::Return(2),
     ];
-    let out = pass_dead_store_elim(insns, &mut SourceLocs::empty(), &[], 2);
+    let out = pass_dead_store_elim(
+        insns,
+        &mut SourceLocs::empty(),
+        &[],
+        2,
+        &mut BytecodeCtx::new(),
+    );
     assert_eq!(out.len(), 3, "live CallMemo must not be removed");
     assert!(matches!(out[1], Insn::CallMemo(2, 0)));
 }
@@ -328,7 +396,13 @@ fn dse_keeps_call_memo_local_reg() {
         Insn::CallMemo(1, 0),   // r1 = fn() — local, must not be removed
         Insn::ReturnNone,
     ];
-    let out = pass_dead_store_elim(insns, &mut SourceLocs::empty(), &[], 2);
+    let out = pass_dead_store_elim(
+        insns,
+        &mut SourceLocs::empty(),
+        &[],
+        2,
+        &mut BytecodeCtx::new(),
+    );
     assert_eq!(out.len(), 3, "CallMemo to local must not be removed");
 }
 
@@ -480,7 +554,13 @@ fn sample_dse_streams() -> Vec<Vec<Insn>> {
 fn dead_store_elim_matches_reference() {
     for stream in sample_dse_streams() {
         for num_locals in [0u32, 2, 3] {
-            let a = pass_dead_store_elim(stream.clone(), &mut SourceLocs::empty(), &[], num_locals);
+            let a = pass_dead_store_elim(
+                stream.clone(),
+                &mut SourceLocs::empty(),
+                &[],
+                num_locals,
+                &mut BytecodeCtx::new(),
+            );
             let b = dead_store_elim_reference(stream.clone(), num_locals);
             assert_eq!(
                 a, b,
