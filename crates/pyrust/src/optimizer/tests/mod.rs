@@ -15,7 +15,7 @@ use super::control_flow::{
     BytecodeCtx, EMPTY_CARET_SPAN, EXC_NO_HANDLER, SourceLocs, analyze_active_handler_stacks,
     apply_str_regs_transfer, build_exc_table, build_exc_table_with_locs, compact,
     has_exception_handlers, insn_jump_off, pass_builtin_call_fusion, pass_concat_merge,
-    pass_cross_jump, pass_rotate_for_loops, pass_type_is_fusion,
+    pass_cross_jump, pass_dict_get_add_store_fusion, pass_rotate_for_loops, pass_type_is_fusion,
 };
 use super::effects::{
     is_control_flow, is_late_stage_guard_insn, is_terminator, may_invalidate_named_locals,
@@ -99,3 +99,4 @@ mod pre;
 mod recursive_calls;
 mod soundness_p1a;
 mod source_locs_p2c;
+mod v17_d6_fusions;

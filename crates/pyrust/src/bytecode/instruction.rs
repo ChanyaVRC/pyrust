@@ -218,6 +218,21 @@ pub struct SetItemKwCallDesc {
     pub name: KwCallName,
 }
 
+/// Out-of-line descriptor for [`Insn::DictGetAddStore`].
+///
+/// Fuses `d[k] = d.get(k, default) + delta` (#4210). When `delta_const_idx ==
+/// u16::MAX`, `delta` is the inline immediate `delta_imm`; otherwise `delta` is
+/// `consts[delta_const_idx]`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub struct DictGetAddStoreDesc {
+    pub dict_reg: Reg,
+    pub key_reg: Reg,
+    pub default_reg: Reg,
+    pub method_name_idx: u16,
+    pub delta_const_idx: u16,
+    pub delta_imm: i16,
+}
+
 /// Compile-time template for a constant-string-key dict literal
 /// ([`Insn::BuildConstKeyDict`]).
 ///
@@ -297,6 +312,7 @@ pub enum InsnDesc {
     DictMergeKwCall(DictMergeKwCallDesc),
     SetItemKwCall(SetItemKwCallDesc),
     ConstKeyDict(std::rc::Rc<ConstKeyDictTemplate>),
+    DictGetAddStore(DictGetAddStoreDesc),
 }
 
 impl InsnDesc {
@@ -414,6 +430,14 @@ impl InsnDesc {
         match self {
             Self::ConstKeyDict(t) => t,
             _ => unreachable!("descriptor mismatch: expected ConstKeyDict"),
+        }
+    }
+
+    #[inline(always)]
+    pub(crate) fn as_dict_get_add_store(&self) -> &DictGetAddStoreDesc {
+        match self {
+            Self::DictGetAddStore(d) => d,
+            _ => unreachable!("descriptor mismatch: expected DictGetAddStore"),
         }
     }
 }
@@ -1141,7 +1165,8 @@ pub enum Insn {
         template_idx: DescIdx,
     },
     /// Fused `R[dst] = f(R[arg])` where `f` (`names[name_idx]`) is a global
-    /// unary builtin (`abs`, `len`, `id`, `bool`, `ord`, `chr`, `str`) (#4163).
+    /// unary builtin (`abs`, `len`, `id`, `bool`, `ord`, `chr`, `str`, `set`)
+    /// (#4163, #4210).
     ///
     /// Validates `name_idx` from `code.global_cache` in a single `env.borrow()`
     /// with zero `OpaqueSlot` allocation and zero refcount traffic, reads
@@ -1173,6 +1198,15 @@ pub enum Insn {
         t0_idx: u16,
         t1_idx: u16,
     },
+    /// Fused `R[dict][R[key]] = R[dict].get(R[key], R[default]) + delta` (#4210).
+    ///
+    /// Payload lives in `FnCode::descs[idx]` (`InsnDesc::DictGetAddStore`).
+    /// For exact `dict` receivers with pure `str`/`int` keys, inline `int`/`bool`
+    /// defaults and existing values, and `i64` deltas (with frame-event hooks
+    /// inactive), executes in a single `RefCell` borrow, single hash, and single
+    /// `raw_entry_mut_v1` probe with zero key clones. Falls back to exact 3-step
+    /// Python semantics (`d.get(k, default)`, `+ delta`, `d[k] = sum`) otherwise.
+    DictGetAddStore(DescIdx),
 }
 
 impl Insn {
@@ -1183,6 +1217,7 @@ impl Insn {
     pub(crate) const UNARY_BUILTIN_ORD: u8 = 4;
     pub(crate) const UNARY_BUILTIN_CHR: u8 = 5;
     pub(crate) const UNARY_BUILTIN_STR: u8 = 6;
+    pub(crate) const UNARY_BUILTIN_SET: u8 = 7;
 }
 
 const _: () = {

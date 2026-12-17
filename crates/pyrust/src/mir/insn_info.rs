@@ -115,7 +115,8 @@ macro_rules! dispatch_insn_operands {
             | TypeIsGlobal { .. }
             | TypeIsGlobalJump { .. }
             | CallGlobalUnary { .. }
-            | IsInstanceGlobal { .. } => {}
+            | IsInstanceGlobal { .. }
+            | DictGetAddStore(..) => {}
 
             RaiseAssert(s) => {
                 if *s != NO_ASSERT_MSG {

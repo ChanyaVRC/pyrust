@@ -284,6 +284,145 @@ impl Value {
         }
     }
 
+    /// Single-borrow, single-hash, single-probe fast path for the fused
+    /// `d[k] = d.get(k, default) + delta` counter-increment idiom (#4210).
+    ///
+    /// Handles exact `dict` receivers with pure inline/heap `str` or inline
+    /// `int` keys, inline `int`/`bool` defaults, and `i64` deltas when no
+    /// dynamic keys or live iterators/watches are active on `self`.
+    ///
+    /// - Existing entry with an inline `int` or `bool` value whose sum with
+    ///   `delta_i64` fits in `i64`: updates the value slot in place with zero
+    ///   key clones, zero allocations, one hash, and one table probe.
+    /// - Vacant entry (when `default_i64 + delta_i64` fits in `i64`): inserts
+    ///   the new entry directly in the same probe.
+    /// - Any other case (non-dict, non-`str`/non-inline-`int` key, dynamic
+    ///   keys, live iterator/watch, non-inline-int/bool existing value, `i64`
+    ///   overflow, or already-borrowed dict): returns `false` leaving `self`
+    ///   untouched so the VM runs exact 3-step Python semantics.
+    #[inline]
+    pub fn dict_get_add_store_inline_int(
+        &self,
+        key: &Value,
+        default_i64: i64,
+        delta_i64: i64,
+    ) -> bool {
+        use indexmap::map::raw_entry_v1::{RawEntryApiV1, RawEntryMut};
+
+        let Some(default_sum) = default_i64.checked_add(delta_i64) else {
+            return false;
+        };
+        let Some(rc) = self.dict_rc() else {
+            return false;
+        };
+        match top16(key.0) {
+            TAG_STR => {
+                let module = {
+                    let Ok(mut dict) = rc.try_borrow_mut() else {
+                        return false;
+                    };
+                    if dict.may_have_dynamic_key()
+                        || active_collection_mutation_state(dict_container_key(rc)).is_some()
+                    {
+                        return false;
+                    }
+                    // Safe before probing: if `dict` is non-empty, precise
+                    // metadata already has `Unicode` or `General` (so this is a
+                    // no-op even if `Occupied` later bails); if empty, the probe
+                    // is guaranteed `Vacant` and `default_sum` is pre-validated.
+                    dict.prepare_python_insert_is_str(true);
+                    let hash = hash_str_value_one(key);
+                    let next_index = dict.entries.len();
+                    match dict.entries.raw_entry_mut_v1().from_hash(
+                        hash,
+                        |existing| matches!(existing, PyKey::Str(s) if str_values_eq(key, s)),
+                    ) {
+                        RawEntryMut::Occupied(mut occ) => {
+                            let cur = occ.get();
+                            let existing_i64 = if let Some(n) = cur.as_inline_int() {
+                                n
+                            } else if cur.is_bool() {
+                                i64::from(cur.as_bool())
+                            } else {
+                                return false;
+                            };
+                            let Some(sum) = existing_i64.checked_add(delta_i64) else {
+                                return false;
+                            };
+                            *occ.get_mut() = Value::int(sum);
+                        }
+                        RawEntryMut::Vacant(vac) => {
+                            vac.insert_hashed_nocheck(
+                                hash,
+                                PyKey::Str(key.clone()),
+                                Value::int(default_sum),
+                            );
+                            dict.record_inserted_index(next_index, false, false);
+                        }
+                    }
+                    dict.is_module_namespace()
+                };
+                notify_module_namespace_if(rc, module);
+                if crate::environment::namespace_alias_tracking_active() {
+                    let key = key.clone();
+                    if let Some(name) = key.as_str() {
+                        crate::environment::notify_namespace_dict_key_mutation(rc, name);
+                    }
+                }
+                true
+            }
+            TAG_INT => {
+                let int_val = ((key.0 << 16) as i64) >> 16;
+                let probe_key = PyKey::Int(int_val);
+                let module = {
+                    let Ok(mut dict) = rc.try_borrow_mut() else {
+                        return false;
+                    };
+                    if dict.may_have_dynamic_key()
+                        || active_collection_mutation_state(dict_container_key(rc)).is_some()
+                    {
+                        return false;
+                    }
+                    // Safe before probing: if `dict` is `Unicode` or `Unknown`,
+                    // an `int` key cannot match any existing entry, so the probe
+                    // is guaranteed `Vacant` and `default_sum` is pre-validated.
+                    // If `General`, `prepare_python_insert_is_str(false)` is a no-op.
+                    dict.prepare_python_insert_is_str(false);
+                    let hash = int_key_bucket_hash(int_val);
+                    let next_index = dict.entries.len();
+                    match dict
+                        .entries
+                        .raw_entry_mut_v1()
+                        .from_hash(hash, |existing| *existing == probe_key)
+                    {
+                        RawEntryMut::Occupied(mut occ) => {
+                            let cur = occ.get();
+                            let existing_i64 = if let Some(n) = cur.as_inline_int() {
+                                n
+                            } else if cur.is_bool() {
+                                i64::from(cur.as_bool())
+                            } else {
+                                return false;
+                            };
+                            let Some(sum) = existing_i64.checked_add(delta_i64) else {
+                                return false;
+                            };
+                            *occ.get_mut() = Value::int(sum);
+                        }
+                        RawEntryMut::Vacant(vac) => {
+                            vac.insert_hashed_nocheck(hash, probe_key, Value::int(default_sum));
+                            dict.record_inserted_index(next_index, false, false);
+                        }
+                    }
+                    dict.is_module_namespace()
+                };
+                notify_module_namespace_if(rc, module);
+                true
+            }
+            _ => false,
+        }
+    }
+
     /// Out-of-line tail of [`Self::dict_store_pure_key`] for non-inline-int /
     /// non-str pure keys (`bool`, `float`, `None`, `BigInt`, `bytes`, `tuple`,
     /// `complex`, `frozenset`, boxed `PyInt64`).

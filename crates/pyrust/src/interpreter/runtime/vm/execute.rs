@@ -1473,6 +1473,9 @@ impl Interpreter {
                         &mut type_call_cache,
                     ));
                 }
+                Insn::DictGetAddStore(desc_idx) => {
+                    vm_try!(self.exec_dict_get_add_store_insn(code, *desc_idx, pc - 1, &mut regs));
+                }
 
                 // ── Cold/slow opcodes (out-of-line) ──────────────────────
                 other => match vm_try!(self.exec_cold_insn(
@@ -1743,12 +1746,15 @@ impl Interpreter {
         if self.vm_hooks_flags & VM_HOOK_FRAME_EVENTS != 0 || arg.is_unset() {
             return None;
         }
-        if expected_tag == Insn::UNARY_BUILTIN_STR || expected_tag == Insn::UNARY_BUILTIN_BOOL {
+        if expected_tag == Insn::UNARY_BUILTIN_STR
+            || expected_tag == Insn::UNARY_BUILTIN_BOOL
+            || expected_tag == Insn::UNARY_BUILTIN_SET
+        {
             let cache = Self::direct_type_call_cache(type_call_cache);
-            let expected_ptr = if expected_tag == Insn::UNARY_BUILTIN_STR {
-                cache.str_class_ptr
-            } else {
-                cache.bool_class_ptr
+            let expected_ptr = match expected_tag {
+                Insn::UNARY_BUILTIN_STR => cache.str_class_ptr,
+                Insn::UNARY_BUILTIN_BOOL => cache.bool_class_ptr,
+                _ => cache.set_class_ptr,
             };
             let actual_ptr = {
                 let env = self.env.borrow();
@@ -1777,10 +1783,10 @@ impl Interpreter {
             if actual_ptr != expected_ptr {
                 return None;
             }
-            return if expected_tag == Insn::UNARY_BUILTIN_STR {
-                cache.resolve_str_unary(arg)
-            } else {
-                Self::try_direct_builtin_bool(arg)
+            return match expected_tag {
+                Insn::UNARY_BUILTIN_STR => cache.resolve_str_unary(arg),
+                Insn::UNARY_BUILTIN_BOOL => Self::try_direct_builtin_bool(arg),
+                _ => Self::try_direct_builtin_set(arg),
             };
         }
         let builtin_name = {
@@ -1937,5 +1943,162 @@ impl Interpreter {
             },
         ];
         self.call_function_expanded(fn_val, &call_args)
+    }
+
+    /// Out-of-line dispatcher for fused [`Insn::DictGetAddStore`] (#4210).
+    ///
+    /// Fast path: single `RefCell` borrow, single hash, and single
+    /// `raw_entry_mut_v1` probe via [`Value::dict_get_add_store_inline_int`]
+    /// when hooks are inactive, the receiver is an exact `dict`, the key is a
+    /// pure `str` or inline `int`, and the default/existing/delta operands are
+    /// inline `int`/`bool` with no `i64` overflow. Falls back to exact 3-step
+    /// Python semantics otherwise.
+    #[inline(never)]
+    fn exec_dict_get_add_store_insn(
+        &mut self,
+        code: &crate::bytecode::FnCode,
+        desc_idx: crate::bytecode::DescIdx,
+        site_pc: usize,
+        regs: &mut RegSlice,
+    ) -> Result<()> {
+        let desc = code.descs[desc_idx as usize].as_dict_get_add_store();
+        if self.vm_hooks_flags & VM_HOOK_FRAME_EVENTS == 0 {
+            let dict_val = &regs[desc.dict_reg as usize];
+            let key_val = &regs[desc.key_reg as usize];
+            let default_val = &regs[desc.default_reg as usize];
+            if !dict_val.is_unset() && !key_val.is_unset() && !default_val.is_unset() {
+                let default_i64 = if let Some(n) = default_val.as_inline_int() {
+                    Some(n)
+                } else if default_val.is_bool() {
+                    Some(i64::from(default_val.as_bool()))
+                } else {
+                    None
+                };
+                let delta_i64 = if desc.delta_const_idx == u16::MAX {
+                    Some(i64::from(desc.delta_imm))
+                } else {
+                    code.consts
+                        .get(desc.delta_const_idx as usize)
+                        .and_then(|c| {
+                            if let Some(n) = c.as_inline_int() {
+                                Some(n)
+                            } else if c.is_bool() {
+                                Some(i64::from(c.as_bool()))
+                            } else {
+                                None
+                            }
+                        })
+                };
+                if let (Some(default_i64), Some(delta_i64)) = (default_i64, delta_i64)
+                    && dict_val.dict_get_add_store_inline_int(key_val, default_i64, delta_i64)
+                {
+                    return Ok(());
+                }
+            }
+        }
+        self.exec_dict_get_add_store_slow(code, site_pc, regs, desc, code.num_locals)
+    }
+
+    /// Cold fallback for [`Insn::DictGetAddStore`] (#4210), preserving exact
+    /// 3-step CPython 3.12.3 semantics:
+    /// 1. `get_result = d.get(k, default)`
+    /// 2. `sum_val = get_result + delta`
+    /// 3. `d[k] = sum_val` (re-reading `regs[dict_reg]` and `regs[key_reg]` so
+    ///    any namespace-mirror rebinding during steps 1–2 is observed).
+    #[cold]
+    #[inline(never)]
+    fn exec_dict_get_add_store_slow(
+        &mut self,
+        code: &crate::bytecode::FnCode,
+        site_pc: usize,
+        regs: &mut RegSlice,
+        desc: &crate::bytecode::DictGetAddStoreDesc,
+        num_locals: u32,
+    ) -> Result<()> {
+        let method: &str = code
+            .names
+            .get(desc.method_name_idx as usize)
+            .ok_or_else(|| {
+                PyError::runtime(format!(
+                    "bytecode error: name index {} out of range",
+                    desc.method_name_idx
+                ))
+            })?
+            .as_str();
+        let dict_val = vm_read(regs, desc.dict_reg, num_locals)?;
+        let key_val = vm_read(regs, desc.key_reg, num_locals)?;
+        let default_val = vm_read(regs, desc.default_reg, num_locals)?;
+        let get_result = if let Some(kind) =
+            super::builtin_methods::BuiltinContainerKind::classify(Some(&dict_val))
+                .filter(|kind| kind.supports_direct_method(method))
+        {
+            let empty_kw = pyrust_core::PyDict::default();
+            self.dispatch_builtin_container_method(
+                kind,
+                dict_val,
+                method,
+                smallvec::smallvec![key_val, default_val],
+                &empty_kw,
+                false,
+            )?
+        } else if matches!(dict_val.kind(), ValueKind::Generator(_)) {
+            self.call_generator_method(dict_val, method, vec![key_val, default_val])?
+        } else {
+            let method_val = self.get_attr(&dict_val, method)?;
+            let cur_line = code.line_at(site_pc);
+            Self::publish_frame_line_for_builtin(&method_val, code, site_pc);
+            let pushed_line =
+                cur_line != 0 && !matches!(method_val.kind(), ValueKind::BuiltinFunction(_));
+            if pushed_line {
+                self.cold
+                    .call_site_lines
+                    .push((regs.non_null_ptr().as_ptr(), cur_line));
+            }
+            let call_args = [
+                ExpandedCallArg {
+                    name: None,
+                    value: key_val,
+                },
+                ExpandedCallArg {
+                    name: None,
+                    value: default_val,
+                },
+            ];
+            let res = self.call_resolved_method(
+                &dict_val,
+                method_val,
+                &call_args,
+                super::builtin_methods::ResolvedMethodCallShape::Fused,
+            );
+            if pushed_line {
+                self.cold.call_site_lines.pop();
+            }
+            res?
+        };
+
+        let delta_val = if desc.delta_const_idx == u16::MAX {
+            Value::int(i64::from(desc.delta_imm))
+        } else {
+            code.consts
+                .get(desc.delta_const_idx as usize)
+                .cloned()
+                .ok_or_else(|| {
+                    PyError::runtime(format!(
+                        "bytecode error: const index {} out of range",
+                        desc.delta_const_idx
+                    ))
+                })?
+        };
+        let sum_val = self.eval_binary(get_result, crate::ast::BinaryOp::Add, delta_val)?;
+
+        let mut temp_regs = [
+            vm_read(regs, desc.dict_reg, num_locals)?,
+            vm_read(regs, desc.key_reg, num_locals)?,
+            sum_val,
+        ];
+        // SAFETY: `temp_regs` stays live on the stack for the entire
+        // `exec_set_item` call, which never retains `temp_slice`.
+        let mut temp_slice = unsafe { RegSlice::from_raw(temp_regs.as_mut_ptr(), temp_regs.len()) };
+        self.exec_set_item(&mut temp_slice, 0, 0, 1, 2)
     }
 }

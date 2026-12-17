@@ -1053,6 +1053,14 @@ impl Interpreter {
                     CallShape::Method(func, name(desc.name_idx)?, first)
                 }
             }
+            Insn::DictGetAddStore(idx) => {
+                let desc = code.descs[*idx as usize].as_dict_get_add_store();
+                CallShape::Method(
+                    reg(desc.dict_reg)?,
+                    name(desc.method_name_idx)?,
+                    reg(desc.key_reg),
+                )
+            }
             Insn::TypeIsGlobal {
                 arg, type_name_idx, ..
             }

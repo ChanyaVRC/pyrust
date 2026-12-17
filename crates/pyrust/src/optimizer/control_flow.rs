@@ -4,6 +4,7 @@ mod builtin_call_fusion;
 mod compaction;
 mod cross_jumping;
 mod ctx;
+mod dict_get_add_store_fusion;
 mod exception_regions;
 mod exception_table;
 mod for_loop_rotation;
@@ -22,6 +23,7 @@ pub(super) use compaction::{
 };
 pub(super) use cross_jumping::pass_cross_jump;
 pub(super) use ctx::BytecodeCtx;
+pub(super) use dict_get_add_store_fusion::pass_dict_get_add_store_fusion;
 #[cfg(test)]
 pub(super) use exception_regions::analyze_active_handler_stacks;
 pub(crate) use exception_table::EXC_NO_HANDLER;

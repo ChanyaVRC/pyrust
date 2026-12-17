@@ -111,6 +111,7 @@ pub(super) struct DirectTypeCallCache {
     pub(super) list_class_ptr: usize,
     pub(super) tuple_class_ptr: usize,
     pub(super) dict_class_ptr: usize,
+    pub(super) set_class_ptr: usize,
     int_val: Value,
     str_val: Value,
     bool_val: Value,
@@ -266,8 +267,13 @@ pyrust_core::gil_local! {
         let float_val = value_class(&Value::float(0.0));
         let list_val = value_class(&Value::list(Vec::new()));
         let tuple_val = value_class(&Value::tuple(Vec::new()));
-        let dict_class_ptr = crate::interpreter::PRIMITIVE_CLASSES
-            .with(|classes| Rc::as_ptr(&classes.dict_class) as usize);
+        let (dict_class_ptr, set_class_ptr) =
+            crate::interpreter::PRIMITIVE_CLASSES.with(|classes| {
+                (
+                    Rc::as_ptr(&classes.dict_class) as usize,
+                    Rc::as_ptr(&classes.set_class) as usize,
+                )
+            });
         DirectTypeCallCache {
             type_class_ptr: Rc::as_ptr(&type_class_singleton()) as usize,
             str_class_ptr: py_class_ptr_of_value(&str_val),
@@ -278,6 +284,7 @@ pyrust_core::gil_local! {
             list_class_ptr: py_class_ptr_of_value(&list_val),
             tuple_class_ptr: py_class_ptr_of_value(&tuple_val),
             dict_class_ptr,
+            set_class_ptr,
             int_val,
             str_val,
             bool_val,
@@ -411,6 +418,30 @@ impl Interpreter {
             return None;
         }
         Self::try_direct_builtin_bool(argument)
+    }
+
+    /// Out-of-line fast path for canonical 1-argument `set(x)` on exact `list`
+    /// and `tuple` inputs containing only pure primitive keys (`int`, `str`,
+    /// `bool`, `None`), reusing `POOL_SET` capacity via
+    /// [`PySet::fill_primitive_prefix`] (#4210).
+    ///
+    /// If any element mid-list/tuple is non-primitive (unhashable, custom
+    /// `__hash__`/`__eq__`, float, tuple, etc.), releases the source borrow
+    /// cleanly and returns `None` so canonical `set()` dispatch handles
+    /// mutation-during-iteration and error semantics identically to CPython.
+    #[inline(never)]
+    pub(super) fn try_direct_builtin_set(argument: &Value) -> Option<Value> {
+        if argument.is_list() {
+            let (set_val, resume_idx) = argument
+                .list_with(|items| Value::set_build_with(|set| set.fill_primitive_prefix(items)))?;
+            return resume_idx.is_none().then_some(set_val);
+        }
+        if let Some(items) = argument.as_tuple() {
+            let (set_val, resume_idx) =
+                Value::set_build_with(|set| set.fill_primitive_prefix(items));
+            return resume_idx.is_none().then_some(set_val);
+        }
+        None
     }
 
     #[inline(always)]
