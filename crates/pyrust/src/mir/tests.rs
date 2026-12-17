@@ -2468,3 +2468,594 @@ fn op_to_window_preserves_multi_use_nested_calls_and_reg_reuse_4181() {
         "forwarded callee BinOp should retarget in place (dst == lhs == fwd_base): {fwd:?}"
     );
 }
+
+// ── Multi-use `elided_const` & `Call` base forwarding (#4186, Phase 4C-MIR) ─
+
+#[test]
+fn multi_use_elided_const_emits_zero_load_consts_4186() {
+    use crate::bytecode::Insn;
+    use crate::bytecode::validate::validate_bytecode_invariants;
+
+    // 1. Straight-line multi-use constant: single `MirOp::Const(100000)` used as
+    //    RHS of 3 `BinOp`s (normal + inplace) -> ZERO `LoadConst`s emitted.
+    let mut f_straight = MirFn::empty_for_test("multi_straight", 2);
+    let vx = f_straight.fresh_val();
+    let vy = f_straight.fresh_val();
+    let vc = f_straight.fresh_val();
+    let vt1 = f_straight.fresh_val();
+    let vt2 = f_straight.fresh_val();
+    let vt3 = f_straight.fresh_val();
+    let vt4 = f_straight.fresh_val();
+    f_straight.blocks.push(MirBlock {
+        id: BlockId(0),
+        params: vec![],
+        instrs: vec![
+            inst(Some(vx), MirOp::LoadLocal(0)),
+            inst(Some(vy), MirOp::LoadLocal(1)),
+            inst(Some(vc), MirOp::Const(Value::int(100_000))),
+            inst(
+                Some(vt1),
+                MirOp::BinOp {
+                    op: BinaryOp::Add,
+                    lhs: vx,
+                    rhs: vc,
+                    is_inplace: false,
+                },
+            ),
+            inst(
+                Some(vt2),
+                MirOp::BinOp {
+                    op: BinaryOp::Mul,
+                    lhs: vy,
+                    rhs: vc,
+                    is_inplace: false,
+                },
+            ),
+            inst(
+                Some(vt3),
+                MirOp::BinOp {
+                    op: BinaryOp::Add,
+                    lhs: vt1,
+                    rhs: vc,
+                    is_inplace: true,
+                },
+            ),
+            inst(
+                Some(vt4),
+                MirOp::BinOp {
+                    op: BinaryOp::Add,
+                    lhs: vt3,
+                    rhs: vt2,
+                    is_inplace: false,
+                },
+            ),
+        ],
+        term: Terminator::Return(vt4),
+        term_lineno: 1,
+        term_col_span: (0, 0, 0, 0),
+        preds: vec![],
+        exc_depth: 0,
+    });
+    verify_mir(&f_straight).unwrap();
+    let code_straight = lower_mir_to_fncode(&f_straight);
+    assert_eq!(validate_bytecode_invariants(&code_straight), Ok(()));
+    assert!(
+        !code_straight
+            .insns
+            .iter()
+            .any(|i| matches!(i, Insn::LoadConst(..))),
+        "multi-use BinOp-RHS-only const must emit ZERO LoadConsts: {:?}",
+        code_straight.insns
+    );
+    assert_eq!(
+        code_straight
+            .insns
+            .iter()
+            .filter(|i| matches!(i, Insn::BinOpConst(..)))
+            .count(),
+        3,
+        "all 3 BinOp RHS uses should lower to BinOpConst: {:?}",
+        code_straight.insns
+    );
+
+    // 2. Cross-block & loop uses: single dominating `MirOp::Const(100000)` in b0
+    //    used as BinOp RHS in branch arms b1/b2 and inside a loop block b3.
+    let mut f_cfg = MirFn::empty_for_test("multi_cfg", 2);
+    let vc_flag = f_cfg.fresh_val();
+    let vx0 = f_cfg.fresh_val();
+    let vc_dom = f_cfg.fresh_val();
+    let vb1_res = f_cfg.fresh_val();
+    let vb2_res = f_cfg.fresh_val();
+    let v_acc = f_cfg.fresh_val();
+    let v_next = f_cfg.fresh_val();
+    let v_cmp = f_cfg.fresh_val();
+    let v_limit = f_cfg.fresh_val();
+    f_cfg.blocks.push(MirBlock {
+        id: BlockId(0),
+        params: vec![],
+        instrs: vec![
+            inst(Some(vc_flag), MirOp::LoadLocal(0)),
+            inst(Some(vx0), MirOp::LoadLocal(1)),
+            inst(Some(vc_dom), MirOp::Const(Value::int(100_000))),
+            inst(Some(v_limit), MirOp::Const(Value::int(1_000_000))),
+        ],
+        term: Terminator::Branch {
+            cond: vc_flag,
+            then_bb: BlockId(1),
+            then_args: vec![],
+            else_bb: BlockId(2),
+            else_args: vec![],
+        },
+        term_lineno: 1,
+        term_col_span: (0, 0, 0, 0),
+        preds: vec![],
+        exc_depth: 0,
+    });
+    f_cfg.blocks.push(MirBlock {
+        id: BlockId(1),
+        params: vec![],
+        instrs: vec![inst(
+            Some(vb1_res),
+            MirOp::BinOp {
+                op: BinaryOp::Add,
+                lhs: vx0,
+                rhs: vc_dom,
+                is_inplace: false,
+            },
+        )],
+        term: Terminator::Jump {
+            target: BlockId(3),
+            args: vec![vb1_res],
+        },
+        term_lineno: 2,
+        term_col_span: (0, 0, 0, 0),
+        preds: vec![],
+        exc_depth: 0,
+    });
+    f_cfg.blocks.push(MirBlock {
+        id: BlockId(2),
+        params: vec![],
+        instrs: vec![inst(
+            Some(vb2_res),
+            MirOp::BinOp {
+                op: BinaryOp::Sub,
+                lhs: vx0,
+                rhs: vc_dom,
+                is_inplace: false,
+            },
+        )],
+        term: Terminator::Jump {
+            target: BlockId(3),
+            args: vec![vb2_res],
+        },
+        term_lineno: 3,
+        term_col_span: (0, 0, 0, 0),
+        preds: vec![],
+        exc_depth: 0,
+    });
+    f_cfg.blocks.push(MirBlock {
+        id: BlockId(3),
+        params: vec![v_acc],
+        instrs: vec![
+            inst(
+                Some(v_next),
+                MirOp::BinOp {
+                    op: BinaryOp::Add,
+                    lhs: v_acc,
+                    rhs: vc_dom,
+                    is_inplace: false,
+                },
+            ),
+            inst(
+                Some(v_cmp),
+                MirOp::BinOp {
+                    op: BinaryOp::Lt,
+                    lhs: v_next,
+                    rhs: v_limit,
+                    is_inplace: false,
+                },
+            ),
+        ],
+        term: Terminator::Branch {
+            cond: v_cmp,
+            then_bb: BlockId(3),
+            then_args: vec![v_next],
+            else_bb: BlockId(4),
+            else_args: vec![],
+        },
+        term_lineno: 4,
+        term_col_span: (0, 0, 0, 0),
+        preds: vec![],
+        exc_depth: 0,
+    });
+    f_cfg.blocks.push(MirBlock {
+        id: BlockId(4),
+        params: vec![],
+        instrs: vec![],
+        term: Terminator::Return(v_next),
+        term_lineno: 5,
+        term_col_span: (0, 0, 0, 0),
+        preds: vec![],
+        exc_depth: 0,
+    });
+    f_cfg.rebuild_preds();
+    verify_mir(&f_cfg).unwrap();
+    let code_cfg = lower_mir_to_fncode(&f_cfg);
+    assert_eq!(validate_bytecode_invariants(&code_cfg), Ok(()));
+    assert!(
+        !code_cfg
+            .insns
+            .iter()
+            .any(|i| matches!(i, Insn::LoadConst(..))),
+        "cross-block/loop multi-use BinOp-RHS-only consts must emit ZERO LoadConsts: {:?}",
+        code_cfg.insns
+    );
+}
+
+#[test]
+fn multi_use_const_not_elided_when_non_rhs_use_exists_4186() {
+    use crate::bytecode::Insn;
+    use crate::bytecode::validate::validate_bytecode_invariants;
+
+    // Helper: build a MirFn where `vc = Const(100_000)` has 1 BinOp RHS use plus
+    // one disqualifying non-RHS use, and assert `LoadConst` IS emitted.
+    let assert_emits_load_const = |label: &str, f: MirFn| {
+        verify_mir(&f).unwrap_or_else(|e| panic!("{label}: verify_mir failed: {e}"));
+        let code = lower_mir_to_fncode(&f);
+        assert_eq!(
+            validate_bytecode_invariants(&code),
+            Ok(()),
+            "{label}: bytecode invariants failed"
+        );
+        assert!(
+            code.insns.iter().any(|i| matches!(i, Insn::LoadConst(..))),
+            "{label}: const with non-RHS use MUST NOT be elided: {:?}",
+            code.insns
+        );
+    };
+
+    // Case A: used once as BinOp RHS (`x + c`) and once as BinOp LHS (`c - x`).
+    {
+        let mut f = MirFn::empty_for_test("const_lhs", 1);
+        let vx = f.fresh_val();
+        let vc = f.fresh_val();
+        let v1 = f.fresh_val();
+        let v2 = f.fresh_val();
+        let v3 = f.fresh_val();
+        f.blocks.push(MirBlock {
+            id: BlockId(0),
+            params: vec![],
+            instrs: vec![
+                inst(Some(vx), MirOp::LoadLocal(0)),
+                inst(Some(vc), MirOp::Const(Value::int(100_000))),
+                inst(
+                    Some(v1),
+                    MirOp::BinOp {
+                        op: BinaryOp::Add,
+                        lhs: vx,
+                        rhs: vc,
+                        is_inplace: false,
+                    },
+                ),
+                inst(
+                    Some(v2),
+                    MirOp::BinOp {
+                        op: BinaryOp::Sub,
+                        lhs: vc,
+                        rhs: vx,
+                        is_inplace: false,
+                    },
+                ),
+                inst(
+                    Some(v3),
+                    MirOp::BinOp {
+                        op: BinaryOp::Add,
+                        lhs: v1,
+                        rhs: v2,
+                        is_inplace: false,
+                    },
+                ),
+            ],
+            term: Terminator::Return(v3),
+            term_lineno: 1,
+            term_col_span: (0, 0, 0, 0),
+            preds: vec![],
+            exc_depth: 0,
+        });
+        assert_emits_load_const("binop_lhs", f);
+    }
+
+    // Case B: used once as BinOp RHS (`x + c`) and once as self-operand (`c + c`).
+    {
+        let mut f = MirFn::empty_for_test("const_self", 1);
+        let vx = f.fresh_val();
+        let vc = f.fresh_val();
+        let v1 = f.fresh_val();
+        let v2 = f.fresh_val();
+        let v3 = f.fresh_val();
+        f.blocks.push(MirBlock {
+            id: BlockId(0),
+            params: vec![],
+            instrs: vec![
+                inst(Some(vx), MirOp::LoadLocal(0)),
+                inst(Some(vc), MirOp::Const(Value::int(100_000))),
+                inst(
+                    Some(v1),
+                    MirOp::BinOp {
+                        op: BinaryOp::Add,
+                        lhs: vx,
+                        rhs: vc,
+                        is_inplace: false,
+                    },
+                ),
+                inst(
+                    Some(v2),
+                    MirOp::BinOp {
+                        op: BinaryOp::Add,
+                        lhs: vc,
+                        rhs: vc,
+                        is_inplace: false,
+                    },
+                ),
+                inst(
+                    Some(v3),
+                    MirOp::BinOp {
+                        op: BinaryOp::Add,
+                        lhs: v1,
+                        rhs: v2,
+                        is_inplace: false,
+                    },
+                ),
+            ],
+            term: Terminator::Return(v3),
+            term_lineno: 1,
+            term_col_span: (0, 0, 0, 0),
+            preds: vec![],
+            exc_depth: 0,
+        });
+        assert_emits_load_const("binop_self", f);
+    }
+
+    // Case C: used once as BinOp RHS (`x + c`) and once as Call arg (`fn_(c)`).
+    {
+        let mut f = MirFn::empty_for_test("const_call_arg", 2);
+        let vfn = f.fresh_val();
+        let vx = f.fresh_val();
+        let vc = f.fresh_val();
+        let v1 = f.fresh_val();
+        let v2 = f.fresh_val();
+        let v3 = f.fresh_val();
+        f.blocks.push(MirBlock {
+            id: BlockId(0),
+            params: vec![],
+            instrs: vec![
+                inst(Some(vfn), MirOp::LoadLocal(0)),
+                inst(Some(vx), MirOp::LoadLocal(1)),
+                inst(Some(vc), MirOp::Const(Value::int(100_000))),
+                inst(
+                    Some(v1),
+                    MirOp::BinOp {
+                        op: BinaryOp::Add,
+                        lhs: vx,
+                        rhs: vc,
+                        is_inplace: false,
+                    },
+                ),
+                inst(
+                    Some(v2),
+                    MirOp::Call {
+                        callee: vfn,
+                        args: vec![vc],
+                        is_memo: false,
+                        special_method: None,
+                    },
+                ),
+                inst(
+                    Some(v3),
+                    MirOp::BinOp {
+                        op: BinaryOp::Add,
+                        lhs: v1,
+                        rhs: v2,
+                        is_inplace: false,
+                    },
+                ),
+            ],
+            term: Terminator::Return(v3),
+            term_lineno: 1,
+            term_col_span: (0, 0, 0, 0),
+            preds: vec![],
+            exc_depth: 0,
+        });
+        assert_emits_load_const("call_arg", f);
+    }
+
+    // Case D: used once as BinOp RHS (`x + c`) and once as `Terminator::Return(c)`.
+    {
+        let mut f = MirFn::empty_for_test("const_return", 1);
+        let vx = f.fresh_val();
+        let vc = f.fresh_val();
+        let v1 = f.fresh_val();
+        f.blocks.push(MirBlock {
+            id: BlockId(0),
+            params: vec![],
+            instrs: vec![
+                inst(Some(vx), MirOp::LoadLocal(0)),
+                inst(Some(vc), MirOp::Const(Value::int(100_000))),
+                inst(
+                    Some(v1),
+                    MirOp::BinOp {
+                        op: BinaryOp::Add,
+                        lhs: vx,
+                        rhs: vc,
+                        is_inplace: false,
+                    },
+                ),
+                inst(None, MirOp::StoreLocal { reg: 0, val: v1 }),
+            ],
+            term: Terminator::Return(vc),
+            term_lineno: 1,
+            term_col_span: (0, 0, 0, 0),
+            preds: vec![],
+            exc_depth: 0,
+        });
+        assert_emits_load_const("return_val", f);
+    }
+
+    // Case E: used once as BinOp RHS (`x + c`) and once as a block-param edge arg.
+    {
+        let mut f = MirFn::empty_for_test("const_phi_arg", 2);
+        let vflag = f.fresh_val();
+        let vx = f.fresh_val();
+        let vc = f.fresh_val();
+        let v1 = f.fresh_val();
+        let vp = f.fresh_val();
+        f.blocks.push(MirBlock {
+            id: BlockId(0),
+            params: vec![],
+            instrs: vec![
+                inst(Some(vflag), MirOp::LoadLocal(0)),
+                inst(Some(vx), MirOp::LoadLocal(1)),
+                inst(Some(vc), MirOp::Const(Value::int(100_000))),
+                inst(
+                    Some(v1),
+                    MirOp::BinOp {
+                        op: BinaryOp::Add,
+                        lhs: vx,
+                        rhs: vc,
+                        is_inplace: false,
+                    },
+                ),
+            ],
+            term: Terminator::Branch {
+                cond: vflag,
+                then_bb: BlockId(1),
+                then_args: vec![vc],
+                else_bb: BlockId(1),
+                else_args: vec![v1],
+            },
+            term_lineno: 1,
+            term_col_span: (0, 0, 0, 0),
+            preds: vec![],
+            exc_depth: 0,
+        });
+        f.blocks.push(MirBlock {
+            id: BlockId(1),
+            params: vec![vp],
+            instrs: vec![],
+            term: Terminator::Return(vp),
+            term_lineno: 2,
+            term_col_span: (0, 0, 0, 0),
+            preds: vec![],
+            exc_depth: 0,
+        });
+        f.rebuild_preds();
+        assert_emits_load_const("phi_edge_arg", f);
+    }
+}
+
+#[test]
+fn call_base_forwarding_to_return_and_branch_4186() {
+    use crate::bytecode::Insn;
+    use crate::bytecode::validate::validate_bytecode_invariants;
+
+    // 1. `def f(fn_, x): return fn_(x)`: ZERO Move after Call; Return reads `base` directly.
+    let ret_code = lowered_fn("def f(fn_, x):\n    return fn_(x)\n");
+    assert_eq!(validate_bytecode_invariants(&ret_code), Ok(()));
+    let ret_call = ret_code
+        .insns
+        .iter()
+        .position(|i| matches!(i, Insn::Call(_, 1)))
+        .expect("expected Call(_, 1)");
+    let Insn::Call(ret_base, 1) = ret_code.insns[ret_call] else {
+        unreachable!()
+    };
+    assert_eq!(
+        total_moves(&ret_code.insns[ret_call + 1..]),
+        0,
+        "def f(fn_, x): return fn_(x) should emit ZERO Moves after Call: {:?}",
+        ret_code.insns
+    );
+    assert!(
+        matches!(ret_code.insns.get(ret_call + 1), Some(Insn::Return(r)) if *r == ret_base),
+        "Return must read call base directly: {:?}",
+        ret_code.insns
+    );
+
+    // 2. `def f(fn_, x): return 1 if fn_(x) else 2`: ZERO Move after Call; Branch reads `base` directly.
+    let br_code = lowered_fn("def f(fn_, x):\n    return 1 if fn_(x) else 2\n");
+    assert_eq!(validate_bytecode_invariants(&br_code), Ok(()));
+    let br_call = br_code
+        .insns
+        .iter()
+        .position(|i| matches!(i, Insn::Call(_, 1)))
+        .expect("expected Call(_, 1)");
+    let Insn::Call(br_base, 1) = br_code.insns[br_call] else {
+        unreachable!()
+    };
+    assert!(
+        matches!(
+            br_code.insns.get(br_call + 1),
+            Some(Insn::JumpIfFalse(r, _) | Insn::JumpIfTrue(r, _)) if *r == br_base
+        ),
+        "Branch must immediately read call base directly with zero intervening Move: {:?}",
+        br_code.insns
+    );
+
+    // 3. `def f(fn_, x): return fn_(x) + 1`: skips no-op elided const between Call and BinOp.
+    let add_code = lowered_fn("def f(fn_, x):\n    return fn_(x) + 1\n");
+    assert_eq!(validate_bytecode_invariants(&add_code), Ok(()));
+    let add_call = add_code
+        .insns
+        .iter()
+        .position(|i| matches!(i, Insn::Call(_, 1)))
+        .expect("expected Call(_, 1)");
+    let Insn::Call(add_base, 1) = add_code.insns[add_call] else {
+        unreachable!()
+    };
+    assert!(
+        matches!(
+            add_code.insns.get(add_call + 1),
+            Some(Insn::BinOpConst(_, lhs, BinaryOp::Add, _, false)) if *lhs == add_base
+        ),
+        "BinOpConst after Call must read call base directly across elided const: {:?}",
+        add_code.insns
+    );
+
+    // 4. Multi-use guard: `v = fn_(x); return v if v else 0` must NOT drop `v`
+    //    (cannot forward without copying because `use_count > 1`).
+    let multi_code = lowered_fn("def f(fn_, x):\n    v = fn_(x)\n    return v if v else 0\n");
+    assert_eq!(validate_bytecode_invariants(&multi_code), Ok(()));
+    let multi_call = multi_code
+        .insns
+        .iter()
+        .position(|i| matches!(i, Insn::Call(_, 1)))
+        .expect("expected Call(_, 1)");
+    let Insn::Call(multi_base, 1) = multi_code.insns[multi_call] else {
+        unreachable!()
+    };
+    assert!(
+        matches!(multi_code.insns.get(multi_call + 1), Some(Insn::Move(d, s)) if *s == multi_base && *d < multi_base),
+        "multi-use call result must copy out of scratch base before Branch: {:?}",
+        multi_code.insns
+    );
+
+    // 5. `PopExcept` barrier guard: `try: return fn_(x)` must NOT forward across `PopExcept`.
+    let try_code = lowered_fn(
+        "def f(fn_, x):\n    try:\n        return fn_(x)\n    except Exception:\n        return 0\n",
+    );
+    assert_eq!(validate_bytecode_invariants(&try_code), Ok(()));
+    let try_call = try_code
+        .insns
+        .iter()
+        .position(|i| matches!(i, Insn::Call(_, 1)))
+        .expect("expected Call(_, 1)");
+    let Insn::Call(try_base, 1) = try_code.insns[try_call] else {
+        unreachable!()
+    };
+    assert!(
+        matches!(try_code.insns.get(try_call + 1), Some(Insn::Move(_, s)) if *s == try_base)
+            && matches!(try_code.insns.get(try_call + 2), Some(Insn::PopExcept)),
+        "try/return must preserve Move before PopExcept: {:?}",
+        try_code.insns
+    );
+}

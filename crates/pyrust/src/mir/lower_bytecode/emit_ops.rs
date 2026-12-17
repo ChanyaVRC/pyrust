@@ -8,7 +8,7 @@ use crate::bytecode::{Insn, InsnDesc, NO_ARGS_SPLAT, NO_KWARGS, NO_METACLASS, Re
 use crate::value::ValueKind;
 
 use crate::mir::insn_info::materialize_side_effect_insn;
-use crate::mir::ir::{MirBlock, MirInst, MirOp, Val};
+use crate::mir::ir::{MirBlock, MirInst, MirOp, Terminator, Val};
 
 use super::emit::BytecodeEmitter;
 
@@ -767,35 +767,47 @@ impl BytecodeEmitter<'_> {
             && self.use_count[call_def.0 as usize] > 0
             && dst_reg != base
         {
-            let next_emitting = block.instrs[i + 1..].iter().find(|ni| {
-                !matches!(
-                    (ni.def, &ni.op),
-                    (Some(d), MirOp::LoadLocal(lr)) if self.val_to_reg[d.0 as usize] == *lr
-                )
-            });
+            let next_emitting = block.instrs[i + 1..]
+                .iter()
+                .find(|ni| !self.is_noop_inst(ni));
             let can_forward_base = coalesced_target.is_none()
                 && self.use_count[call_def.0 as usize] == 1
-                && next_emitting.is_some_and(|ni| {
-                    let mut uses_call = false;
-                    ni.for_each_use(|u| {
-                        if u == call_def {
-                            uses_call = true;
-                        }
-                    });
-                    uses_call
-                        && matches!(
-                            ni.op,
-                            MirOp::BinOp { .. }
-                                | MirOp::UnaryOp { .. }
-                                | MirOp::StoreLocal { .. }
-                                | MirOp::StoreGlobal { .. }
-                                | MirOp::StoreCell { .. }
-                                | MirOp::GetAttr { .. }
-                                | MirOp::SetAttr { .. }
-                                | MirOp::GetItem { .. }
-                                | MirOp::SetItem { .. }
-                        )
-                });
+                && match next_emitting {
+                    Some(ni) => {
+                        let mut uses_call = false;
+                        ni.for_each_use(|u| {
+                            if u == call_def {
+                                uses_call = true;
+                            }
+                        });
+                        uses_call
+                            && matches!(
+                                ni.op,
+                                MirOp::BinOp { .. }
+                                    | MirOp::UnaryOp { .. }
+                                    | MirOp::StoreLocal { .. }
+                                    | MirOp::StoreGlobal { .. }
+                                    | MirOp::StoreCell { .. }
+                                    | MirOp::GetAttr { .. }
+                                    | MirOp::SetAttr { .. }
+                                    | MirOp::GetItem { .. }
+                                    | MirOp::SetItem { .. }
+                            )
+                    }
+                    None => {
+                        // Only forward directly into `Branch` when the branch
+                        // carries the same (or unset) line number as the call:
+                        // this preserves exact `sys.settrace` line transitions
+                        // for multi-line conditions and avoids exposing stale
+                        // `elif` branch `term_lineno` values before direct
+                        // source-table tracking (#4185) lands.
+                        matches!(block.term, Terminator::Return(rv) if rv == call_def)
+                            || (matches!(
+                                block.term,
+                                Terminator::Branch { cond, .. } if cond == call_def
+                            ) && (block.term_lineno == 0 || block.term_lineno == inst.lineno))
+                    }
+                };
             if can_forward_base {
                 *pending_override = Some((call_def, base));
             } else {

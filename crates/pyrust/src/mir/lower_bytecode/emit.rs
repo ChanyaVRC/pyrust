@@ -7,7 +7,7 @@ use crate::ast::CaretSpan;
 use crate::bytecode::{Insn, InsnDesc, Reg};
 use crate::value::{Value, ValueKind};
 
-use crate::mir::ir::{BlockId, MirFn, MirOp, Terminator, Val, mir_const_exact_eq};
+use crate::mir::ir::{BlockId, MirFn, MirInst, MirOp, Terminator, Val, mir_const_exact_eq};
 use crate::mir::verify::DominatorTree;
 
 use super::coalesce::can_coalesce_op_into_reg;
@@ -110,18 +110,24 @@ pub(super) fn emit_mir_bytecode(
         }
     }
 
-    let mut elided_const: Vec<bool> = vec![false; nvals];
+    let mut binop_rhs_uses: Vec<u32> = vec![0; nvals];
     for &bb_id in &dom.rpo {
         for inst in &func.blocks[bb_id.0 as usize].instrs {
             if let MirOp::BinOp { lhs, rhs, .. } = inst.op
                 && lhs != rhs
-                && alloc.use_count[rhs.0 as usize] == 1
                 && const_val_of[rhs.0 as usize].is_some()
             {
-                elided_const[rhs.0 as usize] = true;
+                binop_rhs_uses[rhs.0 as usize] += 1;
             }
         }
     }
+    let elided_const: Vec<bool> = (0..nvals)
+        .map(|vi| {
+            alloc.use_count[vi] > 0
+                && binop_rhs_uses[vi] == alloc.use_count[vi]
+                && const_val_of[vi].is_some()
+        })
+        .collect();
 
     let tramps = plan_trampolines(func, dom, &alloc.val_to_reg);
     let cycle_tmp = alloc.ssa_reg_end;
@@ -196,6 +202,15 @@ impl BytecodeEmitter<'_> {
             return ov_reg;
         }
         self.val_to_reg[v.0 as usize]
+    }
+
+    #[inline]
+    pub(super) fn is_noop_inst(&self, inst: &MirInst) -> bool {
+        match (inst.def, &inst.op) {
+            (Some(d), MirOp::LoadLocal(lr)) => self.val_to_reg[d.0 as usize] == *lr,
+            (Some(d), MirOp::Const(_)) => self.elided_const[d.0 as usize],
+            _ => false,
+        }
     }
 
     #[inline]
@@ -311,11 +326,7 @@ impl BytecodeEmitter<'_> {
             while i < block.instrs.len() {
                 let inst_pos = pos_cursor;
                 let inst = &block.instrs[i];
-                let is_noop_load_local = matches!(
-                    (inst.def, &inst.op),
-                    (Some(d), MirOp::LoadLocal(lr)) if self.val_to_reg[d.0 as usize] == *lr
-                );
-                if !is_noop_load_local {
+                if !self.is_noop_inst(inst) {
                     self.active_override = pending_override.take();
                 }
 
@@ -366,8 +377,9 @@ impl BytecodeEmitter<'_> {
                 }
             }
             pos_cursor += 1; // terminator position
-
+            self.active_override = pending_override.take();
             self.emit_terminator(block, order_idx, rpo_len, next_bb, &mut local_back_tramps);
+            self.active_override = None;
 
             // Emit back-edge trampolines originating from `bb_id` directly after it.
             for (tid, tr) in local_back_tramps {
