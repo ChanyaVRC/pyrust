@@ -8,7 +8,7 @@ use crate::optimizer::constant_folding::{
 use crate::optimizer::control_flow::{
     BytecodeCtx, BytecodeStream, EXC_NO_HANDLER, build_exc_table_with_locs,
     fusion_has_dynamic_except_bail, pass_builtin_call_fusion, pass_concat_merge, pass_cross_jump,
-    pass_rotate_for_loops, pass_type_is_fusion,
+    pass_dict_get_add_store_fusion, pass_rotate_for_loops, pass_type_is_fusion,
 };
 use crate::optimizer::effects::is_late_stage_guard_insn;
 use crate::optimizer::elimination::{pass_dead_store_elim, pass_pre};
@@ -238,8 +238,9 @@ pub(in crate::optimizer) fn optimize_fn_code_with_ctx(
     stream.debug_assert_aligned();
     ctx.debug_assert_consistent(&stream.insns, "pass_type_is_fusion");
     // Fuse global unary builtin calls (`abs`, `len`, `id`, `bool`, `ord`,
-    // `chr`, `str`) and `isinstance(x, T0)` / `isinstance(x, (T0, T1))` (#4163)
-    // right after `pass_type_is_fusion` and before `for` loop rotation.
+    // `chr`, `str`, `set`) and `isinstance(x, T0)` / `isinstance(x, (T0, T1))`
+    // (#4163, #4210) right after `pass_type_is_fusion` and before `for` loop
+    // rotation.
     stream.insns = pass_builtin_call_fusion(
         stream.insns,
         &mut stream.locs,
@@ -251,6 +252,19 @@ pub(in crate::optimizer) fn optimize_fn_code_with_ctx(
     );
     stream.debug_assert_aligned();
     ctx.debug_assert_consistent(&stream.insns, "pass_builtin_call_fusion");
+    // Fuse `d[k] = d.get(k, default) + delta` (#4210) right after
+    // `pass_builtin_call_fusion` and before `for` loop rotation.
+    stream.insns = pass_dict_get_add_store_fusion(
+        stream.insns,
+        &mut stream.locs,
+        &mut descs,
+        &names,
+        num_locals,
+        &mut exc_table,
+        ctx,
+    );
+    stream.debug_assert_aligned();
+    ctx.debug_assert_consistent(&stream.insns, "pass_dict_get_add_store_fusion");
     // Rotate `for` loops last (#3680): the 1:1 back-edge rewrite needs the
     // final exception table and source tables, and no shape pass after this
     // point models `ForIterBack`.

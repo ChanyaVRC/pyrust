@@ -20,13 +20,15 @@ fn unary_builtin_expected_tag(name: &str) -> Option<u8> {
         "ord" => Some(Insn::UNARY_BUILTIN_ORD),
         "chr" => Some(Insn::UNARY_BUILTIN_CHR),
         "str" => Some(Insn::UNARY_BUILTIN_STR),
+        "set" => Some(Insn::UNARY_BUILTIN_SET),
         _ => None,
     }
 }
 
 /// Fuse global unary builtin calls (`abs`, `len`, `id`, `bool`, `ord`, `chr`,
-/// `str`) into [`Insn::CallGlobalUnary`] and global `isinstance(x, T0)` /
-/// `isinstance(x, (T0, T1))` calls into [`Insn::IsInstanceGlobal`] (#4163).
+/// `str`, `set`) into [`Insn::CallGlobalUnary`] and global `isinstance(x, T0)`
+/// / `isinstance(x, (T0, T1))` calls into [`Insn::IsInstanceGlobal`]
+/// (#4163, #4210).
 ///
 /// Runs right after `pass_type_is_fusion` (with finalized `exc_table`,
 /// `lineno_table`, and `col_table`) and before `pass_rotate_for_loops` so:

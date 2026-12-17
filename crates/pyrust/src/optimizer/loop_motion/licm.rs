@@ -16,9 +16,12 @@ use crate::optimizer::register_analysis::{for_each_write, insn_reads_reg, temp_r
 ///
 /// Only instructions that are definitely free of observable side effects and
 /// write to a temporary register (`dst >= num_locals`):
-/// - `LoadConst(dst, idx)` — loop-invariant when `dst` is a temp.  Named
-///   locals (`dst < num_locals`) must not be hoisted: a zero-trip loop must
-///   not assign them.
+/// - `LoadConst(dst, idx)` (including `True`/`False`, which compile to
+///   `LoadConst`) — loop-invariant when `dst` is a temp.
+/// - `LoadNone(dst)` — pure input-free `None` materialization (e.g. omitted
+///   slice bounds like `b[1:5]` inside a loop).
+///   Named locals (`dst < num_locals`) must not be hoisted: a zero-trip loop
+///   must not assign them.
 ///
 /// ## What is NOT hoisted
 ///
@@ -141,10 +144,10 @@ pub(in crate::optimizer) fn pass_licm(
         };
 
         let first_hoist_bound = compute_hoist_bound(&insns, header);
-        let has_candidate_load_const = insns[header..first_hoist_bound]
+        let has_candidate_load = insns[header..first_hoist_bound]
             .iter()
-            .any(|i| matches!(i, Insn::LoadConst(dst, _) if *dst >= num_locals));
-        if !has_candidate_load_const {
+            .any(|i| is_hoistable_temp_load(i, num_locals));
+        if !has_candidate_load {
             continue;
         }
 
@@ -293,10 +296,11 @@ pub(in crate::optimizer) fn pass_licm(
             // Scatter instructions into their new positions and fix jump offsets.
             let header_line = locs.line_at(body_start);
             let mut new_locs = locs.scatter_permuted(&placement_map[..n]);
-            // Hoisted pure `LoadConst`s sit immediately before the loop header
-            // and execute on loop entry (including zero-trip loops). Assign
-            // them the header's line and no caret so `sys.settrace` never fires
-            // an interior body line before entering the loop.
+            // Hoisted pure `LoadConst`/`LoadNone`s sit immediately before the
+            // loop header and execute on loop entry (including zero-trip
+            // loops). Assign them the header's line and no caret so
+            // `sys.settrace` never fires an interior body line before entering
+            // the loop.
             for &pc in &to_hoist {
                 let new_i = placement_map[pc];
                 new_locs.set_line(new_i, header_line);
@@ -330,7 +334,7 @@ pub(in crate::optimizer) fn pass_licm(
             hoist_bound = compute_hoist_bound(&insns, body_start);
             let has_more = insns[body_start..hoist_bound]
                 .iter()
-                .any(|i| matches!(i, Insn::LoadConst(dst, _) if *dst >= num_locals));
+                .any(|i| is_hoistable_temp_load(i, num_locals));
             if !has_more {
                 break;
             }
@@ -340,10 +344,20 @@ pub(in crate::optimizer) fn pass_licm(
     insns
 }
 
+/// Returns `true` when `insn` is a pure input-free load (`LoadConst` or
+/// `LoadNone`) targeting a temporary register (`>= num_locals`).
+#[inline]
+fn is_hoistable_temp_load(insn: &Insn, num_locals: u32) -> bool {
+    matches!(
+        insn,
+        Insn::LoadConst(dst, _) | Insn::LoadNone(dst) if *dst >= num_locals
+    )
+}
+
 /// Returns `true` if `insn` is a pure, loop-invariant instruction.
 ///
 /// An instruction is loop-invariant when:
-/// 1. It is a `LoadConst`.
+/// 1. It is a `LoadConst` (including booleans) or `LoadNone`.
 /// 2. Its *destination* register is a temporary (`>= num_locals`).  Named
 ///    locals (index `< num_locals`) are visible outside the loop; hoisting a
 ///    write to a named local would make the assignment unconditional, which is
@@ -378,11 +392,11 @@ fn is_loop_invariant(
     let sole_writer = |dst: u32| write_count.get(&dst).copied().unwrap_or(0) == 1;
 
     match &insns[pc] {
-        // LoadConst has no register source; safe to hoist only when dst is a
-        // temporary, written once in the body, unread before `pc`, and dead at
-        // loop entry.  Named locals must not be hoisted: a zero-trip loop must
-        // not assign them.
-        Insn::LoadConst(dst, _) => {
+        // LoadConst and LoadNone have no register source; safe to hoist only
+        // when dst is a temporary, written once in the body, unread before
+        // `pc`, and dead at loop entry.  Named locals must not be hoisted: a
+        // zero-trip loop must not assign them.
+        Insn::LoadConst(dst, _) | Insn::LoadNone(dst) => {
             is_temp(*dst)
                 && sole_writer(*dst)
                 && !insns[body_start..pc]

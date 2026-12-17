@@ -6,7 +6,7 @@
 //! instead of silently drifting across optimizer and MIR passes.
 
 use super::instruction::{
-    CallExArgsDesc, CallMethodKwDesc, DescIdx, Insn, InsnDesc, KwCallName,
+    CallExArgsDesc, CallMethodKwDesc, DescIdx, DictGetAddStoreDesc, Insn, InsnDesc, KwCallName,
     MatchClassPositionalDesc, NO_ARGS_SPLAT, NO_ASSERT_MSG, NO_CLASS_LOCAL, NO_KWARGS,
     NO_METACLASS, Reg,
 };
@@ -242,6 +242,12 @@ pub(crate) fn for_each_read(insn: &Insn, descs: &[InsnDesc], mut f: impl FnMut(R
             f(desc.callee);
             f(desc.a);
             f(desc.b);
+        }
+        Insn::DictGetAddStore(desc_idx) => {
+            let desc = descs[*desc_idx as usize].as_dict_get_add_store();
+            f(desc.dict_reg);
+            f(desc.key_reg);
+            f(desc.default_reg);
         }
 
         // Contiguous register ranges.
@@ -564,7 +570,8 @@ pub(crate) fn for_each_write(insn: &Insn, descs: &[InsnDesc], mut f: impl FnMut(
         | Insn::RecordClassDel(..)
         | Insn::SyncModuleGlobal(..)
         | Insn::DeleteModuleGlobal(..)
-        | Insn::TypeIsGlobalJump { .. } => {}
+        | Insn::TypeIsGlobalJump { .. }
+        | Insn::DictGetAddStore(..) => {}
     }
 }
 
@@ -713,7 +720,8 @@ macro_rules! dispatch_jump_offset {
             | Insn::TypeIsGlobal { .. }
             | Insn::BuildConstKeyDict { .. }
             | Insn::CallGlobalUnary { .. }
-            | Insn::IsInstanceGlobal { .. } => $on_none,
+            | Insn::IsInstanceGlobal { .. }
+            | Insn::DictGetAddStore(..) => $on_none,
         }
     };
 }
@@ -782,7 +790,8 @@ macro_rules! dispatch_desc_idx {
             | Insn::SetItemKwCall($idx)
             | Insn::BuildConstKeyDict {
                 template_idx: $idx, ..
-            } => $on_some,
+            }
+            | Insn::DictGetAddStore($idx) => $on_some,
 
             Insn::LoadConst(..)
             | Insn::LoadGlobal(..)
@@ -976,6 +985,9 @@ pub(crate) fn check_insn_desc(insn: &Insn, descs: &[InsnDesc]) -> Result<(), Str
         Insn::SetItemKwCall(idx) => expect_desc!(idx, InsnDesc::SetItemKwCall, "SetItemKwCall"),
         Insn::BuildConstKeyDict { template_idx, .. } => {
             expect_desc!(template_idx, InsnDesc::ConstKeyDict, "ConstKeyDict")
+        }
+        Insn::DictGetAddStore(idx) => {
+            expect_desc!(idx, InsnDesc::DictGetAddStore, "DictGetAddStore")
         }
 
         Insn::LoadConst(..)
@@ -1242,7 +1254,8 @@ pub(crate) fn for_each_insn_name_idx(insn: &Insn, mut f: impl FnMut(u16)) {
         | Insn::RecordClassStore(..)
         | Insn::RecordClassDel(..)
         | Insn::Concat { .. }
-        | Insn::BuildConstKeyDict { .. } => {}
+        | Insn::BuildConstKeyDict { .. }
+        | Insn::DictGetAddStore(..) => {}
     }
 }
 
@@ -1270,6 +1283,7 @@ pub(crate) fn for_each_desc_name_idx(desc: &InsnDesc, mut f: impl FnMut(u16)) {
                 f(name_idx);
             }
         }
+        InsnDesc::DictGetAddStore(d) => f(d.method_name_idx),
         InsnDesc::IntRangeExactGuard(_)
         | InsnDesc::CallInlineBinOp(_)
         | InsnDesc::CallExArgs(_)
@@ -1408,7 +1422,8 @@ pub(crate) fn for_each_insn_cell_idx(insn: &Insn, mut f: impl FnMut(u16)) {
         | Insn::TypeIsGlobalJump { .. }
         | Insn::BuildConstKeyDict { .. }
         | Insn::CallGlobalUnary { .. }
-        | Insn::IsInstanceGlobal { .. } => {}
+        | Insn::IsInstanceGlobal { .. }
+        | Insn::DictGetAddStore(..) => {}
     }
 }
 
@@ -1540,7 +1555,8 @@ pub(crate) fn for_each_insn_iter_slot(insn: &Insn, mut f: impl FnMut(u8)) {
         | Insn::TypeIsGlobalJump { .. }
         | Insn::BuildConstKeyDict { .. }
         | Insn::CallGlobalUnary { .. }
-        | Insn::IsInstanceGlobal { .. } => {}
+        | Insn::IsInstanceGlobal { .. }
+        | Insn::DictGetAddStore(..) => {}
     }
 }
 
@@ -1562,7 +1578,8 @@ pub(crate) fn for_each_desc_iter_slot(desc: &InsnDesc, mut f: impl FnMut(u8)) {
         | InsnDesc::ListExtendCall(_)
         | InsnDesc::DictMergeKwCall(_)
         | InsnDesc::SetItemKwCall(_)
-        | InsnDesc::ConstKeyDict(_) => {}
+        | InsnDesc::ConstKeyDict(_)
+        | InsnDesc::DictGetAddStore(_) => {}
     }
 }
 
@@ -1584,7 +1601,8 @@ pub(crate) fn for_each_desc_proto_idx(desc: &InsnDesc, mut f: impl FnMut(u16)) {
         | InsnDesc::ListExtendCall(_)
         | InsnDesc::DictMergeKwCall(_)
         | InsnDesc::SetItemKwCall(_)
-        | InsnDesc::ConstKeyDict(_) => {}
+        | InsnDesc::ConstKeyDict(_)
+        | InsnDesc::DictGetAddStore(_) => {}
     }
 }
 
@@ -1718,7 +1736,8 @@ macro_rules! dispatch_insn_const_idx {
             | Insn::TypeIsGlobalJump { .. }
             | Insn::BuildConstKeyDict { .. }
             | Insn::CallGlobalUnary { .. }
-            | Insn::IsInstanceGlobal { .. } => $on_none,
+            | Insn::IsInstanceGlobal { .. }
+            | Insn::DictGetAddStore(..) => $on_none,
         }
     };
 }
@@ -1748,6 +1767,16 @@ macro_rules! dispatch_desc_const_idx {
                 ..
             }) => {
                 if *nkw > 0 {
+                    $on_some
+                } else {
+                    $on_none
+                }
+            }
+            InsnDesc::DictGetAddStore(DictGetAddStoreDesc {
+                delta_const_idx: $c,
+                ..
+            }) => {
+                if *$c != u16::MAX {
                     $on_some
                 } else {
                     $on_none
@@ -1894,7 +1923,8 @@ pub(crate) fn insn_effects(insn: &Insn) -> InsnEffects {
         // Late-stage non-branching guard opcodes.
         Insn::TypeIsGlobal { .. }
         | Insn::CallGlobalUnary { .. }
-        | Insn::IsInstanceGlobal { .. } => R.union(I).union(L),
+        | Insn::IsInstanceGlobal { .. }
+        | Insn::DictGetAddStore(..) => R.union(I).union(L),
 
         // Potentially-raising / re-entrant straight-line opcodes.
         Insn::StoreGlobal(..)
@@ -1988,10 +2018,10 @@ mod tests {
     use crate::ast::{BinaryOp, TypeParamKind};
     use crate::bytecode::{
         CallExArgsDesc, CallInlineBinOpDesc, CallMethodExpandedDesc, CallMethodKwDesc,
-        CallSuperMethodDesc, DictKeyKindHint, DictMergeKwCallDesc, Insn, InsnDesc, KwCallName,
-        ListExtendCallDesc, MakeClassDesc, MakeFunctionDesc, MatchClassPositionalDesc,
-        MatchExceptStarDesc, NO_ARGS_SPLAT, NO_ASSERT_MSG, NO_CLASS_LOCAL, NO_KWARGS, NO_METACLASS,
-        Reg, SetItemKwCallDesc,
+        CallSuperMethodDesc, DictGetAddStoreDesc, DictKeyKindHint, DictMergeKwCallDesc, Insn,
+        InsnDesc, KwCallName, ListExtendCallDesc, MakeClassDesc, MakeFunctionDesc,
+        MatchClassPositionalDesc, MatchExceptStarDesc, NO_ARGS_SPLAT, NO_ASSERT_MSG,
+        NO_CLASS_LOCAL, NO_KWARGS, NO_METACLASS, Reg, SetItemKwCallDesc,
     };
 
     #[test]
@@ -2137,9 +2167,10 @@ mod tests {
                 val_base: 1,
                 template_idx: 14,
             },
+            Insn::DictGetAddStore(15),
         ];
 
-        assert_eq!(with_desc.len(), 14);
+        assert_eq!(with_desc.len(), 15);
         for (idx, insn) in with_desc.iter_mut().enumerate() {
             let initial = (idx + 1) as u32;
             let updated = 100 + initial;
@@ -2178,6 +2209,8 @@ mod tests {
             Insn::CallExArgs(2),
             Insn::MatchClassPositional(3),
             Insn::MatchClassPositional(4),
+            Insn::DictGetAddStore(5),
+            Insn::DictGetAddStore(6),
         ];
         let mut descs = vec![
             InsnDesc::CallMethodKw(CallMethodKwDesc {
@@ -2223,6 +2256,23 @@ mod tests {
                 nkw: 0,
                 kwnames_idx: 888,
             }),
+            InsnDesc::DictGetAddStore(DictGetAddStoreDesc {
+                dict_reg: 0,
+                key_reg: 1,
+                default_reg: 2,
+                method_name_idx: 0,
+                delta_const_idx: 11,
+                delta_imm: 0,
+            }),
+            // delta_const_idx == u16::MAX (immediate delta): must not be visited or remapped.
+            InsnDesc::DictGetAddStore(DictGetAddStoreDesc {
+                dict_reg: 0,
+                key_reg: 1,
+                default_reg: 2,
+                method_name_idx: 0,
+                delta_const_idx: u16::MAX,
+                delta_imm: 1,
+            }),
         ];
 
         let mut seen = Vec::new();
@@ -2232,7 +2282,7 @@ mod tests {
         for desc in &descs {
             for_each_desc_const_idx(desc, |c| seen.push(c));
         }
-        assert_eq!(seen, vec![1, 2, 3, 4, 5, 6, 7, 8, 9, 10]);
+        assert_eq!(seen, vec![1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11]);
 
         remap_const_indices(&mut insns, &mut descs, |c| c + 100);
 
@@ -2245,11 +2295,12 @@ mod tests {
         }
         assert_eq!(
             remapped,
-            vec![101, 102, 103, 104, 105, 106, 107, 108, 109, 110]
+            vec![101, 102, 103, 104, 105, 106, 107, 108, 109, 110, 111]
         );
-        // Untouched nkw == 0 sentinels stay intact.
+        // Untouched nkw == 0 / immediate sentinels stay intact.
         assert_eq!(descs[2].as_call_ex_args().kwnames_idx, 999);
         assert_eq!(descs[4].as_match_class_positional().kwnames_idx, 888);
+        assert_eq!(descs[6].as_dict_get_add_store().delta_const_idx, u16::MAX);
     }
 
     #[test]
@@ -2460,6 +2511,14 @@ mod tests {
                 b: 9,
                 proto: 0,
             }),
+            InsnDesc::DictGetAddStore(DictGetAddStoreDesc {
+                dict_reg: 2,
+                key_reg: 4,
+                default_reg: 11,
+                method_name_idx: 0,
+                delta_const_idx: u16::MAX,
+                delta_imm: 1,
+            }),
         ];
 
         let cases: Vec<(Insn, Vec<Reg>)> = vec![
@@ -2514,6 +2573,7 @@ mod tests {
             (Insn::MakeClass(12), vec![3]),
             (Insn::MatchClassPositional(13), vec![2, 6]),
             (Insn::CallInlineBinOp(14, 2), vec![1, 4, 9]),
+            (Insn::DictGetAddStore(15), vec![2, 4, 11]),
             (
                 Insn::Concat {
                     dst: 0,
@@ -2668,8 +2728,9 @@ mod tests {
                 t0_idx: 1,
                 t1_idx: u16::MAX,
             },
+            Insn::DictGetAddStore(0),
         ];
-        assert_eq!(late_stage.len(), 19);
+        assert_eq!(late_stage.len(), 20);
         for insn in &late_stage {
             assert!(
                 insn_effects(insn).contains(InsnEffects::LATE_STAGE_GUARD),

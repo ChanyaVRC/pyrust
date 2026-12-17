@@ -42,8 +42,8 @@ pub use function::{
 pub(crate) use instruction::push_desc;
 pub use instruction::{
     CallExArgsDesc, CallInlineBinOpDesc, CallMethodExpandedDesc, CallMethodKwDesc,
-    CallSuperMethodDesc, DescIdx, DictKeyKindHint, DictMergeKwCallDesc, Insn, InsnDesc,
-    IntRangeExactGuard, KwCallName, ListExtendCallDesc, MakeClassDesc, MakeFunctionDesc,
+    CallSuperMethodDesc, DescIdx, DictGetAddStoreDesc, DictKeyKindHint, DictMergeKwCallDesc, Insn,
+    InsnDesc, IntRangeExactGuard, KwCallName, ListExtendCallDesc, MakeClassDesc, MakeFunctionDesc,
     MatchClassPositionalDesc, MatchExceptStarDesc, NO_ARGS_SPLAT, NO_ASSERT_MSG, NO_CLASS_LOCAL,
     NO_KWARGS, NO_METACLASS, Reg, SetItemKwCallDesc,
 };

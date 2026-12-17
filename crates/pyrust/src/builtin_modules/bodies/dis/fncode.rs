@@ -1473,6 +1473,29 @@ pub(super) fn decode_insn(
                 }
             }
         }
+        Insn::DictGetAddStore(desc_idx) => {
+            let d = fncode.descs[*desc_idx as usize].as_dict_get_add_store();
+            let method = lookup_name(fncode, d.method_name_idx);
+            let delta_repr = if d.delta_const_idx == u16::MAX {
+                d.delta_imm.to_string()
+            } else {
+                fncode
+                    .consts
+                    .get(d.delta_const_idx as usize)
+                    .map(&mut *repr)
+                    .unwrap_or_else(|| format!("const#{}", d.delta_const_idx))
+            };
+            DecodedInsn {
+                opname: "DICT_GET_ADD_STORE",
+                opcode: 124,
+                arg: Some(i64::from(*desc_idx)),
+                argval: Value::string(&method),
+                argrepr: format!(
+                    "r{}[r{}] = r{}.{method}(r{}, r{}) + {delta_repr}",
+                    d.dict_reg, d.key_reg, d.dict_reg, d.key_reg, d.default_reg
+                ),
+            }
+        }
     }
 }
 
