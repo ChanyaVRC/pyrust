@@ -377,14 +377,25 @@ fn resolve_bound_native_registration(
     Some(registration)
 }
 
-/// Validated dispatch payload returned by
-/// [`DirectBoundNativeRoute::validate_from_verified_state`].
-type ValidatedBoundNativeHit = (
+/// Validated zero-clone dispatch payload returned by
+/// [`DirectBoundNativeRoute::validate_no_clone_from_verified_state`].
+pub(crate) type ValidatedBoundNativeNoCloneHit = (
     &'static crate::builtin_registry::BuiltinReg,
     Option<DirectNativeMethodFastFn>,
-    Value,
     bool,
 );
+
+/// Receiver check status of a [`DirectBoundNativeRoute`] without cloning the
+/// receiver.
+enum NativeRouteGuardStatus {
+    /// Same class allocation and class stamp: the resolved decision holds.
+    Valid,
+    /// The receiver is not an instance of the resolved class (its
+    /// `__class__` was reassigned, or another receiver reached the site).
+    OtherClass,
+    /// Same class, but some class was mutated since the route was resolved.
+    Stale,
+}
 
 /// Receiver check of a [`DirectBoundNativeRoute`] at call time.
 enum NativeRouteGuard {
@@ -506,32 +517,43 @@ impl DirectBoundNativeRoute {
         })
     }
 
-    /// Re-validate the receiver class identity and class stamp, cloning the
-    /// receiver for dispatch when both still match.
+    /// Re-validate the receiver class identity and class stamp without cloning
+    /// the receiver.
     #[inline(always)]
-    fn guard(&self, receiver: &Value) -> NativeRouteGuard {
+    fn guard_no_clone(&self, receiver: &Value) -> NativeRouteGuardStatus {
         let ValueKind::PyInstance(instance) = receiver.kind() else {
-            return NativeRouteGuard::OtherClass;
+            return NativeRouteGuardStatus::OtherClass;
         };
         let Ok(borrowed) = instance.try_borrow() else {
-            return NativeRouteGuard::OtherClass;
+            return NativeRouteGuardStatus::OtherClass;
         };
         // `self.class_ptr` is a `Weak`, keeping the `RcBox` allocation reserved,
         // so pointer equality against a live `Rc` proves both identity and liveness.
         if !std::ptr::eq(Rc::as_ptr(&borrowed.class), self.class_ptr.as_ptr()) {
-            return NativeRouteGuard::OtherClass;
+            return NativeRouteGuardStatus::OtherClass;
         }
         let Ok(class) = borrowed.class.try_borrow() else {
-            return NativeRouteGuard::OtherClass;
+            return NativeRouteGuardStatus::OtherClass;
         };
         if pyrust_core::class_cache_stamp_matches(
             class.mutation_version.get(),
             self.class_version.get(),
             self.epoch.get(),
         ) {
-            NativeRouteGuard::Valid(receiver.clone())
+            NativeRouteGuardStatus::Valid
         } else {
-            NativeRouteGuard::Stale
+            NativeRouteGuardStatus::Stale
+        }
+    }
+
+    /// Re-validate the receiver class identity and class stamp, cloning the
+    /// receiver for dispatch when both still match.
+    #[inline(always)]
+    fn guard(&self, receiver: &Value) -> NativeRouteGuard {
+        match self.guard_no_clone(receiver) {
+            NativeRouteGuardStatus::Valid => NativeRouteGuard::Valid(receiver.clone()),
+            NativeRouteGuardStatus::OtherClass => NativeRouteGuard::OtherClass,
+            NativeRouteGuardStatus::Stale => NativeRouteGuard::Stale,
         }
     }
 
@@ -574,37 +596,40 @@ impl DirectBoundNativeRoute {
 
     /// Validate this cached native route directly from a `BuiltinState` cell
     /// already proved to hold `BoundMethodState` under one `state.borrow()`
-    /// (#4141, #4162), without a `<dyn Any>::type_id()` virtual call.
+    /// (#4141, #4162, #4200), without `<dyn Any>::type_id()` and without
+    /// cloning `receiver` (keeping the caller's hit enum `Copy` / zero-`Drop`).
     ///
     /// # Safety
     /// Caller must guarantee (via a verified weak `BoundMethodState` cache
     /// identity or `is_bound_method_ops`) that `state` holds `BoundMethodState`.
     ///
     /// Returns:
-    /// - `Some(Some((registration, fast_method, receiver, publishes_vm_line)))` —
+    /// - `Some(Some((registration, fast_method, publishes_vm_line)))` —
     ///   valid dispatching hit ready to invoke without re-reading the call cache.
     /// - `Some(None)` — valid declined route (Python override or primitive
     ///   backing method); caller invokes generically without re-probing.
     /// - `None` — receiver class or class lookup changed; site must re-resolve.
     #[inline(always)]
-    pub(crate) unsafe fn validate_from_verified_state(
+    pub(crate) unsafe fn validate_no_clone_from_verified_state(
         &self,
         state: &std::cell::RefCell<Box<dyn std::any::Any>>,
-    ) -> Option<Option<ValidatedBoundNativeHit>> {
+    ) -> Option<Option<ValidatedBoundNativeNoCloneHit>> {
         // SAFETY: Caller guarantees `state` holds `BoundMethodState`.
         unsafe {
             pyrust_builtins::bound_method::with_bound_state_unchecked(state, |bound| {
                 let receiver = &bound.receiver;
-                let guard = match self.guard(receiver) {
-                    NativeRouteGuard::Stale if self.refresh(receiver) => self.guard(receiver),
+                let guard = match self.guard_no_clone(receiver) {
+                    NativeRouteGuardStatus::Stale if self.refresh(receiver) => {
+                        self.guard_no_clone(receiver)
+                    }
                     guard => guard,
                 };
                 match guard {
-                    NativeRouteGuard::Valid(receiver) => Some(
+                    NativeRouteGuardStatus::Valid => Some(
                         self.registration
-                            .map(|reg| (reg, self.fast_method, receiver, self.publishes_vm_line)),
+                            .map(|reg| (reg, self.fast_method, self.publishes_vm_line)),
                     ),
-                    NativeRouteGuard::OtherClass | NativeRouteGuard::Stale => None,
+                    NativeRouteGuardStatus::OtherClass | NativeRouteGuardStatus::Stale => None,
                 }
             })
         }
@@ -1303,6 +1328,24 @@ fn try_str_replace_2arg(receiver: &Value, old_val: &Value, new_val: &Value) -> O
     Some(Value::string(result))
 }
 
+/// Outcome of attempting a non-reentrant direct native-method call while the
+/// caller already holds a shared `&PyInstance` borrow (`collections.deque`
+/// push/pop, #4200).
+///
+/// Any evicted or rejected `Value` is returned in `deferred_drop` so the
+/// caller drops it **after** releasing its `RefCell<PyInstance>` and site-cache
+/// borrows (ensuring `__del__` / weakref finalizers never observe an active
+/// `RefCell` borrow).
+pub(crate) enum DirectBorrowedNativeOutcome {
+    Done {
+        result: Result<Value>,
+        deferred_drop: Option<Value>,
+    },
+    NotHandled {
+        deferred_drop: Option<Value>,
+    },
+}
+
 impl Interpreter {
     /// Execute a cached exact-container method with positional `pos`.
     ///
@@ -1467,41 +1510,109 @@ impl Interpreter {
         }
     }
 
-    /// Register-window fast dispatch for cached native-class methods
-    /// (`collections.deque.{append,appendleft,pop,popleft}` and any method
-    /// installed via [`DirectNativeMethod::install_fast_method`], e.g.
-    /// `re.Match.{span,start,end,group}`, #3632, #4162).
+    /// Single-borrow non-reentrant dispatch for cached `collections.deque`
+    /// methods while the caller already holds `inst: &PyInstance` from cache
+    /// validation (#4200).
     ///
-    /// Returns `Ok(Some(value))` when handled directly, `Ok(None)` when the
-    /// caller should fall back to `exec_builtin_native_site_slow_from_regs`
-    /// (unset arg, unsupported arity, `__index__`, uninitialized deque, or
-    /// generic native method), and `Err(err)` for canonical fast-path errors.
+    /// Never runs Python code and never drops evicted/rejected `Value`s while
+    /// `inst` is borrowed; callers must drop `deferred_drop` after releasing
+    /// both `inst` and site-cache borrows.
     #[inline(always)]
-    pub(crate) fn try_call_direct_native_method_fast(
+    pub(crate) fn try_call_direct_native_method_borrowed(
+        handle: DirectNativeMethod,
+        inst: &pyrust_core::PyInstance,
+        args: &[Value],
+    ) -> DirectBorrowedNativeOutcome {
+        match handle.fast {
+            DirectNativeFast::Deque(op) => match (op, args) {
+                (DirectDequeOp::Append, [arg]) if !arg.is_unset() => {
+                    match pyrust_builtins::deque_storage::try_push_end(inst, arg.clone(), false) {
+                        Ok(evicted) => DirectBorrowedNativeOutcome::Done {
+                            result: Ok(Value::none()),
+                            deferred_drop: evicted,
+                        },
+                        Err(val) => DirectBorrowedNativeOutcome::NotHandled {
+                            deferred_drop: Some(val),
+                        },
+                    }
+                }
+                (DirectDequeOp::AppendLeft, [arg]) if !arg.is_unset() => {
+                    match pyrust_builtins::deque_storage::try_push_end(inst, arg.clone(), true) {
+                        Ok(evicted) => DirectBorrowedNativeOutcome::Done {
+                            result: Ok(Value::none()),
+                            deferred_drop: evicted,
+                        },
+                        Err(val) => DirectBorrowedNativeOutcome::NotHandled {
+                            deferred_drop: Some(val),
+                        },
+                    }
+                }
+                (DirectDequeOp::Pop, []) => {
+                    match pyrust_builtins::deque_storage::try_pop_end(inst, false) {
+                        Some(Ok(value)) => DirectBorrowedNativeOutcome::Done {
+                            result: Ok(value),
+                            deferred_drop: None,
+                        },
+                        Some(Err(())) => DirectBorrowedNativeOutcome::Done {
+                            result: Err(PyError::named(
+                                "IndexError",
+                                "pop from an empty deque".to_string(),
+                            )),
+                            deferred_drop: None,
+                        },
+                        None => DirectBorrowedNativeOutcome::NotHandled {
+                            deferred_drop: None,
+                        },
+                    }
+                }
+                (DirectDequeOp::PopLeft, []) => {
+                    match pyrust_builtins::deque_storage::try_pop_end(inst, true) {
+                        Some(Ok(value)) => DirectBorrowedNativeOutcome::Done {
+                            result: Ok(value),
+                            deferred_drop: None,
+                        },
+                        Some(Err(())) => DirectBorrowedNativeOutcome::Done {
+                            result: Err(PyError::named(
+                                "IndexError",
+                                "pop from an empty deque".to_string(),
+                            )),
+                            deferred_drop: None,
+                        },
+                        None => DirectBorrowedNativeOutcome::NotHandled {
+                            deferred_drop: None,
+                        },
+                    }
+                }
+                _ => DirectBorrowedNativeOutcome::NotHandled {
+                    deferred_drop: None,
+                },
+            },
+            DirectNativeFast::Fn(_) | DirectNativeFast::None => {
+                DirectBorrowedNativeOutcome::NotHandled {
+                    deferred_drop: None,
+                }
+            }
+        }
+    }
+
+    /// Register-window fast dispatch for cached native-class methods installed
+    /// via [`DirectNativeMethod::install_fast_method`] (e.g. `re.Match.*`,
+    /// `io.StringIO.*`) after any `&PyInstance` borrow has ended (#4162, #4200).
+    #[inline(always)]
+    pub(crate) fn try_call_direct_native_fn_fast(
         &mut self,
         handle: DirectNativeMethod,
         receiver: &Value,
         args: &[Value],
     ) -> Result<Option<Value>> {
         match handle.fast {
-            DirectNativeFast::Deque(op) => match (op, args) {
-                (DirectDequeOp::Append, [arg]) if !arg.is_unset() => {
-                    Ok(Self::try_call_direct_deque_push(receiver, arg, false))
-                }
-                (DirectDequeOp::AppendLeft, [arg]) if !arg.is_unset() => {
-                    Ok(Self::try_call_direct_deque_push(receiver, arg, true))
-                }
-                (DirectDequeOp::Pop, []) => Self::try_call_direct_deque_pop(receiver, false),
-                (DirectDequeOp::PopLeft, []) => Self::try_call_direct_deque_pop(receiver, true),
-                _ => Ok(None),
-            },
             DirectNativeFast::Fn(fast_fn) => {
                 if args.iter().any(Value::is_unset) {
                     return Ok(None);
                 }
                 fast_fn(self, receiver, args)
             }
-            DirectNativeFast::None => Ok(None),
+            DirectNativeFast::Deque(_) | DirectNativeFast::None => Ok(None),
         }
     }
 
@@ -1862,6 +1973,47 @@ impl Interpreter {
         unsafe {
             pyrust_builtins::bound_method::with_bound_state_unchecked(state, |bound| {
                 Self::try_call_direct_bound_method_fast_op(handle, &bound.receiver, args)
+            })
+        }
+    }
+
+    /// Zero-`TypeId`, zero-receiver-clone invocation of a register-window
+    /// [`DirectNativeMethodFastFn`] on a verified `BoundMethodState` cell
+    /// (#4200).
+    ///
+    /// # Safety
+    /// Caller must guarantee (via a verified weak `BoundMethodState` cache
+    /// identity or `is_bound_method_ops`) that `state` holds `BoundMethodState`.
+    #[inline(always)]
+    pub(crate) unsafe fn call_bound_native_fast_state_verified(
+        &mut self,
+        fast_fn: DirectNativeMethodFastFn,
+        state: &std::cell::RefCell<Box<dyn std::any::Any>>,
+        args: &[Value],
+    ) -> Result<Option<Value>> {
+        // SAFETY: Caller guarantees `state` holds `BoundMethodState`, and
+        // `fast_fn` obeys the non-reentrant register-window contract.
+        unsafe {
+            pyrust_builtins::bound_method::with_bound_state_unchecked(state, |bound| {
+                fast_fn(self, &bound.receiver, args)
+            })
+        }
+    }
+
+    /// Clone the bound receiver out of a verified `BoundMethodState` cell and
+    /// immediately release the `RefCell` borrow (#4200).
+    ///
+    /// # Safety
+    /// Caller must guarantee (via a verified weak `BoundMethodState` cache
+    /// identity or `is_bound_method_ops`) that `state` holds `BoundMethodState`.
+    #[inline(always)]
+    pub(crate) unsafe fn clone_bound_receiver_state_verified(
+        state: &std::cell::RefCell<Box<dyn std::any::Any>>,
+    ) -> Value {
+        // SAFETY: Caller guarantees `state` holds `BoundMethodState`.
+        unsafe {
+            pyrust_builtins::bound_method::with_bound_state_unchecked(state, |bound| {
+                bound.receiver.clone()
             })
         }
     }

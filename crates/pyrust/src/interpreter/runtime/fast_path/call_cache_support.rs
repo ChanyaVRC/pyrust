@@ -852,62 +852,123 @@ impl Interpreter {
         // borrows of `state_ref` end before any `&mut self` call that may run
         // Python code.
         let state_ref = unsafe { &*state_ptr };
-        // Ultra-lean zero-Drop hot path for typed bound builtin methods
-        // (`list.append`, `dict.get`, `set.add`, `deque.{append,popleft}`,
-        // `xs.__len__`, `str.*`): copy the 8-byte `DirectBoundMethod` out of a
-        // short cache borrow, drop the borrow, and run the flat switch with
-        // zero `<dyn Any>::type_id()` calls (#4162).
-        let hot_handle: Option<crate::interpreter::DirectBoundMethod> = {
+        // Single `code.call_builtin_cache.borrow()` probe returning a `Copy`
+        // (zero-`Drop`) hit enum (#4162, #4200): typed bound builtin methods
+        // (`list.append`, `dict.get`, `set.add`, `deque.*`, `__len__`, `str.*`)
+        // stay zero-`Drop` and compact inline, while bound native-class methods
+        // (`sio.readline`, `bio.readline`, `pat.search`, `m.span`) validate
+        // once with zero `receiver` clone and zero second cache borrow.
+        #[derive(Clone, Copy)]
+        enum BoundCacheHit {
+            Direct(crate::interpreter::DirectBoundMethod),
+            Native {
+                registration: &'static crate::builtin_registry::BuiltinReg,
+                fast_method: Option<crate::interpreter::builtin_methods::DirectNativeMethodFastFn>,
+                publishes_vm_line: bool,
+            },
+            GenSend,
+            GenericFallback,
+            Miss,
+        }
+        let hit = {
             let cache = code.call_builtin_cache.borrow();
             match cache.get(call_site_pc) {
                 Some(CallBuiltinCacheEntry::BoundMethod(entry))
-                    if entry.native.is_none()
-                        && !entry.handle.is_gen_send()
-                        && (entry.state_ptr.as_ptr() == state_ptr
-                            || entry
-                                .handle
-                                .matches_bound_method_value(&regs[func_reg as usize], None)) =>
+                    if entry.state_ptr.as_ptr() == state_ptr
+                        || entry.handle.matches_bound_method_value(
+                            &regs[func_reg as usize],
+                            entry.native.as_deref(),
+                        ) =>
                 {
-                    Some(entry.handle)
+                    match &entry.native {
+                        None => {
+                            if !entry.handle.is_gen_send() {
+                                BoundCacheHit::Direct(entry.handle)
+                            } else if argc == 1 {
+                                BoundCacheHit::GenSend
+                            } else {
+                                BoundCacheHit::GenericFallback
+                            }
+                        }
+                        Some(route) => {
+                            // SAFETY: `entry.state_ptr == state_ptr` or
+                            // `matches_bound_method_value` proved `state_ref`
+                            // holds `BoundMethodState`.
+                            match unsafe { route.validate_no_clone_from_verified_state(state_ref) }
+                            {
+                                Some(Some((registration, fast_method, publishes_vm_line))) => {
+                                    BoundCacheHit::Native {
+                                        registration,
+                                        fast_method,
+                                        publishes_vm_line,
+                                    }
+                                }
+                                Some(None) => BoundCacheHit::GenericFallback,
+                                None => BoundCacheHit::Miss,
+                            }
+                        }
+                    }
                 }
-                _ => None,
+                _ => BoundCacheHit::Miss,
             }
         };
-        if let Some(handle) = hot_handle {
-            let args_base = (func_reg + 1) as usize;
-            let args_end = args_base + usize::from(argc);
-            // SAFETY: `entry.state_ptr == state_ptr` (live `Weak` installed
-            // after `DirectBoundMethod::resolve`) or `matches_bound_method_value`
-            // (`is_bound_method_ops(ops)`) proved `state_ref` holds
-            // `BoundMethodState`.
-            if let Some(result) = unsafe {
-                Self::try_call_direct_bound_method_fast_state_verified(
+        match hit {
+            BoundCacheHit::Direct(handle) => {
+                let args_base = (func_reg + 1) as usize;
+                let args_end = args_base + usize::from(argc);
+                // SAFETY: `entry.state_ptr == state_ptr` (live `Weak` installed
+                // after `DirectBoundMethod::resolve`) or `matches_bound_method_value`
+                // (`is_bound_method_ops(ops)`) proved `state_ref` holds
+                // `BoundMethodState`.
+                if let Some(result) = unsafe {
+                    Self::try_call_direct_bound_method_fast_state_verified(
+                        handle,
+                        state_ref,
+                        &(**regs)[args_base..args_end],
+                    )
+                }? {
+                    return Ok(BoundObjectCallOutcome::Done(result));
+                }
+                self.exec_bound_builtin_method_slow_from_regs(
+                    regs,
+                    num_locals,
+                    func_reg,
+                    argc,
                     handle,
-                    state_ref,
-                    &(**regs)[args_base..args_end],
+                    code,
+                    call_site_pc,
                 )
-            }? {
-                return Ok(BoundObjectCallOutcome::Done(result));
             }
-            return self.exec_bound_builtin_method_slow_from_regs(
+            BoundCacheHit::Native {
+                registration,
+                fast_method,
+                publishes_vm_line,
+            } => self.exec_bound_native_validated_hit(
                 regs,
                 num_locals,
                 func_reg,
                 argc,
-                handle,
+                state_ptr,
+                registration,
+                fast_method,
+                publishes_vm_line,
                 code,
                 call_site_pc,
-            );
+            ),
+            BoundCacheHit::GenSend => Ok(BoundObjectCallOutcome::GenSend),
+            BoundCacheHit::GenericFallback => {
+                let result = self.exec_bound_object_generic_fallback(
+                    regs,
+                    num_locals,
+                    func_reg,
+                    argc,
+                    code,
+                    call_site_pc,
+                )?;
+                Ok(BoundObjectCallOutcome::Done(result))
+            }
+            BoundCacheHit::Miss => Ok(BoundObjectCallOutcome::Miss),
         }
-        self.try_exec_bound_object_call_other(
-            regs,
-            num_locals,
-            func_reg,
-            argc,
-            state_ptr,
-            code,
-            call_site_pc,
-        )
     }
 
     #[cold]
@@ -930,147 +991,57 @@ impl Interpreter {
         Ok(BoundObjectCallOutcome::Done(result))
     }
 
-    /// Out-of-line handler for bound native-class methods (`sio.readline`,
-    /// `pat.search`, `m.span`), bound plain-generator `.send`, and cache misses
-    /// so `try_exec_bound_object_call`'s hot path stays zero-`Drop` and compact.
+    /// Out-of-line direct dispatch for a validated bound native-class method
+    /// (`rl = sio.readline; rl()`, `sp = m.span; sp()`, `ap = arr.append; ap(x)`,
+    /// #4141, #4200).
+    ///
+    /// When a register-window `fast_method` is installed and `!publishes_vm_line`,
+    /// invokes `fast_fn(self, &bound.receiver, args_slice)` directly under a
+    /// shared `BoundMethodState` borrow with zero `receiver` clone and zero
+    /// `call_site_lines` push/pop. Otherwise clones `receiver` once, drops the
+    /// state borrow, and dispatches through `reg.fast`, stack-staged 0-arg
+    /// `[ExpandedCallArg; 1]`, or `exec_bound_native_method_with_args`.
     #[inline(never)]
     #[allow(clippy::too_many_arguments)]
-    fn try_exec_bound_object_call_other(
+    fn exec_bound_native_validated_hit(
         &mut self,
         regs: &RegSlice,
         num_locals: crate::bytecode::Reg,
         func_reg: crate::bytecode::Reg,
         argc: u8,
         state_ptr: *const std::cell::RefCell<Box<dyn std::any::Any>>,
-        code: &crate::bytecode::FnCode,
-        call_site_pc: usize,
-    ) -> Result<BoundObjectCallOutcome> {
-        // SAFETY: `regs[func_reg]` holds the live `Rc<BuiltinState>` for
-        // `state_ptr` and is immutable for the duration of this borrow.
-        let state_ref = unsafe { &*state_ptr };
-        type BoundNativeFastFn = fn(&mut Interpreter, &Value, &[Value]) -> Result<Option<Value>>;
-        enum ColdMatched {
-            GenSend,
-            NativeDispatch {
-                registration: &'static crate::builtin_registry::BuiltinReg,
-                fast_method: Option<BoundNativeFastFn>,
-                receiver: Value,
-                publishes_vm_line: bool,
-            },
-            GenericFallback,
-            Miss,
-        }
-        let matched = {
-            let cache = code.call_builtin_cache.borrow();
-            match cache.get(call_site_pc) {
-                Some(CallBuiltinCacheEntry::BoundMethod(entry))
-                    if entry.state_ptr.as_ptr() == state_ptr
-                        || entry.handle.matches_bound_method_value(
-                            &regs[func_reg as usize],
-                            entry.native.as_deref(),
-                        ) =>
-                {
-                    match &entry.native {
-                        None => {
-                            if entry.handle.is_gen_send() && argc == 1 {
-                                ColdMatched::GenSend
-                            } else {
-                                ColdMatched::GenericFallback
-                            }
-                        }
-                        Some(route) => {
-                            // SAFETY: `state_ref` was just proved to hold `BoundMethodState`.
-                            match unsafe { route.validate_from_verified_state(state_ref) } {
-                                Some(Some((
-                                    registration,
-                                    fast_method,
-                                    receiver,
-                                    publishes_vm_line,
-                                ))) => ColdMatched::NativeDispatch {
-                                    registration,
-                                    fast_method,
-                                    receiver,
-                                    publishes_vm_line,
-                                },
-                                Some(None) => ColdMatched::GenericFallback,
-                                None => ColdMatched::Miss,
-                            }
-                        }
-                    }
-                }
-                _ => ColdMatched::Miss,
-            }
-        };
-        match matched {
-            ColdMatched::GenSend => Ok(BoundObjectCallOutcome::GenSend),
-            ColdMatched::NativeDispatch {
-                registration,
-                fast_method,
-                receiver,
-                publishes_vm_line,
-            } => {
-                if let Some(fast_fn) = fast_method
-                    && !publishes_vm_line
-                {
-                    let args_slice = if argc == 0 {
-                        &[]
-                    } else {
-                        let base = (func_reg + 1) as usize;
-                        &(**regs)[base..base + usize::from(argc)]
-                    };
-                    if !args_slice.iter().any(Value::is_unset)
-                        && let Some(result) = fast_fn(self, &receiver, args_slice)?
-                    {
-                        return Ok(BoundObjectCallOutcome::Done(result));
-                    }
-                }
-                self.exec_bound_native_method_hit(
-                    regs,
-                    num_locals,
-                    func_reg,
-                    argc,
-                    registration,
-                    receiver,
-                    publishes_vm_line,
-                    code,
-                    call_site_pc,
-                )
-            }
-            ColdMatched::GenericFallback => {
-                let result = self.exec_bound_object_generic_fallback(
-                    regs,
-                    num_locals,
-                    func_reg,
-                    argc,
-                    code,
-                    call_site_pc,
-                )?;
-                Ok(BoundObjectCallOutcome::Done(result))
-            }
-            ColdMatched::Miss => Ok(BoundObjectCallOutcome::Miss),
-        }
-    }
-
-    /// Out-of-line direct dispatch for a validated bound native method
-    /// (`rl = sio.readline; rl()`, `ap = arr.append; ap(x)`, #4141).
-    ///
-    /// Fast-paths 0-arg calls (`[ExpandedCallArg; 1]`) and stages 1..=3
-    /// positional arguments on the stack (`[ExpandedCallArg; 4]`) without
-    /// touching `self.call_arg_buf` or `self.cold.invoke_arg_buf`.
-    #[inline(never)]
-    #[allow(clippy::too_many_arguments)]
-    fn exec_bound_native_method_hit(
-        &mut self,
-        regs: &RegSlice,
-        num_locals: crate::bytecode::Reg,
-        func_reg: crate::bytecode::Reg,
-        argc: u8,
         reg: &'static crate::builtin_registry::BuiltinReg,
-        receiver: Value,
+        fast_method: Option<crate::interpreter::builtin_methods::DirectNativeMethodFastFn>,
         publishes_vm_line: bool,
         code: &crate::bytecode::FnCode,
         call_site_pc: usize,
     ) -> Result<BoundObjectCallOutcome> {
+        // SAFETY: Caller verified `state_ptr` points to live `BoundMethodState`
+        // kept alive by `regs[func_reg]`.
+        let state_ref = unsafe { &*state_ptr };
+        if let Some(fast_fn) = fast_method
+            && !publishes_vm_line
+        {
+            let args_slice = if argc == 0 {
+                &[]
+            } else {
+                let base = (func_reg + 1) as usize;
+                &(**regs)[base..base + usize::from(argc)]
+            };
+            if !args_slice.iter().any(Value::is_unset) {
+                // SAFETY: `state_ref` holds `BoundMethodState`; `fast_fn` obeys
+                // the non-reentrant register-window contract (no Python
+                // callbacks while the shared `state_ref` borrow is held).
+                if let Some(result) = unsafe {
+                    self.call_bound_native_fast_state_verified(fast_fn, state_ref, args_slice)
+                }? {
+                    return Ok(BoundObjectCallOutcome::Done(result));
+                }
+            }
+        }
+        // SAFETY: `state_ref` holds `BoundMethodState`. Release the borrow
+        // before running generic native dispatch that may re-enter Python.
+        let receiver = unsafe { Self::clone_bound_receiver_state_verified(state_ref) };
         if let Some(fast) = reg.fast {
             return self.exec_bound_native_fast_from_regs(
                 regs,
