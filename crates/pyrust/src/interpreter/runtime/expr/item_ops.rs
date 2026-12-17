@@ -171,11 +171,16 @@ impl Interpreter {
     }
 
     /// Execute an rvalue slice read `obj[lo:hi:step]` (the `GetSlice` opcode,
-    /// CPython BINARY_SLICE analogue).  Reads the three contiguous bound
-    /// registers (`base`, `base+1`, `base+2`) and slices `obj` directly via
-    /// `eval_slice`, which only materialises a real `slice` object for the
-    /// PyInstance `__getitem__` / BuiltinObject paths — built-in sequences skip
-    /// the per-access `slice`-object allocation entirely (#1964).
+    /// CPython BINARY_SLICE analogue).  Borrows `obj` and the three contiguous
+    /// bound registers (`base`, `base+1`, `base+2`) without cloning on the
+    /// common exact-sequence (`list`/`tuple`/ASCII `str`/`bytes`) +
+    /// `None|inline int|bool` fast path, falling back to owned `Value` clones
+    /// and `eval_index`/`eval_slice` for `dict`, non-ASCII `str`, `range`,
+    /// `BigInt`, `__index__`, `PyInstance`, and `BuiltinObject` targets.
+    ///
+    /// Marked `#[inline(never)]` so `run_bytecode_inner_impl` frame size stays
+    /// flat.
+    #[inline(never)]
     pub(crate) fn exec_get_slice(
         &mut self,
         regs: &RegSlice,
@@ -183,24 +188,95 @@ impl Interpreter {
         obj: crate::bytecode::Reg,
         base: crate::bytecode::Reg,
     ) -> Result<Value> {
-        let start = vm_read(regs, base, num_locals)?;
-        let stop = vm_read(regs, base + 1, num_locals)?;
-        let step = vm_read(regs, base + 2, num_locals)?;
-        let lo = if start.is_none() { None } else { Some(start) };
-        let hi = if stop.is_none() { None } else { Some(stop) };
-        let st = if step.is_none() { None } else { Some(step) };
-        // Tuple payloads are reference counted, so this clone is O(1). Keeping
-        // an owned Value also ensures that any user `__index__` callback invoked
-        // while resolving a bound may reassign the source register without
-        // invalidating a borrow into that register.
-        let obj_val = vm_read(regs, obj, num_locals)?;
+        let obj_ref = &regs[obj as usize];
+        let start_ref = &regs[base as usize];
+        let stop_ref = &regs[(base + 1) as usize];
+        let step_ref = &regs[(base + 2) as usize];
+        // Preserve exact left-to-right UnboundLocalError / NameError reporting
+        // (`obj`, `start`, `stop`, `step`) without cloning live registers.
+        if obj_ref.is_unset() || start_ref.is_unset() || stop_ref.is_unset() || step_ref.is_unset()
+        {
+            if obj_ref.is_unset() {
+                return Err(vm_read(regs, obj, num_locals).unwrap_err());
+            }
+            if start_ref.is_unset() {
+                return Err(vm_read(regs, base, num_locals).unwrap_err());
+            }
+            if stop_ref.is_unset() {
+                return Err(vm_read(regs, base + 1, num_locals).unwrap_err());
+            }
+            return Err(vm_read(regs, base + 2, num_locals).unwrap_err());
+        }
+
+        if let (Some(lo), Some(hi), Some(st)) = (
+            try_slice_bound_inline(start_ref),
+            try_slice_bound_inline(stop_ref),
+            try_slice_bound_inline(step_ref),
+        ) {
+            if obj_ref.is_list() {
+                let items = obj_ref.as_list().expect("checked is_list");
+                return fast_slice_list(&items, lo, hi, st);
+            }
+            if let Some(items) = obj_ref.as_tuple() {
+                return fast_slice_tuple(obj_ref, items, lo, hi, st);
+            }
+            if obj_ref.is_str() {
+                if obj_ref.str_is_ascii() {
+                    let text = obj_ref.as_str().expect("checked is_str");
+                    return fast_slice_ascii_str(obj_ref, text, lo, hi, st);
+                }
+            } else if !obj_ref.is_dict()
+                && !obj_ref.is_set()
+                && let ValueKind::Bytes(bytes) = obj_ref.kind()
+            {
+                return fast_slice_bytes(obj_ref, bytes.as_slice(), lo, hi, st);
+            }
+        }
+
+        self.exec_get_slice_slow(regs, obj, base)
+    }
+
+    /// Cold fallback for `exec_get_slice` when the target or any bound needs
+    /// full protocol dispatch (`dict`, non-ASCII `str`, `range`/`BigRange`,
+    /// `BigInt`, `__index__`, `PyInstance`, `BuiltinObject`, or type errors).
+    ///
+    /// Keeping an owned `Value` for `obj` ensures any user `__index__` callback
+    /// invoked while resolving a bound may reassign the source register without
+    /// invalidating a borrow into that register (#2114).
+    #[cold]
+    #[inline(never)]
+    fn exec_get_slice_slow(
+        &mut self,
+        regs: &RegSlice,
+        obj: crate::bytecode::Reg,
+        base: crate::bytecode::Reg,
+    ) -> Result<Value> {
+        let start_ref = &regs[base as usize];
+        let stop_ref = &regs[(base + 1) as usize];
+        let step_ref = &regs[(base + 2) as usize];
+        let lo = if start_ref.is_none() {
+            None
+        } else {
+            Some(start_ref.clone())
+        };
+        let hi = if stop_ref.is_none() {
+            None
+        } else {
+            Some(stop_ref.clone())
+        };
+        let st = if step_ref.is_none() {
+            None
+        } else {
+            Some(step_ref.clone())
+        };
+        let obj_val = regs[obj as usize].clone();
         // Mapping targets (dict) treat slice notation as a *key lookup*, not a
         // slice: `d[1:2]` builds the slice object and looks it up as a key
         // (KeyError if absent), matching CPython and the prior BuildSlice +
         // GetItem path.  Build a real slice object and dispatch through
         // eval_index so the dict lookup runs.  eval_slice handles every other
         // target (built-in sequences, range, BuiltinObject, PyInstance).
-        if matches!(obj_val.kind(), ValueKind::Dict(_)) {
+        if obj_val.is_dict() {
             let slice_val = make_slice_value(lo, hi, st);
             return self.eval_index(&obj_val, slice_val);
         }
@@ -243,6 +319,7 @@ impl Interpreter {
     /// Extracted from the `SetItem` VM dispatch arm so that changes to
     /// subscript-assignment semantics (__setitem__, slice assignment, etc.)
     /// only require touching this method rather than vm.rs.
+    #[inline(never)]
     pub(crate) fn exec_set_item(
         &mut self,
         regs: &mut RegSlice,
@@ -251,12 +328,20 @@ impl Interpreter {
         idx: crate::bytecode::Reg,
         val: crate::bytecode::Reg,
     ) -> Result<()> {
-        self.exec_set_item_inner(None, regs, num_locals, obj, idx, val)
+        if let Some(res) = exec_set_item_fast(regs, obj, idx, val) {
+            return res;
+        }
+        self.exec_set_item_slow(None, regs, num_locals, obj, idx, val)
     }
 
     /// Site-aware `Insn::SetItem` entry used by the VM dispatch loop so
     /// unoverridden `collections.defaultdict` writes can hit their per-site
     /// cache (#3633).
+    ///
+    /// Marked `#[inline(never)]` so `run_bytecode_inner_impl` frame size stays
+    /// flat while exact `list[int] = v` and `dict[pure_key] = v` complete in
+    /// one out-of-line hop with zero cold-path register spills.
+    #[inline(never)]
     #[allow(clippy::too_many_arguments)]
     pub(crate) fn exec_set_item_site(
         &mut self,
@@ -268,11 +353,15 @@ impl Interpreter {
         idx: crate::bytecode::Reg,
         val: crate::bytecode::Reg,
     ) -> Result<()> {
-        self.exec_set_item_inner(Some((code, site_pc)), regs, num_locals, obj, idx, val)
+        if let Some(res) = exec_set_item_fast(regs, obj, idx, val) {
+            return res;
+        }
+        self.exec_set_item_slow(Some((code, site_pc)), regs, num_locals, obj, idx, val)
     }
 
-    #[inline(always)]
-    fn exec_set_item_inner(
+    #[cold]
+    #[inline(never)]
+    fn exec_set_item_slow(
         &mut self,
         site: Option<(&crate::bytecode::FnCode, usize)>,
         regs: &mut RegSlice,
@@ -281,33 +370,11 @@ impl Interpreter {
         idx: crate::bytecode::Reg,
         val: crate::bytecode::Reg,
     ) -> Result<()> {
-        let int_key = regs[idx as usize].as_int();
-        if let Some(raw_i) = int_key
-            && let Some(len) = regs[obj as usize].list_len()
-        {
-            let j = if raw_i < 0 { raw_i + len as i64 } else { raw_i };
-            if j >= 0 && (j as usize) < len {
-                let v = regs[val as usize].clone();
-                regs[obj as usize].list_with_mut(|items| {
-                    items[j as usize] = v;
-                });
-            } else {
-                return Err(pyrust_core::index_err!(
-                    "list assignment index out of range"
-                ));
-            }
-            return Ok(());
-        }
-        // Exact dict with a key whose store cannot run Python code (#3722):
-        // one borrow, no register clones.  Tested after the list store so
-        // `list[i] = v` pays nothing for it.
-        if try_exact_dict_set_item(
-            &regs[obj as usize],
-            &regs[idx as usize],
-            &regs[val as usize],
-        ) {
-            return Ok(());
-        }
+        let int_key = if regs[idx as usize].is_unset() {
+            None
+        } else {
+            regs[idx as usize].as_int()
+        };
         if let Some(raw_i) = int_key {
             // Fast path for `dict[int] = val` (#2924): skips `value_to_pykey`,
             // `ValueKind` dispatch, and cloning the dict `Rc` when no object
@@ -697,4 +764,300 @@ impl Interpreter {
         };
         Err(pyrust_core::type_err!(msg))
     }
+}
+
+/// Extract an inline slice bound (`None`, inline `i48` `int`, or `bool`) with
+/// zero clones and zero heap dereferences.  Returns `None` for any bound that
+/// requires full protocol resolution (`BigInt`, `PyInt64`, `__index__`, or
+/// invalid type).
+#[inline(always)]
+fn try_slice_bound_inline(v: &Value) -> Option<Option<i64>> {
+    if v.is_none() {
+        Some(None)
+    } else if let Some(i) = v.as_inline_int() {
+        Some(Some(i))
+    } else if v.is_bool() {
+        Some(Some(if v.as_bool() { 1 } else { 0 }))
+    } else {
+        None
+    }
+}
+
+/// Resolve `slice.indices(len)` for inline `i48`/`bool`/`None` bounds.
+#[inline(always)]
+fn resolve_slice_bounds_inline(
+    len: i64,
+    lo: Option<i64>,
+    hi: Option<i64>,
+    st: Option<i64>,
+) -> Result<(i64, i64, i64)> {
+    let step = match st {
+        None => 1,
+        Some(0) => return Err(pyrust_core::value_err!("slice step cannot be zero")),
+        Some(s) => s,
+    };
+    if step > 0 {
+        let start = match lo {
+            None => 0,
+            Some(i) if i < 0 => (i + len).max(0),
+            Some(i) => i.min(len),
+        };
+        let end = match hi {
+            None => len,
+            Some(i) if i < 0 => (i + len).max(0),
+            Some(i) => i.min(len),
+        };
+        Ok((start, end, step))
+    } else {
+        let max_idx = len - 1;
+        let start = match lo {
+            None => max_idx,
+            Some(i) if i < 0 => (i + len).max(-1),
+            Some(i) => i.min(max_idx),
+        };
+        let end = match hi {
+            None => -1,
+            Some(i) if i < 0 => (i + len).max(-1),
+            Some(i) => i.min(max_idx),
+        };
+        Ok((start, end, step))
+    }
+}
+
+/// Element count for a non-unit stepped slice whose bounds were produced by
+/// [`resolve_slice_bounds_inline`] (so `step != 0` and fits inline `i48`).
+#[inline(always)]
+fn slice_step_count(start: i64, end: i64, step: i64) -> usize {
+    if step > 0 {
+        if end > start {
+            (((end - start) as u64 - 1) / (step as u64) + 1) as usize
+        } else {
+            0
+        }
+    } else if start > end {
+        (((start - end) as u64 - 1) / ((-step) as u64) + 1) as usize
+    } else {
+        0
+    }
+}
+
+#[inline]
+fn fast_slice_list(
+    items: &[Value],
+    lo: Option<i64>,
+    hi: Option<i64>,
+    st: Option<i64>,
+) -> Result<Value> {
+    let len = items.len() as i64;
+    let (start, end, step) = resolve_slice_bounds_inline(len, lo, hi, st)?;
+    if step == 1 {
+        let s = start as usize;
+        let e = end.max(start) as usize;
+        let slice = &items[s..e];
+        return Ok(Value::list_build_with(slice.len(), |out| {
+            out.extend_from_slice(slice);
+        }));
+    }
+    let count = slice_step_count(start, end, step);
+    Ok(Value::list_build_with(count, |out| {
+        let mut i = start;
+        for k in 0..count {
+            out.push(items[i as usize].clone());
+            if k + 1 != count {
+                i += step;
+            }
+        }
+    }))
+}
+
+#[inline]
+fn fast_slice_tuple(
+    target: &Value,
+    items: &[Value],
+    lo: Option<i64>,
+    hi: Option<i64>,
+    st: Option<i64>,
+) -> Result<Value> {
+    let len = items.len() as i64;
+    let (start, end, step) = resolve_slice_bounds_inline(len, lo, hi, st)?;
+    if step == 1 {
+        if start == 0 && end == len {
+            return Ok(target.clone());
+        }
+        let s = start as usize;
+        let e = end.max(start) as usize;
+        return Ok(Value::tuple_from_slice(&items[s..e]));
+    }
+    let count = slice_step_count(start, end, step);
+    match count {
+        0 => Ok(Value::empty_tuple()),
+        1 => Ok(Value::tuple_from_slice(std::slice::from_ref(
+            &items[start as usize],
+        ))),
+        2 => Ok(Value::tuple_pair(
+            items[start as usize].clone(),
+            items[(start + step) as usize].clone(),
+        )),
+        3 => Ok(Value::tuple_triple(
+            items[start as usize].clone(),
+            items[(start + step) as usize].clone(),
+            items[(start + step + step) as usize].clone(),
+        )),
+        _ => {
+            let mut out = Vec::with_capacity(count);
+            let mut i = start;
+            for k in 0..count {
+                out.push(items[i as usize].clone());
+                if k + 1 != count {
+                    i += step;
+                }
+            }
+            Ok(Value::tuple(out))
+        }
+    }
+}
+
+#[inline]
+fn fast_slice_ascii_str(
+    target: &Value,
+    text: &str,
+    lo: Option<i64>,
+    hi: Option<i64>,
+    st: Option<i64>,
+) -> Result<Value> {
+    let len = text.len() as i64;
+    let (start, end, step) = resolve_slice_bounds_inline(len, lo, hi, st)?;
+    if step == 1 {
+        if start == 0 && end == len {
+            return Ok(target.clone());
+        }
+        let s = start as usize;
+        let e = end.max(start) as usize;
+        if s >= e {
+            return Ok(Value::empty_str());
+        }
+        return Ok(target.string_slice(s, e));
+    }
+    let count = slice_step_count(start, end, step);
+    if count == 0 {
+        return Ok(Value::empty_str());
+    }
+    let bytes = text.as_bytes();
+    if count <= u32::MAX as usize {
+        // SAFETY: caller verified `target.str_is_ascii()`, so every byte in
+        // `bytes` is ASCII (`< 0x80`), every slot in `buf` is initialized, and
+        // the resulting buffer is valid ASCII UTF-8.
+        return Ok(unsafe {
+            Value::string_from_fill(count, |buf| {
+                let mut i = start;
+                for (k, dst) in buf.iter_mut().enumerate() {
+                    *dst = bytes[i as usize];
+                    if k + 1 != count {
+                        i += step;
+                    }
+                }
+                Some(true)
+            })
+        });
+    }
+    let mut out = String::with_capacity(count);
+    let mut i = start;
+    for k in 0..count {
+        out.push(bytes[i as usize] as char);
+        if k + 1 != count {
+            i += step;
+        }
+    }
+    Ok(Value::string(out))
+}
+
+#[inline]
+fn fast_slice_bytes(
+    target: &Value,
+    bytes: &[u8],
+    lo: Option<i64>,
+    hi: Option<i64>,
+    st: Option<i64>,
+) -> Result<Value> {
+    let len = bytes.len() as i64;
+    let (start, end, step) = resolve_slice_bounds_inline(len, lo, hi, st)?;
+    if step == 1 {
+        if start == 0 && end == len {
+            return Ok(target.clone());
+        }
+        let s = start as usize;
+        let e = end.max(start) as usize;
+        return Ok(Value::bytes_from_slice(&bytes[s..e]));
+    }
+    let count = slice_step_count(start, end, step);
+    if count == 0 {
+        return Ok(Value::bytes_empty());
+    }
+    if count == 1 {
+        return Ok(Value::bytes_single(bytes[start as usize]));
+    }
+    if count <= 32 {
+        let mut buf = [0u8; 32];
+        let mut i = start;
+        for (k, dst) in buf[..count].iter_mut().enumerate() {
+            *dst = bytes[i as usize];
+            if k + 1 != count {
+                i += step;
+            }
+        }
+        return Ok(Value::bytes_from_slice(&buf[..count]));
+    }
+    let mut out = Vec::with_capacity(count);
+    let mut i = start;
+    for k in 0..count {
+        out.push(bytes[i as usize]);
+        if k + 1 != count {
+            i += step;
+        }
+    }
+    Ok(Value::bytes(out))
+}
+
+/// Fast-path `obj[idx] = val` for exact `list[inline_int] = val` and exact
+/// `dict[pure_key] = val` with zero extra out-of-line call hops.
+#[inline(always)]
+fn exec_set_item_fast(
+    regs: &mut RegSlice,
+    obj: crate::bytecode::Reg,
+    idx: crate::bytecode::Reg,
+    val: crate::bytecode::Reg,
+) -> Option<Result<()>> {
+    if regs[obj as usize].is_list() {
+        let idx_ref = &regs[idx as usize];
+        let val_ref = &regs[val as usize];
+        if !idx_ref.is_unset()
+            && !val_ref.is_unset()
+            && let Some(raw_i) = idx_ref.as_inline_int()
+        {
+            let v = val_ref.clone();
+            let replaced = regs[obj as usize].list_with_mut(|items| {
+                let len = items.len() as i64;
+                let j = if raw_i < 0 { raw_i + len } else { raw_i };
+                if j >= 0 && (j as usize) < items.len() {
+                    Ok(std::mem::replace(&mut items[j as usize], v))
+                } else {
+                    Err(pyrust_core::index_err!(
+                        "list assignment index out of range"
+                    ))
+                }
+            });
+            if let Some(res) = replaced {
+                return Some(res.map(|_old| ()));
+            }
+        }
+        return None;
+    }
+    if try_exact_dict_set_item(
+        &regs[obj as usize],
+        &regs[idx as usize],
+        &regs[val as usize],
+    ) {
+        return Some(Ok(()));
+    }
+    None
 }
