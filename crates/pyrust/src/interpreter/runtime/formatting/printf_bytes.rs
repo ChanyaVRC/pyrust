@@ -351,7 +351,7 @@ impl Interpreter {
                 if is_mapping {
                     match args.kind() {
                         ValueKind::Dict(d) => {
-                            let k = PyKey::Bytes(Rc::new(key.to_vec()));
+                            let k = PyKey::bytes_from(key);
                             match d.get(&k) {
                                 Some(v) => v.clone(),
                                 None => {

@@ -254,9 +254,9 @@ impl<'a> FromValue<'a> for PyBytes {
     const PY_TYPE_NAME: &'static str = "bytes";
 
     fn try_from_value(value: &'a Value, fn_name: &str, arg_name: &str) -> Result<Self> {
-        match value.kind() {
-            ValueKind::Bytes(rc) => Ok(PyBytes(Rc::clone(rc))),
-            _ => Err(must_be_error(fn_name, arg_name, "bytes", value)),
+        match value.as_bytes_rc() {
+            Some(rc) => Ok(PyBytes(rc)),
+            None => Err(must_be_error(fn_name, arg_name, "bytes", value)),
         }
     }
 

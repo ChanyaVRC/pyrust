@@ -239,6 +239,58 @@ impl PySet {
         (index, inserted)
     }
 
+    /// Insert a key already proven to be scalar/plain (neither `Object`,
+    /// `Tuple`, nor `FrozenSet`) when no Python-hash side index is active
+    /// (#4206). Bypasses `may_be_dynamic_key` and `python_hash_index` checks
+    /// on the hot `s.add(...)` path.
+    #[inline(always)]
+    pub(crate) fn insert_plain_unchecked(&mut self, key: PyKey) -> bool {
+        debug_assert!(!may_be_dynamic_key(&key));
+        debug_assert!(self.python_hash_index.get().is_none());
+        let inserted = self.entries.insert(key);
+        if inserted && let Some(journal) = self.python_hash_mutation_journal.as_mut() {
+            journal.record_inserted();
+        }
+        inserted
+    }
+
+    /// Populate this empty (fresh or `POOL_SET`-recycled) [`PySet`] from the
+    /// leading contiguous run of pure primitive values (`int`, `str`, `bool`,
+    /// `None`) without per-element dynamic-key, side-index, or mutation-journal
+    /// checks (#4206).
+    ///
+    /// Preserves CPython 3.12's `SET_PROBE_MINSIZE` initial probe-table model
+    /// for non-dict/non-set iterables while reusing any parked `IndexSet`
+    /// capacity. Returns `Some(idx)` at the first non-primitive element so the
+    /// caller can release source borrows before running Python `__hash__`/`__eq__`.
+    #[inline]
+    pub fn fill_primitive_prefix(&mut self, items: &[Value]) -> Option<usize> {
+        debug_assert!(self.entries.is_empty());
+        debug_assert!(self.python_hash_mutation_journal.is_none());
+        debug_assert!(self.python_hash_index.get().is_none());
+        if items.is_empty() {
+            return None;
+        }
+        if self.entries.capacity() < items.len() {
+            self.entries.reserve(items.len());
+        }
+        for (idx, item) in items.iter().enumerate() {
+            let key = if let Some(v) = item.as_inline_int() {
+                PyKey::Int(v)
+            } else if item.is_str() {
+                PyKey::Str(item.clone())
+            } else if item.is_bool() {
+                PyKey::Bool(item.as_bool())
+            } else if item.is_none() {
+                PyKey::None
+            } else {
+                return Some(idx);
+            };
+            self.entries.insert(key);
+        }
+        None
+    }
+
     /// Key-kind accounting for an aggregate/Object insertion or an active
     /// side index. Kept out of line so the scalar insert path stays compact.
     #[cold]
@@ -479,6 +531,23 @@ impl PySet {
 
     pub fn clear(&mut self) {
         self.entries.clear();
+        self.python_hash_initial_table_size = SET_PROBE_MINSIZE;
+        self.python_hash_mutation_journal = None;
+        self.live_object_key_count = 0;
+        self.live_dynamic_key_count = 0;
+        self.python_hash_index = std::cell::OnceCell::new();
+    }
+
+    /// Clear all entries and reset metadata for `POOL_SET` reuse (#4206).
+    /// Retains `IndexSet` storage when `capacity() <= max_cap`; drops larger
+    /// tables so huge sets never pin memory in the thread-local pool.
+    pub(crate) fn reset_for_recycle(&mut self, max_cap: usize) {
+        if self.entries.capacity() <= max_cap {
+            self.entries.clear();
+        } else {
+            let old = std::mem::replace(&mut self.entries, IndexSet::with_hasher(PyKeyHasher));
+            drop(old);
+        }
         self.python_hash_initial_table_size = SET_PROBE_MINSIZE;
         self.python_hash_mutation_journal = None;
         self.live_object_key_count = 0;

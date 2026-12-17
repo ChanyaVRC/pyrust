@@ -33,20 +33,8 @@ fn fill_pyset_primitive_prefix(items: &[Value]) -> (PySet, Option<usize>) {
         return (PySet::default(), None);
     }
     let mut set = PySet::with_capacity_and_hasher(items.len(), PyKeyHasher);
-    for (idx, item) in items.iter().enumerate() {
-        if let Some(v) = item.as_inline_int() {
-            set.insert(PyKey::Int(v));
-        } else if item.is_str() {
-            set.insert(PyKey::Str(item.clone()));
-        } else if item.is_bool() {
-            set.insert(PyKey::Bool(item.as_bool()));
-        } else if item.is_none() {
-            set.insert(PyKey::None);
-        } else {
-            return (set, Some(idx));
-        }
-    }
-    (set, None)
+    let resume_idx = set.fill_primitive_prefix(items);
+    (set, resume_idx)
 }
 
 /// Build a [`PySet`] from a borrowed slice (exact `tuple` or collected items).
@@ -137,6 +125,70 @@ fn build_pyset_from_iterable(
     build_pyset_from_slice(interp, &items)
 }
 
+/// Build a `set` [`Value`] directly from a borrowed slice, reusing a parked
+/// `SetInner` and its `IndexSet` capacity from `POOL_SET` (#4206).
+fn build_set_value_from_slice(
+    interp: &mut crate::interpreter::Interpreter,
+    items: &[Value],
+) -> Result<Value> {
+    let (set_val, resume_idx) = Value::set_build_with(|set| set.fill_primitive_prefix(items));
+    let Some(start) = resume_idx else {
+        return Ok(set_val);
+    };
+    for item in &items[start..] {
+        if let Some(key) = try_primitive_pykey(item)
+            && set_val.set_add_unless_crossing(key)?.is_none()
+        {
+            continue;
+        }
+        interp.set_insert_value(&set_val, item.clone())?;
+    }
+    Ok(set_val)
+}
+
+/// Build a `set` [`Value`] directly from an exact `list`, reusing `POOL_SET`
+/// capacity for the leading primitive prefix and dropping the list borrow
+/// cleanly before running any Python `__hash__`/`__eq__` (#4206).
+fn build_set_value_from_list(
+    interp: &mut crate::interpreter::Interpreter,
+    arg: &Value,
+) -> Result<Value> {
+    let (set_val, resume_idx) = arg
+        .list_with(|items| Value::set_build_with(|set| set.fill_primitive_prefix(items)))
+        .expect("caller verified exact list");
+    let Some(mut idx) = resume_idx else {
+        return Ok(set_val);
+    };
+    loop {
+        let Some(item) = arg.list_with(|items| items.get(idx).cloned()).flatten() else {
+            break;
+        };
+        idx += 1;
+        if let Some(key) = try_primitive_pykey(&item)
+            && set_val.set_add_unless_crossing(key)?.is_none()
+        {
+            continue;
+        }
+        interp.set_insert_value(&set_val, item)?;
+    }
+    Ok(set_val)
+}
+
+/// Build a `set` [`Value`] from an arbitrary iterable, routing exact `list` and
+/// `tuple` inputs through `POOL_SET` + bulk [`PySet::fill_primitive_prefix`].
+fn build_set_value_from_iterable(
+    interp: &mut crate::interpreter::Interpreter,
+    arg: &Value,
+) -> Result<Value> {
+    if arg.is_list() {
+        return build_set_value_from_list(interp, arg);
+    }
+    if let Some(items) = arg.as_tuple() {
+        return build_set_value_from_slice(interp, items);
+    }
+    Ok(Value::set(build_pyset_from_iterable(interp, arg)?))
+}
+
 pyrust_module! {
     /// CPython: set([iterable]) — set constructor.
     /// <https://docs.python.org/3/library/functions.html#func-set>
@@ -152,8 +204,8 @@ pyrust_module! {
         #[positional_only] #[default(OptionalArg::Omitted)] iterable: OptValueRef,
     ) -> Result<Value> {
         match iterable.as_value() {
-            None => Ok(Value::set(PySet::default())),
-            Some(arg) => Ok(Value::set(build_pyset_from_iterable(_interp, arg)?)),
+            None => Ok(Value::set_empty()),
+            Some(arg) => build_set_value_from_iterable(_interp, arg),
         }
     }
 

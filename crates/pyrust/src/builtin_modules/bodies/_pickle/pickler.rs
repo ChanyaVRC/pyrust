@@ -461,8 +461,7 @@ impl Dumper {
         if let Some(idx) = self.memo_has(obj) {
             return self.memo_get(idx);
         }
-        if let ValueKind::Bytes(data) = obj.kind() {
-            let data = Rc::clone(data);
+        if let Some(data) = obj.as_bytes_rc() {
             return self.save_bytes(interp, obj, &data);
         }
         if obj.is_str() {

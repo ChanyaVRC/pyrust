@@ -453,7 +453,7 @@ impl Interpreter {
         };
         let require_bytes = |key: &str, v: &Value| -> Result<Vec<u8>> {
             match v.kind() {
-                ValueKind::Bytes(b) => Ok((**b).clone()),
+                ValueKind::Bytes(b) => Ok(b.to_vec()),
                 _ => Err(PyError::named(
                     "TypeError",
                     format!(

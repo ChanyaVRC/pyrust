@@ -130,7 +130,7 @@ pub fn key_repr(key: &PyKey) -> String {
                 format!("({inner})")
             }
         }
-        PyKey::Bytes(b) => bytes_repr(b),
+        PyKey::Bytes(b) => bytes_repr(b.as_bytes().unwrap_or(&[])),
         PyKey::Complex(re, im) => complex_repr(*re, *im),
         PyKey::Object { value, .. } => value.repr_raw(),
     }

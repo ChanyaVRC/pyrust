@@ -66,7 +66,7 @@ fn str_hash_uses_the_widest_codepoint_width() {
 fn str_and_bytes_pykeys_share_the_keyed_hash() {
     assert_eq!(py_hash_pykey(&PyKey::str_from("abc")), py_hash_str("abc"));
     assert_eq!(
-        py_hash_pykey(&PyKey::Bytes(b"abc".to_vec().into())),
+        py_hash_pykey(&PyKey::bytes_from(b"abc")),
         py_hash_bytes(b"abc")
     );
 }

@@ -141,12 +141,12 @@ impl Interpreter {
         let info = self.lookup_text_codec(encoding, "codecs.decode()")?;
         let decoder = self.eval_index(&info, Value::int(1))?;
         let owner = Value::bytes(data.to_vec());
-        let view = match owner.kind() {
-            ValueKind::Bytes(rc) => {
-                pyrust_builtins::memoryview::from_bytes(rc.clone(), owner.clone())
-            }
-            _ => unreachable!("Value::bytes builds a bytes value"),
-        };
+        let view = pyrust_builtins::memoryview::from_bytes(
+            owner
+                .as_bytes_rc()
+                .expect("Value::bytes builds a bytes value"),
+            owner.clone(),
+        );
         let result = self.codec_call(decoder, view, errors)?;
         let decoded = codec_result_item(&result, "decoder must return a tuple (object,integer)")?;
         if matches!(decoded.kind(), ValueKind::Str(_))

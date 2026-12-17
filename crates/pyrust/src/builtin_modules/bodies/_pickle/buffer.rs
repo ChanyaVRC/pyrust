@@ -54,17 +54,17 @@ pub(crate) fn exporter_bytes(
     interp: &mut Interpreter,
     base: &Value,
 ) -> Result<std::rc::Rc<Vec<u8>>> {
-    if let ValueKind::Bytes(data) = base.kind() {
-        return Ok(std::rc::Rc::clone(data));
+    if let Some(data) = base.as_bytes_rc() {
+        return Ok(data);
     }
     if let Some(data) = pyrust_builtins::bytearray::as_bytearray_snapshot(base) {
         return Ok(std::rc::Rc::new(data));
     }
     let view = memoryview(interp, base)?;
     let data = call_method(interp, &view, "tobytes", &[])?;
-    match data.kind() {
-        ValueKind::Bytes(data) => Ok(std::rc::Rc::clone(data)),
-        _ => Err(type_error("memoryview.tobytes() did not return bytes")),
+    match data.as_bytes_rc() {
+        Some(data) => Ok(data),
+        None => Err(type_error("memoryview.tobytes() did not return bytes")),
     }
 }
 

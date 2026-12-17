@@ -52,7 +52,7 @@ pub(crate) fn key_to_value(key: PyKey) -> Value {
         PyKey::NotImplemented => Value::not_implemented(),
         PyKey::FrozenSet(key) => pyrust_builtins::frozenset::frozenset_key(key),
         PyKey::Tuple(items) => Value::tuple(items.into_iter().map(key_to_value).collect()),
-        PyKey::Bytes(rc) => Value::bytes((*rc).clone()),
+        PyKey::Bytes(b) => b,
         PyKey::Complex(re, im) => Value::complex(re, im),
         PyKey::Object { value, .. } => value,
     }

@@ -170,4 +170,38 @@ impl Value {
             None
         }
     }
+
+    /// Fast `bytes` slice extraction across both inline `Opaque::SmallBytes`
+    /// (`2..=31` B) and heap `Opaque::Bytes(Rc<Vec<u8>>)` (#4206).
+    #[inline]
+    pub fn as_bytes(&self) -> Option<&[u8]> {
+        debug_assert!(
+            !self.is_unset(),
+            "Value::as_bytes() called on an uninitialised register slot (Value::unset()). \
+             A CheckLocal instruction is missing for this read."
+        );
+        if top16(self.0) != TAG_OPAQUE {
+            return None;
+        }
+        match unsafe { &*self.opaque_ptr() } {
+            Opaque::SmallBytes { len, bytes } => Some(&bytes[..*len as usize]),
+            Opaque::Bytes(rc) => Some(rc.as_slice()),
+            _ => None,
+        }
+    }
+
+    /// Return an `Rc<Vec<u8>>` for an exact `bytes` value, sharing the existing
+    /// `Rc` for `>= 32`-byte heap buffers and materializing an `Rc<Vec<u8>>`
+    /// for inline `Opaque::SmallBytes` (`2..=31` B) (#4206).
+    #[inline]
+    pub fn as_bytes_rc(&self) -> Option<Rc<Vec<u8>>> {
+        if top16(self.0) != TAG_OPAQUE {
+            return None;
+        }
+        match unsafe { &*self.opaque_ptr() } {
+            Opaque::Bytes(rc) => Some(Rc::clone(rc)),
+            Opaque::SmallBytes { len, bytes } => Some(Rc::new(bytes[..*len as usize].to_vec())),
+            _ => None,
+        }
+    }
 }

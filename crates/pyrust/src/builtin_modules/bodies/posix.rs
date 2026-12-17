@@ -407,7 +407,7 @@ fn build_posix_environ_dict() -> Value {
     let mut dict = PyDict::default();
     for (k, v) in std::env::vars_os() {
         dict.insert(
-            PyKey::Bytes(k.as_bytes().to_vec().into()),
+            PyKey::bytes_from(k.as_bytes()),
             Value::bytes(v.as_bytes().to_vec()),
         );
     }

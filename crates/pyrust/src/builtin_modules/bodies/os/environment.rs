@@ -212,7 +212,7 @@ pub(super) fn get_exec_path(interp: &mut Interpreter, env: Option<&Value>) -> Re
             if let ValueKind::Dict(d) = mapping.kind() {
                 str_path = d.get(&PyKey::str_from("PATH")).cloned();
                 if supports_bytes_environ {
-                    bytes_path = d.get(&PyKey::Bytes(b"PATH".to_vec().into())).cloned();
+                    bytes_path = d.get(&PyKey::bytes_from(b"PATH")).cloned();
                 }
             } else if let Ok(get_m) = interp.get_attr(mapping, "get") {
                 let s_res = interp.call_function_expanded(

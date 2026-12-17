@@ -311,9 +311,7 @@ impl MapKey {
         match self {
             MapKey::Num { repr, .. } => repr.clone(),
             MapKey::Str(s) => pyrust_core::key_repr(&pyrust_core::PyKey::str_from(s)),
-            MapKey::Bytes(b) => {
-                pyrust_core::key_repr(&pyrust_core::PyKey::Bytes(std::rc::Rc::new(b.clone())))
-            }
+            MapKey::Bytes(b) => pyrust_core::key_repr(&pyrust_core::PyKey::bytes_from(b)),
             MapKey::None => "None".to_string(),
         }
     }

@@ -62,6 +62,7 @@ impl<'a> ValueKeyRef<'a> {
     #[inline(never)]
     fn hash_slow<H: Hasher>(&self, state: &mut H) {
         match self.0.kind() {
+            ValueKind::Int(v) => hash_i64_key(v, state),
             ValueKind::Bool(b) => hash_i64_key(b as i64, state),
             ValueKind::Float(f) => hash_float_bits(f.to_bits(), state),
             ValueKind::BigInt(n) => hash_bigint_key(n, state),
@@ -76,7 +77,7 @@ impl<'a> ValueKeyRef<'a> {
             }
             ValueKind::Bytes(b) => {
                 6u8.hash(state);
-                b.as_ref().hash(state);
+                b.as_slice().hash(state);
             }
             ValueKind::Complex(re, im) => hash_complex_key(re, im, state),
             ValueKind::Tuple(items) => {
@@ -98,7 +99,7 @@ impl<'a> ValueKeyRef<'a> {
                 4u8.hash(state);
                 (py_hash as u64).hash(state);
             }
-            ValueKind::Int(_) | ValueKind::Str(_) => unreachable!(),
+            ValueKind::Str(_) => unreachable!(),
             _ => unreachable!("ValueKeyRef invariant violated"),
         }
     }
@@ -135,11 +136,11 @@ impl<'a> ValueKeyRef<'a> {
             (ValueKind::BigInt(a), PyKey::Float(bits)) => bigint_float_eq(a, f64::from_bits(*bits)),
             (ValueKind::BigInt(a), PyKey::Complex(re, im)) => *im == 0.0 && bigint_float_eq(a, *re),
 
-            (ValueKind::Str(a), PyKey::Str(b)) => b.as_str() == Some(a),
+            (ValueKind::Str(_), PyKey::Str(b)) => str_values_eq(self.0, b),
             (ValueKind::None, PyKey::None) => true,
             (ValueKind::Ellipsis, PyKey::Ellipsis) => true,
             (ValueKind::NotImplemented, PyKey::NotImplemented) => true,
-            (ValueKind::Bytes(a), PyKey::Bytes(b)) => a.as_ref() == b.as_ref(),
+            (ValueKind::Bytes(a), PyKey::Bytes(b)) => b.as_bytes() == Some(a.as_slice()),
 
             (ValueKind::Complex(ar, ai), PyKey::Complex(br, bi)) => {
                 complex_key_components_eq(ar, ai, *br, *bi)
@@ -178,12 +179,9 @@ impl<'a> ValueKeyRef<'a> {
 impl Hash for ValueKeyRef<'_> {
     #[inline]
     fn hash<H: Hasher>(&self, state: &mut H) {
-        match self.0.kind() {
-            ValueKind::Int(v) => hash_i64_key(v, state),
-            ValueKind::Str(s) => {
-                2u8.hash(state);
-                s.hash(state);
-            }
+        match top16(self.0.0) {
+            TAG_INT => hash_i64_key(((self.0.0 << 16) as i64) >> 16, state),
+            TAG_STR => hash_str_value(self.0, state),
             _ => self.hash_slow(state),
         }
     }
@@ -192,9 +190,9 @@ impl Hash for ValueKeyRef<'_> {
 impl indexmap::Equivalent<PyKey> for ValueKeyRef<'_> {
     #[inline]
     fn equivalent(&self, key: &PyKey) -> bool {
-        match (self.0.kind(), key) {
-            (ValueKind::Int(a), PyKey::Int(b)) => a == *b,
-            (ValueKind::Str(a), PyKey::Str(b)) => b.as_str() == Some(a),
+        match (top16(self.0.0), key) {
+            (TAG_INT, PyKey::Int(b)) => (((self.0.0 << 16) as i64) >> 16) == *b,
+            (TAG_STR, PyKey::Str(b)) => str_values_eq(self.0, b),
             _ => self.equivalent_slow(key),
         }
     }

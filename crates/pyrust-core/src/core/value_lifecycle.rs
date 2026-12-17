@@ -183,6 +183,28 @@ unsafe fn recycle_opaque_body(slot_ptr: *mut OpaqueSlot) {
             pool_dict_recycle(body);
             return;
         }
+        Opaque::SmallBytes { .. } => {
+            return;
+        }
+        Opaque::Set(rc)
+            if Rc::strong_count(rc) == 1
+                && Rc::weak_count(rc) == 0
+                && unsafe { (*slot_ptr).weak.get() == 1 } =>
+        {
+            // SAFETY: `(*slot_ptr).strong` is already 0 so no reader can
+            // observe `(*slot_ptr).value` again; `rc` is uniquely owned
+            // (`strong == 1, weak == 0`) with no weakref/iterator-watch or
+            // `WeakOpaqueSlot` (`slot.weak == 1`), so moving `rc` out transfers
+            // sole ownership to `pool_set_recycle` (#4206).
+            let body = unsafe {
+                match std::ptr::read(opaque_ptr) {
+                    Opaque::Set(rc) => rc,
+                    _ => unreachable!(),
+                }
+            };
+            crate::pool::pool_set_recycle(body);
+            return;
+        }
         Opaque::Bytes(rc)
             if Rc::strong_count(rc) == 1
                 && Rc::weak_count(rc) == 0

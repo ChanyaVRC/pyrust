@@ -119,7 +119,7 @@ fn pykey_to_value(k: &PyKey) -> Value {
         PyKey::Int(n) => Value::int(*n),
         PyKey::Str(v) => v.clone(),
         PyKey::Tuple(items) => Value::tuple(items.iter().map(pykey_to_value).collect()),
-        PyKey::Bytes(b) => Value::bytes(b.to_vec()),
+        PyKey::Bytes(b) => b.clone(),
         PyKey::None => Value::none(),
         PyKey::BigInt(bi) => Value::bigint((**bi).clone()),
         PyKey::Float(bits) => Value::float(f64::from_bits(*bits)),
@@ -317,7 +317,7 @@ fn value_to_pykey(v: &Value) -> Result<PyKey> {
         ValueKind::Int(n) => Ok(PyKey::Int(n)),
         ValueKind::Bool(b) => Ok(PyKey::Int(i64::from(b))),
         ValueKind::Str(_) => Ok(PyKey::Str(v.clone())),
-        ValueKind::Bytes(b) => Ok(PyKey::Bytes(b.clone())),
+        ValueKind::Bytes(_) => Ok(PyKey::Bytes(v.clone())),
         ValueKind::None => Ok(PyKey::None),
         ValueKind::Float(f) => Ok(PyKey::Float(f.to_bits())),
         ValueKind::Tuple(items) => {

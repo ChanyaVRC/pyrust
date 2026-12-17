@@ -114,7 +114,7 @@ fn key_hasher_matches_fx_for_keys_without_an_integer() {
         PyKey::Float(f64::NAN.to_bits()),
         PyKey::None,
         PyKey::Ellipsis,
-        PyKey::Bytes(Rc::new(b"xyz".to_vec())),
+        PyKey::bytes_from(b"xyz"),
         PyKey::Complex(1.0, 2.0),
         PyKey::BigInt(Box::new(BigInt::from(10u8).pow(30))),
         PyKey::Tuple(vec![PyKey::str_from("a"), PyKey::None].into_boxed_slice()),

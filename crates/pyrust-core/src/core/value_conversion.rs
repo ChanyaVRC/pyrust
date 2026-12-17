@@ -97,7 +97,10 @@ impl Value {
                 } => ValueKind::SuperProxyClass { class, obj_class },
                 Opaque::SuperProxyUnbound { class, .. } => ValueKind::SuperProxyUnbound { class },
                 Opaque::Generator(state) => ValueKind::Generator(state),
-                Opaque::Bytes(rc) => ValueKind::Bytes(rc),
+                Opaque::Bytes(rc) => ValueKind::Bytes(BytesData::new(rc.as_slice())),
+                Opaque::SmallBytes { len, bytes } => {
+                    ValueKind::Bytes(BytesData::new(&bytes[..*len as usize]))
+                }
                 Opaque::Complex(re, im) => ValueKind::Complex(*re, *im),
                 // Inline small tuples surface as `ValueKind::Tuple(&[Value])`
                 // so all existing match arms keep working without learning
@@ -425,7 +428,7 @@ impl Value {
             ValueKind::None => Some(PyKey::None),
             ValueKind::Ellipsis => Some(PyKey::Ellipsis),
             ValueKind::NotImplemented => Some(PyKey::NotImplemented),
-            ValueKind::Bytes(rc) => Some(PyKey::Bytes(Rc::clone(rc))),
+            ValueKind::Bytes(_) => Some(PyKey::Bytes(self.clone())),
             // Every complex maps to `PyKey::Complex`, including a zero imaginary
             // part.  Collapsing `1+0j` to `PyKey::Float(1.0)` used to lose the
             // inserted key object, so `{1+0j: 'a'}` listed `1.0` instead of

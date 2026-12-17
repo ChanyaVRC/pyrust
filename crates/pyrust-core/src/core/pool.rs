@@ -45,7 +45,8 @@ use std::rc::Rc;
 
 use crate::gc_registry::gc_untrack;
 use crate::object_model::{
-    InstancePoolLane, ListInner, PyClass, PyDict, PyInstance, STR_SLICE_LAYOUT_SIZE, opaque_layout,
+    InstancePoolLane, ListInner, PyClass, PyDict, PyInstance, STR_SLICE_LAYOUT_SIZE, SetInner,
+    opaque_layout,
 };
 
 pub(crate) type FreeListState = (*mut u8, usize);
@@ -62,6 +63,13 @@ pub(crate) const POOL_LIST_CAP: usize = 16;
 /// Maximum `Vec<Value>` buffer capacity retained inside a parked `ListInner`
 /// so huge lists never pin memory in `POOL_LIST` (#4146).
 pub(crate) const POOL_LIST_MAX_CAP: usize = 8;
+
+/// Bounded number of empty `Rc<SetInner>` shells parked per thread (#4206).
+pub(crate) const POOL_SET_CAP: usize = 32;
+
+/// Maximum `IndexSet` capacity retained inside a parked `SetInner` so huge
+/// sets never pin memory in `POOL_SET` (#4206).
+pub(crate) const POOL_SET_MAX_CAP: usize = 128;
 
 /// Bounded number of empty `Rc<Vec<u8>>` shells parked per thread (#4166).
 pub(crate) const POOL_BYTES_CAP: usize = 32;
@@ -214,6 +222,10 @@ thread_local! {
     /// Empty, uniquely owned `Rc<ListInner>` shells (retaining cleared `Vec`
     /// buffers with `cap <= 8`) recycled from dropped lists (#4146).
     static POOL_LIST: RefCell<Vec<Rc<ListInner>>> = const { RefCell::new(Vec::new()) };
+
+    /// Empty, uniquely owned `Rc<SetInner>` shells (retaining cleared `IndexSet`
+    /// storage with `cap <= 128`) recycled from dropped sets (#4206).
+    static POOL_SET: RefCell<Vec<Rc<SetInner>>> = const { RefCell::new(Vec::new()) };
 
     /// Empty, uniquely owned `Rc<Vec<u8>>` shells (retaining cleared `Vec<u8>`
     /// buffers with `2 <= cap <= 128`) recycled from dropped `bytes` (#4166).
@@ -418,6 +430,48 @@ pub(crate) fn pool_list_take() -> Option<Rc<ListInner>> {
         .flatten()
 }
 
+/// Park an already-emptied, GC-untracked `Rc<SetInner>` in `POOL_SET`.
+///
+/// Kept `#[inline(never)]` so the TLS `try_with` closure and borrow guard stay
+/// off [`pool_set_recycle`]'s drop frame (preserving X15 drop depth, #4206).
+#[inline(never)]
+fn pool_set_park(rc: Rc<SetInner>) {
+    let _ = POOL_SET.try_with(move |pool| {
+        if let Ok(mut pool) = pool.try_borrow_mut()
+            && pool.len() < POOL_SET_CAP
+        {
+            pool.push(rc);
+        }
+    });
+}
+
+/// Recycle a uniquely owned dropped set's `Rc<SetInner>` (#4206).
+///
+/// Untracks from GC, clears any stale mutation-state memo, and drops all
+/// entries *before* touching `POOL_SET` so re-entrant drops (e.g. a
+/// `PyKey::Object`'s `__del__`) cannot contend on the TLS `RefCell`. Retains
+/// `IndexSet` storage when `capacity() <= POOL_SET_MAX_CAP`; drops larger
+/// tables so oversized sets never pin memory in the pool.
+#[inline(never)]
+pub(crate) fn pool_set_recycle(mut rc: Rc<SetInner>) {
+    let Some(inner) = Rc::get_mut(&mut rc) else {
+        return;
+    };
+    gc_untrack(&inner.gc);
+    inner.mutation_state_memo.clear();
+    inner.items.get_mut().reset_for_recycle(POOL_SET_MAX_CAP);
+    pool_set_park(rc);
+}
+
+/// Pop a recycled empty `Rc<SetInner>` shell, if any (#4206).
+#[inline]
+pub(crate) fn pool_set_take() -> Option<Rc<SetInner>> {
+    POOL_SET
+        .try_with(|pool| pool.try_borrow_mut().ok().and_then(|mut p| p.pop()))
+        .ok()
+        .flatten()
+}
+
 /// Recycle a uniquely owned dropped `bytes` payload's `Rc<Vec<u8>>` (#4166).
 ///
 /// Only retains buffers with `2 <= capacity() <= POOL_BYTES_MAX_CAP` (0- and
@@ -536,6 +590,11 @@ pub(crate) fn pool_instance_take_aux() -> Option<Rc<RefCell<PyInstance>>> {
 #[cfg(test)]
 pub(crate) fn pool_list_len() -> usize {
     POOL_LIST.with(|pool| pool.borrow().len())
+}
+
+#[cfg(test)]
+pub(crate) fn pool_set_len() -> usize {
+    POOL_SET.with(|pool| pool.borrow().len())
 }
 
 #[cfg(test)]
@@ -950,8 +1009,23 @@ mod tests {
             drop((a1, a2, ff1, ff2));
             assert_eq!(super::pool_bytes_len(), 0);
 
-            // Short bytes (2..=128) recycle when uniquely owned, vetoed by alias or weak slot.
-            let b = crate::Value::bytes_from_slice(b"hello world\n");
+            // Inline SmallBytes (2..=31 B) live directly inside OpaqueSlot and
+            // never touch POOL_BYTES, while preserving identity and weak caches.
+            let small = crate::Value::bytes_from_slice(b"hello world\n");
+            let small_alias = small.clone();
+            let small_id = small.object_id();
+            let small_weak =
+                crate::WeakValueCache::new(&small).expect("SmallBytes is opaque-cacheable");
+            drop(small);
+            assert_eq!(super::pool_bytes_len(), 0);
+            assert_eq!(small_alias.object_id(), small_id);
+            assert!(small_weak.upgrade().is_some());
+            drop(small_alias);
+            assert_eq!(super::pool_bytes_len(), 0);
+            assert!(small_weak.upgrade().is_none());
+
+            // Heap short bytes (32..=128 B) recycle when uniquely owned, vetoed by alias or weak slot.
+            let b = crate::Value::bytes_from_slice(&[b'h'; 40]);
             let alias = b.clone();
             let orig_id = b.object_id();
             drop(b);
@@ -960,12 +1034,12 @@ mod tests {
             drop(alias);
             assert_eq!(super::pool_bytes_len(), 1);
 
-            let reused = crate::Value::bytes_from_slice(b"short line\n");
+            let reused = crate::Value::bytes_from_slice(&[b'r'; 48]);
             assert_eq!(super::pool_bytes_len(), 0);
             let crate::ValueKind::Bytes(rc) = reused.kind() else {
                 panic!("expected bytes");
             };
-            assert_eq!(rc.as_slice(), b"short line\n");
+            assert_eq!(rc.as_slice(), &[b'r'; 48]);
             let weak = crate::WeakValueCache::new(&reused).expect("bytes is opaque-cacheable");
             drop(reused);
             // Live WeakOpaqueSlot (`slot.weak > 1`) vetoes recycling cleanly.
@@ -979,12 +1053,138 @@ mod tests {
 
             // Pool capacity bound is strictly enforced.
             let batch: Vec<crate::Value> = (0..super::POOL_BYTES_CAP + 6)
-                .map(|i| crate::Value::bytes_from_slice(&[b'a', (i as u8), b'\n']))
+                .map(|i| {
+                    let mut buf = [b'a'; 40];
+                    buf[0] = i as u8;
+                    crate::Value::bytes_from_slice(&buf)
+                })
                 .collect();
             drop(batch);
             assert_eq!(super::pool_bytes_len(), super::POOL_BYTES_CAP);
         })
         .join()
         .expect("bytes pool test thread");
+    }
+
+    #[test]
+    fn set_pool_recycles_bounds_capacity_and_tracks_gc_lazily() {
+        std::thread::spawn(|| {
+            assert_eq!(super::pool_set_len(), 0);
+            let tracked_before = crate::gc_tracked_count();
+
+            // Pure-primitive set is NOT linked into the GC tracked set.
+            let s = crate::Value::set_empty();
+            s.set_add(crate::PyKey::Int(1)).unwrap();
+            s.set_add(crate::PyKey::str_from("alpha")).unwrap();
+            assert_eq!(crate::gc_tracked_count(), tracked_before);
+
+            let alias = s.clone();
+            drop(s);
+            assert_eq!(super::pool_set_len(), 0);
+            drop(alias);
+            assert_eq!(super::pool_set_len(), 1);
+
+            // Reused set gets a fresh obj_id and empty entries.
+            let reused = crate::Value::set_empty();
+            assert_eq!(super::pool_set_len(), 0);
+            assert_eq!(crate::gc_tracked_count(), tracked_before);
+            assert_eq!(reused.set_with(|items| items.len()), Some(0));
+
+            // Inserting a PyKey::Object lazily tracks the set in GC.
+            let payload = crate::Value::list_empty();
+            let tracked_with_payload = crate::gc_tracked_count();
+            reused
+                .set_add(crate::PyKey::Object {
+                    hash: 123,
+                    value: payload.clone(),
+                })
+                .unwrap();
+            assert_eq!(crate::gc_tracked_count(), tracked_with_payload + 1);
+            drop(reused);
+            // Recycling untracks from GC and drops the element cleanly.
+            assert_eq!(crate::gc_tracked_count(), tracked_with_payload);
+            assert_eq!(payload.refcount(), 1);
+            assert_eq!(super::pool_set_len(), 1);
+
+            // Pool capacity bound is strictly enforced.
+            while super::pool_set_take().is_some() {}
+            let batch: Vec<crate::Value> = (0..super::POOL_SET_CAP + 4)
+                .map(|_| crate::Value::set_empty())
+                .collect();
+            drop(batch);
+            assert_eq!(super::pool_set_len(), super::POOL_SET_CAP);
+            drop(payload);
+        })
+        .join()
+        .expect("set pool test thread");
+    }
+
+    #[test]
+    fn string_ascii_byte_and_str_key_hashes_are_bit_and_hash_consistent() {
+        use std::hash::{BuildHasher, Hash};
+
+        for b in 0u8..128 {
+            let fast = crate::Value::string_ascii_byte(b);
+            let buf = [b];
+            let s = std::str::from_utf8(&buf).unwrap();
+            let slow = crate::Value::string(s);
+            assert_eq!(fast.as_str(), Some(s));
+            assert!(fast.is_identical_to(&slow));
+            assert_eq!(
+                crate::PyKeyHasher.hash_one(crate::PyKey::Str(fast.clone())),
+                crate::PyKeyHasher.hash_one(crate::PyKey::Str(slow.clone()))
+            );
+        }
+
+        let samples = [
+            "",
+            "a",
+            "ab",
+            "abc",
+            "abcd",
+            "alpha",
+            "beta",
+            "gamma",
+            "delta",
+            "abcdef",
+            "longer_heap_string_key",
+            "é",
+            "あ",
+            "🎉",
+            "あいう",
+        ];
+        for s in samples {
+            let val = crate::Value::string(s);
+            let pykey = crate::PyKey::Str(val.clone());
+            let vref = crate::ValueKeyRef::try_new(&val).expect("str is pure key");
+            let skey = crate::StrKey(s);
+
+            let h_pykey = crate::PyKeyHasher.hash_one(&pykey);
+            let h_vref = crate::PyKeyHasher.hash_one(vref);
+            let h_skey = crate::PyKeyHasher.hash_one(&skey);
+            let h_fn = crate::PyKeyHasher::hash_str(s);
+            assert_eq!(h_pykey, h_vref, "PyKey::Str vs ValueKeyRef for {s:?}");
+            assert_eq!(h_pykey, h_skey, "PyKey::Str vs StrKey for {s:?}");
+            assert_eq!(h_pykey, h_fn, "PyKey::Str vs hash_str for {s:?}");
+
+            assert!(indexmap::Equivalent::equivalent(&vref, &pykey));
+            assert!(indexmap::Equivalent::equivalent(&skey, &pykey));
+
+            // Also verify with std DefaultHasher so non-FxHasher consumers agree.
+            let mut h1 = std::collections::hash_map::DefaultHasher::new();
+            let mut h2 = std::collections::hash_map::DefaultHasher::new();
+            let mut h3 = std::collections::hash_map::DefaultHasher::new();
+            pykey.hash(&mut h1);
+            vref.hash(&mut h2);
+            skey.hash(&mut h3);
+            assert_eq!(
+                std::hash::Hasher::finish(&h1),
+                std::hash::Hasher::finish(&h2)
+            );
+            assert_eq!(
+                std::hash::Hasher::finish(&h1),
+                std::hash::Hasher::finish(&h3)
+            );
+        }
     }
 }

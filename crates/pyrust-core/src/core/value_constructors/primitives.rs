@@ -212,6 +212,17 @@ impl Value {
         Value::from_bits(TAG_STR_BITS | STR_INLINE_MARK)
     }
 
+    /// Canonical inline 1-byte ASCII string (`0x00..0x80`) encoded in a single
+    /// NaN-boxed word with zero heap allocation (#4206).
+    #[inline(always)]
+    pub const fn string_ascii_byte(b: u8) -> Self {
+        debug_assert!(
+            b < 0x80,
+            "string_ascii_byte requires an ASCII byte (< 0x80)"
+        );
+        Value::from_bits(TAG_STR_BITS | STR_INLINE_MARK | (1u64 << 1) | ((b as u64) << 8))
+    }
+
     /// Construct a string from bytes already proven to be pure ASCII (and
     /// therefore valid UTF-8), skipping the `is_ascii()` rescan on heap strings.
     #[inline]

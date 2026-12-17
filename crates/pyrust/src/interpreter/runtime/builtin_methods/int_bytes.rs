@@ -35,7 +35,7 @@ impl Interpreter {
             return pyrust_builtins::memoryview::to_bytes_checked(source);
         }
         match source.kind() {
-            ValueKind::Bytes(bytes) => Ok((**bytes).clone()),
+            ValueKind::Bytes(bytes) => Ok(bytes.to_vec()),
             ValueKind::Str(_) | ValueKind::Int(_) | ValueKind::Bool(_) | ValueKind::BigInt(_) => {
                 Err(PyError::named(
                     "TypeError",
