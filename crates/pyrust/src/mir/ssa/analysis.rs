@@ -158,19 +158,34 @@ fn compute_definitely_bound(
 
     let apply_block_def_transfer = |bi: usize, mut bits: RegBits| -> RegBits {
         let rb = &compact_raw[bi];
+        let mut locals_cleared = bi == 0;
+        let mut dirty_locals: Vec<Reg> = Vec::new();
         if rb.is_handler {
             // An exception can enter a handler from any raising op inside the
             // protected try block, so named locals reload from canonical R[r].
             bits.clear_below(num_locals);
+            locals_cleared = true;
         }
         for insn in &insns[rb.start_pc..rb.body_end] {
             if let Insn::DeleteLocal(r, _, _) = insn {
                 bits.remove(*r);
                 continue;
             }
-            visit_ssa_writes(insn, descs, |w| bits.insert(w));
+            visit_ssa_writes(insn, descs, |w| {
+                bits.insert(w);
+                if locals_cleared && w < num_locals {
+                    dirty_locals.push(w);
+                }
+            });
             if aliased_locals && insn_may_invalidate_named_locals(insn) {
-                bits.clear_below(num_locals);
+                if locals_cleared {
+                    for r in dirty_locals.drain(..) {
+                        bits.remove(r);
+                    }
+                } else {
+                    bits.clear_below(num_locals);
+                    locals_cleared = true;
+                }
             }
         }
         bits
@@ -231,9 +246,12 @@ fn compute_definitely_bound(
 
     // Any temp register read where it is not `definitely_bound` gets pinned so
     // its writes also go through canonical `R[r]`.
+    let mut dirty_locals: Vec<Reg> = Vec::new();
     for bi in 0..nb {
         let rb = &compact_raw[bi];
         let mut cur = def_in[bi].clone();
+        let mut locals_cleared = bi == 0;
+        dirty_locals.clear();
         for insn in &insns[rb.start_pc..rb.body_end] {
             visit_ssa_reads(insn, descs, |r| {
                 if r >= num_locals && !cur.contains(r) {
@@ -243,9 +261,21 @@ fn compute_definitely_bound(
             if let Insn::DeleteLocal(r, _, _) = insn {
                 cur.remove(*r);
             } else {
-                visit_ssa_writes(insn, descs, |w| cur.insert(w));
+                visit_ssa_writes(insn, descs, |w| {
+                    cur.insert(w);
+                    if locals_cleared && w < num_locals {
+                        dirty_locals.push(w);
+                    }
+                });
                 if aliased_locals && insn_may_invalidate_named_locals(insn) {
-                    cur.clear_below(num_locals);
+                    if locals_cleared {
+                        for r in dirty_locals.drain(..) {
+                            cur.remove(r);
+                        }
+                    } else {
+                        cur.clear_below(num_locals);
+                        locals_cleared = true;
+                    }
                 }
             }
         }
@@ -289,10 +319,12 @@ fn compute_liveness_and_defs(
     for (bi, rb) in compact_raw.iter().enumerate() {
         let mut used = RegBits::empty(num_regs);
         let mut killed = RegBits::empty(num_regs);
+        let mut all_locals_killed = false;
         if rb.is_handler {
             for r in 0..num_locals {
                 killed.insert(r);
             }
+            all_locals_killed = true;
         }
         for insn in &insns[rb.start_pc..rb.body_end] {
             visit_ssa_reads(insn, descs, |r| {
@@ -309,10 +341,11 @@ fn compute_liveness_and_defs(
                         def_blocks[w as usize].push(bi);
                     }
                 });
-                if aliased_locals && insn_may_invalidate_named_locals(insn) {
+                if aliased_locals && !all_locals_killed && insn_may_invalidate_named_locals(insn) {
                     for r in 0..num_locals {
                         killed.insert(r);
                     }
+                    all_locals_killed = true;
                 }
             }
         }

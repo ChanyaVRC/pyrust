@@ -5,6 +5,7 @@ use std::cell::RefCell;
 use std::rc::Rc;
 
 use indexmap::IndexMap;
+use pyrust_core::{InlineNativeStateOps, InlineOpsCell, InlineOpsStateRc};
 use smallvec::SmallVec;
 
 use super::api::{self, index_error, type_error};
@@ -135,6 +136,9 @@ fn ensure_match_fast_methods_installed() {
         DirectNativeMethod::install_fast_method("re.Match.start", match_start_fast);
         DirectNativeMethod::install_fast_method("re.Match.end", match_end_fast);
         DirectNativeMethod::install_fast_method("re.Match.group", match_group_fast);
+        DirectNativeMethod::install_fast_method("re.Pattern.search", pattern_search_fast);
+        DirectNativeMethod::install_fast_method("re.Pattern.match", pattern_match_fast);
+        DirectNativeMethod::install_fast_method("re.Pattern.fullmatch", pattern_fullmatch_fast);
     });
 }
 
@@ -264,6 +268,30 @@ impl Subject {
             wide,
             byte_len,
         })
+    }
+
+    /// Fast exact-`str`/`bytes` `Subject` constructor without interpreter
+    /// dispatch. Returns `None` when `string` requires buffer protocol,
+    /// `str`-subclass unwrapping, or raises a `TypeError`.
+    #[inline]
+    fn try_new_exact(pat: &PatternData, string: &Value) -> Option<Subject> {
+        match string.kind() {
+            ValueKind::Str(text) if pat.kind != PatternKind::Bytes => Some(Subject {
+                original: string.clone(),
+                backing: Value::unset(),
+                is_bytes: false,
+                wide: !string.str_is_ascii(),
+                byte_len: text.len(),
+            }),
+            ValueKind::Bytes(bytes) if pat.kind != PatternKind::Str => Some(Subject {
+                original: string.clone(),
+                backing: Value::unset(),
+                is_bytes: true,
+                wide: false,
+                byte_len: bytes.len(),
+            }),
+            _ => None,
+        }
     }
 
     #[inline]
@@ -436,16 +464,26 @@ impl Drop for PooledMachine<'_> {
     }
 }
 
-/// Build `(regs, uregs)` for a match `found` and update `anchor` on wide subjects.
-fn build_match_regs(
+/// Populate `(regs, uregs)` in place for a match `found` and update `anchor`
+/// on wide subjects, reusing existing buffer capacity on recycled `MatchData`.
+fn populate_match_regs(
     subj: &Subject,
     machine: &Machine,
     groups: usize,
     found: (usize, usize),
     anchor: &mut (usize, usize),
-) -> Result<(Regs, Option<Box<URegs>>)> {
-    let mut regs: Regs = SmallVec::with_capacity(groups + 1);
+    regs: &mut Regs,
+    uregs: &mut Option<Box<URegs>>,
+) -> Result<()> {
+    regs.clear();
+    let needed = groups + 1;
+    if regs.capacity() < needed {
+        regs.reserve(needed);
+    }
     if !subj.wide {
+        if let Some(u) = uregs.as_mut() {
+            u.clear();
+        }
         regs.push((found.0 as isize, found.1 as isize));
         for index in 1..=groups {
             match machine.marks(index - 1) {
@@ -462,7 +500,7 @@ fn build_match_regs(
                 None => regs.push((-1, -1)),
             }
         }
-        return Ok((regs, None));
+        return Ok(());
     }
     let text = subj.data().as_str().unwrap_or("");
     let char_of = |anchor: (usize, usize), unit: usize| -> usize {
@@ -476,9 +514,13 @@ fn build_match_regs(
     let c0 = char_of(*anchor, found.0);
     *anchor = (found.0, c0);
     let c1 = char_of(*anchor, found.1);
-    let mut uregs: URegs = SmallVec::with_capacity(groups + 1);
+    let uregs_buf = uregs.get_or_insert_with(|| Box::new(SmallVec::with_capacity(needed)));
+    uregs_buf.clear();
+    if uregs_buf.capacity() < needed {
+        uregs_buf.reserve(needed);
+    }
     regs.push((c0 as isize, c1 as isize));
-    uregs.push(found);
+    uregs_buf.push(found);
     for index in 1..=groups {
         match machine.marks(index - 1) {
             Some((from, to)) => {
@@ -492,24 +534,174 @@ fn build_match_regs(
                 let cf = char_of(*anchor, from);
                 let ct = char_of((from, cf), to);
                 regs.push((cf as isize, ct as isize));
-                uregs.push((from, to));
+                uregs_buf.push((from, to));
             }
             None => {
                 regs.push((-1, -1));
-                uregs.push((0, 0));
+                uregs_buf.push((0, 0));
             }
         }
     }
     *anchor = (found.1, c1);
-    Ok((regs, Some(Box::new(uregs))))
+    Ok(())
 }
 
-/// Wrap `MatchData` in a new `re.Match` instance using the pattern's cached class,
-/// reusing a parked shell from `POOL_INSTANCE_AUX` without GC-slab churn (#4159).
+/// Bounded number of reset `InlineOpsCell<MatchData>` shells parked per thread.
+const POOL_MATCH_DATA_CAP: usize = 16;
+
+/// Maximum `regs` / `uregs` capacity retained inside a parked `MatchData` so
+/// large regexes never pin oversized heap buffers in `POOL_MATCH_DATA`.
+const POOL_MATCH_MAX_REGS_CAP: usize = 32;
+
+// Thread-local justification:
+// (a) Why `thread_local!`: Parked `InlineOpsCell<MatchData>` cells hold cleared
+//     `regs`/`uregs` scratch storage with zero Python-observable references,
+//     reused purely as an allocator optimization on the `re.Match` hot path.
+//     `DUMMY_INLINE_STATE` is an immutable unit sentinel used only to obtain an
+//     untracked pooled `PyInstance` from `POOL_INSTANCE_AUX` before installing
+//     `InlineOps`.
+// (b) Multi-interpreter / multi-threaded impact: Interpreters on one thread
+//     safely share the bounded scratch pool; each OS thread owns an independent
+//     pool drained cleanly on exit.
+thread_local! {
+    static POOL_MATCH_DATA: RefCell<Vec<InlineOpsStateRc>> =
+        const { RefCell::new(Vec::new()) };
+    static DUMMY_INLINE_STATE: Rc<RefCell<dyn std::any::Any>> =
+        Rc::new(RefCell::new(()));
+}
+
+static MATCH_DATA_OPS: InlineNativeStateOps = InlineNativeStateOps {
+    is_internal_storage: false,
+    copy_storage: None,
+    loop_step: None,
+    loop_step_next_name: None,
+    gc_traverse: None,
+    gc_clear: None,
+    recycle: Some(match_data_recycle),
+};
+
 #[inline]
-fn wrap_match(match_class: Rc<RefCell<PyClass>>, data: MatchData) -> Result<Value> {
-    let state: Rc<RefCell<dyn std::any::Any>> = Rc::new(RefCell::new(data));
-    Ok(Value::py_instance_native_state_inline(match_class, state))
+fn is_match_ops(ops: &'static InlineNativeStateOps) -> bool {
+    std::ptr::eq(ops, &MATCH_DATA_OPS)
+}
+
+#[inline]
+fn pool_match_data_take() -> Option<InlineOpsStateRc> {
+    POOL_MATCH_DATA
+        .try_with(|pool| pool.try_borrow_mut().ok().and_then(|mut p| p.pop()))
+        .ok()
+        .flatten()
+}
+
+#[inline(never)]
+fn match_data_recycle(state: InlineOpsStateRc) {
+    debug_assert!(is_match_ops(state.ops));
+    debug_assert_eq!(Rc::strong_count(&state), 1);
+    debug_assert_eq!(Rc::weak_count(&state), 0);
+    // Clear every owned Python/Rc reference BEFORE releasing the borrow or
+    // touching `POOL_MATCH_DATA` so re-entrant drops (e.g. `str` subclasses
+    // with `__del__`) cannot contend on either RefCell.
+    let old = {
+        // SAFETY: `match_data_recycle` is only registered on private
+        // `MATCH_DATA_OPS`, which is only ever paired with `MatchData`.
+        let Ok(mut data) = unsafe { state.cell_unchecked::<MatchData>() }.try_borrow_mut() else {
+            return;
+        };
+        let old_pattern = std::mem::replace(&mut data.pattern, Value::unset());
+        let old_pat = data.pat.take();
+        let old_orig = std::mem::replace(&mut data.subj.original, Value::unset());
+        let old_back = std::mem::replace(&mut data.subj.backing, Value::unset());
+        let old_regs_val = std::mem::replace(data.regs_value.get_mut(), Value::unset());
+        data.subj.is_bytes = false;
+        data.subj.wide = false;
+        data.subj.byte_len = 0;
+        data.pos = 0;
+        data.endpos = 0;
+        data.lastindex = -1;
+        if data.regs.capacity() <= POOL_MATCH_MAX_REGS_CAP {
+            data.regs.clear();
+        } else {
+            data.regs = SmallVec::new();
+        }
+        if let Some(uregs) = data.uregs.as_mut() {
+            if uregs.capacity() <= POOL_MATCH_MAX_REGS_CAP {
+                uregs.clear();
+            } else {
+                data.uregs = None;
+            }
+        }
+        (old_pattern, old_pat, old_orig, old_back, old_regs_val)
+    };
+    drop(old);
+    let _ = POOL_MATCH_DATA.try_with(move |pool| {
+        if let Ok(mut pool) = pool.try_borrow_mut()
+            && pool.len() < POOL_MATCH_DATA_CAP
+        {
+            pool.push(state);
+        }
+    });
+}
+
+/// Allocate or recycle an `InlineOpsCell<MatchData>`, populate it in place
+/// from `machine` + `found`, and wrap it in a pooled untracked `re.Match`
+/// `PyInstance`.
+#[inline]
+#[allow(clippy::too_many_arguments)]
+fn build_pooled_match(
+    match_class: Rc<RefCell<PyClass>>,
+    pattern: &Value,
+    pat: Rc<PatternData>,
+    subj: Subject,
+    machine: &Machine,
+    found: (usize, usize),
+    anchor: &mut (usize, usize),
+    pos: usize,
+    endpos: usize,
+) -> Result<Value> {
+    let cell = pool_match_data_take()
+        .unwrap_or_else(|| Rc::new(InlineOpsCell::new(&MATCH_DATA_OPS, MatchData::empty())));
+    {
+        // SAFETY: `cell` is always tagged with private `MATCH_DATA_OPS`
+        // (`MatchData`) and uniquely owned here.
+        let mut data_guard = unsafe { cell.cell_unchecked::<MatchData>() }.borrow_mut();
+        let data = &mut *data_guard;
+        if let Err(err) = populate_match_regs(
+            &subj,
+            machine,
+            pat.groups,
+            found,
+            anchor,
+            &mut data.regs,
+            &mut data.uregs,
+        ) {
+            drop(data_guard);
+            match_data_recycle(cell);
+            return Err(err);
+        }
+        data.pattern = pattern.clone();
+        data.pat = Some(pat);
+        data.subj = subj;
+        data.pos = pos;
+        data.endpos = endpos;
+        data.lastindex = machine.lastindex;
+        *data.regs_value.get_mut() = Value::unset();
+    }
+    wrap_match(match_class, cell)
+}
+
+/// Wrap `InlineOpsCell<MatchData>` in a new `re.Match` instance using the
+/// pattern's cached class, reusing a parked shell from `POOL_INSTANCE_AUX`
+/// without GC-slab churn (#4159) and recycling `MatchData` on drop.
+#[inline]
+fn wrap_match(match_class: Rc<RefCell<PyClass>>, state: InlineOpsStateRc) -> Result<Value> {
+    let dummy = DUMMY_INLINE_STATE
+        .try_with(Rc::clone)
+        .unwrap_or_else(|_| Rc::new(RefCell::new(())));
+    let instance = Value::py_instance_native_state_inline(match_class, dummy);
+    if let ValueKind::PyInstance(inst) = instance.kind() {
+        let _ = inst.borrow_mut().attrs.set_native_state_inline_ops(state);
+    }
+    Ok(instance)
 }
 
 /// A matcher state over one subject (`SRE_STATE`).
@@ -640,27 +832,18 @@ impl Scan {
     /// `pattern_new_match`: a `re.Match` for the match `found`.
     pub(super) fn new_match(&mut self, pattern: &Value, found: (usize, usize)) -> Result<Value> {
         let machine = self.machine.as_ref().expect("re: matcher state present");
-        let (regs, uregs) = build_match_regs(
-            &self.subj,
+        let match_class = self.pat.match_class()?;
+        build_pooled_match(
+            match_class,
+            pattern,
+            Rc::clone(&self.pat),
+            self.subj.clone(),
             machine,
-            self.pat.groups,
             found,
             &mut self.anchor,
-        )?;
-        let lastindex = machine.lastindex;
-        let match_class = self.pat.match_class()?;
-        let data = MatchData {
-            pattern: pattern.clone(),
-            pat: Rc::clone(&self.pat),
-            subj: self.subj.clone(),
-            pos: self.pos,
-            endpos: self.endpos,
-            regs,
-            uregs,
-            lastindex,
-            regs_value: RefCell::new(Value::unset()),
-        };
-        wrap_match(match_class, data)
+            self.pos,
+            self.endpos,
+        )
     }
 }
 
@@ -788,6 +971,69 @@ pub(super) enum MatchMode {
     Search,
 }
 
+#[inline]
+fn fast_ssize(value: &Value) -> Option<isize> {
+    match value.kind() {
+        ValueKind::Int(n) => isize::try_from(n).ok(),
+        ValueKind::Bool(b) => Some(isize::from(b)),
+        _ => None,
+    }
+}
+
+#[inline]
+fn pattern_match_mode_fast(this: &Value, args: &[Value], mode: MatchMode) -> Result<Option<Value>> {
+    let Some(pat) = pattern_data(this) else {
+        return Ok(None);
+    };
+    let (string, pos, endpos) = match args {
+        [s] => (s, 0isize, isize::MAX),
+        [s, p] => {
+            let Some(pos) = fast_ssize(p) else {
+                return Ok(None);
+            };
+            (s, pos, isize::MAX)
+        }
+        [s, p, e] => {
+            let Some(pos) = fast_ssize(p) else {
+                return Ok(None);
+            };
+            let Some(endpos) = fast_ssize(e) else {
+                return Ok(None);
+            };
+            (s, pos, endpos)
+        }
+        _ => return Ok(None),
+    };
+    let Some(subj) = Subject::try_new_exact(&pat, string) else {
+        return Ok(None);
+    };
+    match_once(pat, this, subj, pos, endpos, mode).map(Some)
+}
+
+fn pattern_search_fast(
+    _interp: &mut Interpreter,
+    this: &Value,
+    args: &[Value],
+) -> Result<Option<Value>> {
+    pattern_match_mode_fast(this, args, MatchMode::Search)
+}
+
+fn pattern_match_fast(
+    _interp: &mut Interpreter,
+    this: &Value,
+    args: &[Value],
+) -> Result<Option<Value>> {
+    pattern_match_mode_fast(this, args, MatchMode::Match)
+}
+
+fn pattern_fullmatch_fast(
+    _interp: &mut Interpreter,
+    this: &Value,
+    args: &[Value],
+) -> Result<Option<Value>> {
+    pattern_match_mode_fast(this, args, MatchMode::FullMatch)
+}
+
 /// `Pattern.match` / `Pattern.fullmatch` / `Pattern.search`.
 pub(super) fn pattern_match(
     interp: &mut Interpreter,
@@ -815,76 +1061,70 @@ pub(super) fn match_once(
     mode: MatchMode,
 ) -> Result<Value> {
     let (pos, endpos, start, end) = resolve_bounds(&subj, pos, endpos);
-    let (regs, uregs, lastindex) = {
-        let mut pooled = PooledMachine::acquire(&pat);
-        let prog = &pat.prog;
-        let units = subj.units();
-        let found = {
-            let machine = pooled.get_mut();
-            match (mode, subj.wide) {
-                (MatchMode::Search, false) => Exec {
-                    prog,
-                    text: Bytes(units),
-                    end,
-                }
-                .search(machine, start, false),
-                (MatchMode::Search, true) => Exec {
-                    prog,
-                    text: Utf8(units),
-                    end,
-                }
-                .search(machine, start, false),
-                (MatchMode::Match, false) => Exec {
-                    prog,
-                    text: Bytes(units),
-                    end,
-                }
-                .run(machine, start, false, false)
-                .map(|stop| (start, stop)),
-                (MatchMode::Match, true) => Exec {
-                    prog,
-                    text: Utf8(units),
-                    end,
-                }
-                .run(machine, start, false, false)
-                .map(|stop| (start, stop)),
-                (MatchMode::FullMatch, false) => Exec {
-                    prog,
-                    text: Bytes(units),
-                    end,
-                }
-                .run(machine, start, true, false)
-                .map(|stop| (start, stop)),
-                (MatchMode::FullMatch, true) => Exec {
-                    prog,
-                    text: Utf8(units),
-                    end,
-                }
-                .run(machine, start, true, false)
-                .map(|stop| (start, stop)),
+    let mut pooled = PooledMachine::acquire(&pat);
+    let prog = &pat.prog;
+    let units = subj.units();
+    let found = {
+        let machine = pooled.get_mut();
+        match (mode, subj.wide) {
+            (MatchMode::Search, false) => Exec {
+                prog,
+                text: Bytes(units),
+                end,
             }
-        };
-        let Some(found) = found else {
-            return Ok(Value::none());
-        };
-        let machine = pooled.get();
-        let mut anchor = (start, pos);
-        let (regs, uregs) = build_match_regs(&subj, machine, pat.groups, found, &mut anchor)?;
-        (regs, uregs, machine.lastindex)
+            .search(machine, start, false),
+            (MatchMode::Search, true) => Exec {
+                prog,
+                text: Utf8(units),
+                end,
+            }
+            .search(machine, start, false),
+            (MatchMode::Match, false) => Exec {
+                prog,
+                text: Bytes(units),
+                end,
+            }
+            .run(machine, start, false, false)
+            .map(|stop| (start, stop)),
+            (MatchMode::Match, true) => Exec {
+                prog,
+                text: Utf8(units),
+                end,
+            }
+            .run(machine, start, false, false)
+            .map(|stop| (start, stop)),
+            (MatchMode::FullMatch, false) => Exec {
+                prog,
+                text: Bytes(units),
+                end,
+            }
+            .run(machine, start, true, false)
+            .map(|stop| (start, stop)),
+            (MatchMode::FullMatch, true) => Exec {
+                prog,
+                text: Utf8(units),
+                end,
+            }
+            .run(machine, start, true, false)
+            .map(|stop| (start, stop)),
+        }
+    };
+    let Some(found) = found else {
+        return Ok(Value::none());
     };
     let match_class = pat.match_class()?;
-    let data = MatchData {
-        pattern: pattern.clone(),
-        pat,
+    let mut anchor = (start, pos);
+    build_pooled_match(
+        match_class,
+        pattern,
+        Rc::clone(&pat),
         subj,
+        pooled.get(),
+        found,
+        &mut anchor,
         pos,
         endpos,
-        regs,
-        uregs,
-        lastindex,
-        regs_value: RefCell::new(Value::unset()),
-    };
-    wrap_match(match_class, data)
+    )
 }
 
 /// Pre-decoded subject slicing view so `findall` and `split` decode
@@ -1763,19 +2003,44 @@ type URegs = SmallVec<[(usize, usize); 4]>;
 /// The state of a `re.Match` object.
 pub(super) struct MatchData {
     pattern: Value,
-    pub(super) pat: Rc<PatternData>,
+    pub(super) pat: Option<Rc<PatternData>>,
     pub(super) subj: Subject,
     pos: usize,
     endpos: usize,
     /// `mark`: the character span of every group, `(-1, -1)` when unmatched.
     regs: Regs,
-    /// The unit spans, when they differ from the character spans (`None` when `!wide`).
+    /// The unit spans, when they differ from the character spans (`None` or empty when `!wide`).
     uregs: Option<Box<URegs>>,
     lastindex: i32,
     regs_value: RefCell<Value>,
 }
 
 impl MatchData {
+    fn empty() -> Self {
+        MatchData {
+            pattern: Value::unset(),
+            pat: None,
+            subj: Subject {
+                original: Value::unset(),
+                backing: Value::unset(),
+                is_bytes: false,
+                wide: false,
+                byte_len: 0,
+            },
+            pos: 0,
+            endpos: 0,
+            regs: SmallVec::new(),
+            uregs: None,
+            lastindex: -1,
+            regs_value: RefCell::new(Value::unset()),
+        }
+    }
+
+    #[inline]
+    fn pat(&self) -> &Rc<PatternData> {
+        self.pat.as_ref().expect("live MatchData has PatternData")
+    }
+
     /// The unit span of group `index` when it matched.
     #[inline]
     pub(super) fn units(&self, index: usize) -> Option<(usize, usize)> {
@@ -1783,9 +2048,10 @@ impl MatchData {
         if from < 0 {
             return None;
         }
-        Some(match &self.uregs {
-            Some(uregs) => uregs[index],
-            None => (from as usize, to as usize),
+        Some(if self.subj.wide {
+            self.uregs.as_deref().expect("wide match has uregs")[index]
+        } else {
+            (from as usize, to as usize)
         })
     }
 
@@ -1799,7 +2065,8 @@ impl MatchData {
     }
 }
 
-/// Borrow `&MatchData` directly without cloning the native-state `Rc`.
+/// Borrow `&MatchData` directly without cloning the native-state `Rc` or
+/// performing a dynamic `Any::type_id` downcast.
 /// Only use on pure-Rust paths that do not invoke Python callbacks.
 #[inline]
 fn with_match_data_direct<R>(value: &Value, f: impl FnOnce(&MatchData) -> R) -> Option<R> {
@@ -1807,9 +2074,16 @@ fn with_match_data_direct<R>(value: &Value, f: impl FnOnce(&MatchData) -> R) -> 
         return None;
     };
     let inst = inst_rc.borrow();
-    let state = inst.attrs.native_state_inline()?;
-    let borrow = state.try_borrow().ok()?;
-    borrow.downcast_ref::<MatchData>().map(f)
+    let state = inst.attrs.native_state_inline_ops()?;
+    if !is_match_ops(state.ops) {
+        return None;
+    }
+    // SAFETY: `is_match_ops(state.ops)` verifies private `MATCH_DATA_OPS`,
+    // which is only ever paired with `MatchData`.
+    let borrow = unsafe { state.cell_unchecked::<MatchData>() }
+        .try_borrow()
+        .ok()?;
+    Some(f(&borrow))
 }
 
 /// Borrow `&MatchData` via `try_with_native_state` (dropping the `PyInstance`
@@ -1835,7 +2109,7 @@ fn match_index_fast(data: &MatchData, index: &Value) -> Option<Result<usize>> {
         ValueKind::Bool(b) => i64::from(b),
         ValueKind::Str(name) => {
             return Some(
-                data.pat
+                data.pat()
                     .groupindex
                     .get(name)
                     .map(|&i| i as usize)
@@ -1862,7 +2136,7 @@ fn match_index(interp: &mut Interpreter, data: &MatchData, index: &Value) -> Res
     // A `str` subclass names a group; anything with `__index__` is a
     // number; everything else is looked up in `groupindex`.
     if let Some(name) = builtin_data_backing(index).filter(Value::is_str) {
-        return match name.as_str().and_then(|n| data.pat.groupindex.get(n)) {
+        return match name.as_str().and_then(|n| data.pat().groupindex.get(n)) {
             Some(&i) => Ok(i as usize),
             None => Err(no_such_group()),
         };
@@ -2152,7 +2426,7 @@ pub(super) fn match_groupdict(args: &[ExpandedCallArg]) -> Result<Value> {
     with_match_data_direct(this, |data| {
         let default = parse_default_arg("groupdict", rest)?;
         let dict = Value::dict(PyDict::default());
-        for (name, &index) in &data.pat.groupindex {
+        for (name, &index) in &data.pat().groupindex {
             dict.dict_insert(PyKey::str_from(name), data.slice(index as usize, &default))?;
         }
         Ok(dict)
@@ -2236,7 +2510,7 @@ pub(super) fn match_expand(interp: &mut Interpreter, args: &[ExpandedCallArg]) -
                 required(&slots[0])
             }
         };
-        let compiled = template::compile(interp, &data.pat, &repl)?;
+        let compiled = template::compile(interp, data.pat(), &repl)?;
         let mut out = template::Joiner::new(compiled.is_bytes, 0);
         template::expand_into(interp, &compiled, &data.subj, &mut out, |index| {
             data.units(index)
@@ -2269,7 +2543,7 @@ pub(super) fn match_attr(this: &Value, name: &str) -> Result<Value> {
         "lastgroup" => {
             let name = usize::try_from(data.lastindex)
                 .ok()
-                .and_then(|index| data.pat.indexgroup.get(index))
+                .and_then(|index| data.pat().indexgroup.get(index))
                 .and_then(Option::as_ref);
             match name {
                 Some(name) => Value::string(name),
@@ -2315,7 +2589,13 @@ pub(super) fn match_repr(interp: &mut Interpreter, args: &[ExpandedCallArg]) -> 
 
 #[cfg(test)]
 mod layout_tests {
-    use super::MatchData;
+    use super::{MatchData, POOL_MATCH_DATA, POOL_MATCH_DATA_CAP};
+    use crate::interpreter::Interpreter;
+    use crate::value::ValueKind;
+
+    fn pool_len() -> usize {
+        POOL_MATCH_DATA.with(|pool| pool.borrow().len())
+    }
 
     #[test]
     fn match_data_compact_size() {
@@ -2324,5 +2604,51 @@ mod layout_tests {
             "MatchData grew to {} bytes",
             std::mem::size_of::<MatchData>()
         );
+    }
+
+    #[test]
+    fn match_data_pool_recycles_and_wires_pattern_fast_methods() {
+        std::thread::spawn(|| {
+            assert_eq!(pool_len(), 0);
+            let mut interp = Interpreter::default();
+            let re_mod = interp.load_module("re").expect("re module");
+            let pat_cls_val = interp.get_attr(&re_mod, "Pattern").expect("Pattern class");
+            let ValueKind::PyClass(pat_cls) = pat_cls_val.kind() else {
+                panic!("re.Pattern must be a class");
+            };
+            for (method, expected) in [
+                ("search", "re.Pattern.search"),
+                ("match", "re.Pattern.match"),
+                ("fullmatch", "re.Pattern.fullmatch"),
+            ] {
+                let attr = crate::interpreter::lookup_class_attr(pat_cls, method).expect(method);
+                assert!(
+                    matches!(attr.kind(), ValueKind::BuiltinFunction(n) if n == expected),
+                    "unexpected Pattern.{method} registry name: {attr:?}"
+                );
+            }
+
+            // Run both ASCII and non-ASCII matches and verify pool reuse + cap.
+            let (stmts, _) = Interpreter::parse_source_to_stmts_with_linenos(concat!(
+                "import re\n",
+                "p = re.compile(r'(\\w+)')\n",
+                "for _ in range(32):\n",
+                "    m = p.search('こんにちは世界 abc')\n",
+                "    assert m.span() == (0, 7)\n",
+                "    assert m.group(1) == 'こんにちは世界'\n",
+                "ms = [p.search('αβγ def') for _ in range(24)]\n",
+                "assert all(m.group(0) == 'αβγ' for m in ms)\n",
+                "ms.clear()\n",
+            ))
+            .expect("parse re pool smoke");
+            interp.exec_program(&stmts, false).expect("re pool smoke");
+            let parked = pool_len();
+            assert!(
+                (1..=POOL_MATCH_DATA_CAP).contains(&parked),
+                "expected 1..={POOL_MATCH_DATA_CAP} parked MatchData cells, got {parked}"
+            );
+        })
+        .join()
+        .expect("match_data pool test thread");
     }
 }

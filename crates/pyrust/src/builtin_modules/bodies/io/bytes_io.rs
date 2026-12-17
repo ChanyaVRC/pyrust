@@ -14,8 +14,55 @@ use super::open_helpers::{
     parse_truncate_arg, require_no_args, require_one_arg, user_at_most_one,
 };
 
+static BYTESIO_FAST_METHODS_INSTALLED: std::sync::Once = std::sync::Once::new();
+
 pub(super) fn register_fast_init() {
     crate::interpreter::install_native_init_fast("io.BytesIO.__init__", init_fast);
+    BYTESIO_FAST_METHODS_INSTALLED.call_once(|| {
+        use crate::interpreter::DirectNativeMethod;
+        DirectNativeMethod::install_fast_method("io.BytesIO.readline", readline_fast);
+        DirectNativeMethod::install_fast_method("io.BytesIO.write", write_fast);
+        DirectNativeMethod::install_fast_method("io.BytesIO.getvalue", getvalue_fast);
+    });
+}
+
+fn readline_fast(_interp: &mut Interpreter, this: &Value, args: &[Value]) -> Result<Option<Value>> {
+    let ValueKind::PyInstance(inst) = this.kind() else {
+        return Ok(None);
+    };
+    let size_limit = match args {
+        [] => None,
+        [arg] => match arg.kind() {
+            ValueKind::None => None,
+            ValueKind::Int(n) if n < 0 => None,
+            ValueKind::Int(n) => Some(usize::try_from(n).unwrap_or(usize::MAX)),
+            ValueKind::Bool(b) => Some(usize::from(b)),
+            _ => return Ok(None),
+        },
+        _ => return Ok(None),
+    };
+    bytes_buffer::read_line(inst, size_limit, "io.BytesIO.readline").map(Some)
+}
+
+fn write_fast(_interp: &mut Interpreter, this: &Value, args: &[Value]) -> Result<Option<Value>> {
+    let (ValueKind::PyInstance(inst), [arg]) = (this.kind(), args) else {
+        return Ok(None);
+    };
+    let ValueKind::Bytes(bytes) = arg.kind() else {
+        return Ok(None);
+    };
+    let n_written = bytes_buffer::write(inst, bytes)?;
+    Ok(Some(Value::int(n_written as i64)))
+}
+
+fn getvalue_fast(_interp: &mut Interpreter, this: &Value, args: &[Value]) -> Result<Option<Value>> {
+    if !args.is_empty() {
+        return Ok(None);
+    }
+    let ValueKind::PyInstance(inst) = this.kind() else {
+        return Ok(None);
+    };
+    bytes_buffer::contents(inst, "io.BytesIO.getvalue").map(Some)
 }
 
 fn init_fast(
@@ -24,19 +71,23 @@ fn init_fast(
     plan: &PlainClassPlan,
     args: &[Value],
 ) -> Result<Option<Value>> {
-    let initial: &[u8] = match args {
-        [] => &[],
-        [arg] => match arg.kind() {
-            ValueKind::Bytes(bytes) => bytes.as_slice(),
-            _ => return Ok(None),
-        },
-        _ => return Ok(None),
-    };
-    let instance = interp.allocate_plain_aux_instance(class, plan);
-    if let ValueKind::PyInstance(inst) = instance.kind() {
-        bytes_buffer::initialize_from_slice(inst, initial);
+    match args {
+        [] => {
+            let instance = interp.allocate_plain_aux_instance(class, plan);
+            if let ValueKind::PyInstance(inst) = instance.kind() {
+                bytes_buffer::initialize_from_slice(inst, &[]);
+            }
+            Ok(Some(instance))
+        }
+        [arg] if matches!(arg.kind(), ValueKind::Bytes(_)) => {
+            let instance = interp.allocate_plain_aux_instance(class, plan);
+            if let ValueKind::PyInstance(inst) = instance.kind() {
+                bytes_buffer::initialize_borrowed(inst, arg.clone());
+            }
+            Ok(Some(instance))
+        }
+        _ => Ok(None),
     }
-    Ok(Some(instance))
 }
 
 pub(super) fn init(
@@ -57,7 +108,7 @@ pub(super) fn init(
     }
     match user.first() {
         Some(a) => match a.value.kind() {
-            ValueKind::Bytes(bytes) => bytes_buffer::initialize_from_slice(&inst, bytes.as_slice()),
+            ValueKind::Bytes(_) => bytes_buffer::initialize_borrowed(&inst, a.value.clone()),
             _ => match crate::interpreter::try_extract_buffer_bytes(interp, &a.value)? {
                 Some(bytes) => bytes_buffer::initialize(&inst, bytes),
                 None => {

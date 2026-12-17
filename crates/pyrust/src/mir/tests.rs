@@ -3274,3 +3274,66 @@ def f(kind, k):
         rhs_code.insns
     );
 }
+
+#[test]
+fn mir_v17_d2_module_scope_active_locals_scale_and_control_flow() {
+    use crate::bytecode::validate::validate_bytecode_invariants;
+
+    // 1. Straight-line 2,000 distinct module-level bindings (`straight_line_2000`):
+    //    must lower cleanly in O(N) time, verify in MIR, and pass bytecode invariants.
+    let mut src_2000 = String::with_capacity(2000 * 16);
+    for i in 0..2000 {
+        src_2000.push_str(&format!("v_{i} = {i}\n"));
+    }
+    src_2000.push_str("res = v_0 + v_999 + v_1999\nassert res == 2998\n");
+
+    let (stmts_2000, linenos_2000) =
+        Interpreter::parse_source_to_stmts_with_linenos(&src_2000).expect("parse 2000");
+    let mut mir_2000 =
+        lower_ast_to_mir(&stmts_2000, &linenos_2000, "<straight_2000>").expect("lower 2000");
+    verify_mir(&mir_2000).expect("verify_mir 2000 pre");
+    run_mir_passes(&mut mir_2000);
+    verify_mir(&mir_2000).expect("verify_mir 2000 post");
+    let code_2000 = lower_mir_to_fncode(&mir_2000);
+    assert_eq!(validate_bytecode_invariants(&code_2000), Ok(()));
+
+    let mut interp = Interpreter::default();
+    interp.exec_program(&stmts_2000, false).expect("exec 2000");
+
+    // 2. Module-level branching, nested loops, try/except, and SyncModuleGlobal
+    //    functions must preserve exact runtime semantics after O(N) invalidation.
+    let complex = "\
+g = 1
+h = 2
+def bump(k):
+    global g, h
+    if k % 2 == 0:
+        g += k
+    else:
+        h += k
+    return g + h
+
+acc = 0
+for i in range(6):
+    for j in range(3):
+        try:
+            if j == 1:
+                raise ValueError('skip')
+            acc += bump(i + j)
+        except ValueError:
+            acc += g
+assert (g, h, acc) == (19, 26, 283)
+";
+    let (stmts_c, linenos_c) =
+        Interpreter::parse_source_to_stmts_with_linenos(complex).expect("parse complex");
+    let mut mir_complex =
+        lower_ast_to_mir(&stmts_c, &linenos_c, "<complex>").expect("lower complex");
+    verify_mir(&mir_complex).expect("verify_mir complex pre");
+    run_mir_passes(&mut mir_complex);
+    verify_mir(&mir_complex).expect("verify_mir complex post");
+    let code_complex = lower_mir_to_fncode(&mir_complex);
+    assert_eq!(validate_bytecode_invariants(&code_complex), Ok(()));
+
+    let mut interp2 = Interpreter::default();
+    interp2.exec_program(&stmts_c, false).expect("exec complex");
+}

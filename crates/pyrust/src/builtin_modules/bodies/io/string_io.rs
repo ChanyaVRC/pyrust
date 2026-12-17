@@ -107,8 +107,55 @@ fn parse_init_args(user: &[ExpandedCallArg]) -> Result<(String, Newline)> {
     Ok((initial, newline))
 }
 
+static STRINGIO_FAST_METHODS_INSTALLED: std::sync::Once = std::sync::Once::new();
+
 pub(super) fn register_fast_init() {
     crate::interpreter::install_native_init_fast("io.StringIO.__init__", init_fast);
+    STRINGIO_FAST_METHODS_INSTALLED.call_once(|| {
+        use crate::interpreter::DirectNativeMethod;
+        DirectNativeMethod::install_fast_method("io.StringIO.readline", readline_fast);
+        DirectNativeMethod::install_fast_method("io.StringIO.write", write_fast);
+        DirectNativeMethod::install_fast_method("io.StringIO.getvalue", getvalue_fast);
+    });
+}
+
+fn readline_fast(_interp: &mut Interpreter, this: &Value, args: &[Value]) -> Result<Option<Value>> {
+    let ValueKind::PyInstance(inst) = this.kind() else {
+        return Ok(None);
+    };
+    let size_limit = match args {
+        [] => None,
+        [arg] => match arg.kind() {
+            ValueKind::None => None,
+            ValueKind::Int(n) if n < 0 => None,
+            ValueKind::Int(n) => Some(usize::try_from(n).unwrap_or(usize::MAX)),
+            ValueKind::Bool(b) => Some(usize::from(b)),
+            _ => return Ok(None),
+        },
+        _ => return Ok(None),
+    };
+    string_buffer::read_line(inst, size_limit, "io.StringIO.readline").map(Some)
+}
+
+fn write_fast(_interp: &mut Interpreter, this: &Value, args: &[Value]) -> Result<Option<Value>> {
+    let (ValueKind::PyInstance(inst), [arg]) = (this.kind(), args) else {
+        return Ok(None);
+    };
+    let ValueKind::Str(s) = arg.kind() else {
+        return Ok(None);
+    };
+    let n_written = string_buffer::write(inst, s)?;
+    Ok(Some(Value::int(n_written as i64)))
+}
+
+fn getvalue_fast(_interp: &mut Interpreter, this: &Value, args: &[Value]) -> Result<Option<Value>> {
+    if !args.is_empty() {
+        return Ok(None);
+    }
+    let ValueKind::PyInstance(inst) = this.kind() else {
+        return Ok(None);
+    };
+    string_buffer::getvalue(inst).map(Some)
 }
 
 fn init_fast(
