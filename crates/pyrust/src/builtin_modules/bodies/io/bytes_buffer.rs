@@ -25,13 +25,25 @@ use pyrust_builtins::bytearray::ByteArrayBuffer;
 use pyrust_core::{InlineNativeStateOps, InlineOpsCell, InlineOpsStateRc, NativeLoopStep};
 
 use crate::error::{PyError, Result};
-use crate::value::{PyInstance, Value};
+use crate::value::{PyInstance, Value, ValueKind};
 
 use super::open_helpers::closed_error_dot;
+
+#[inline]
+fn borrowed_slice(value: &Value) -> &[u8] {
+    match value.kind() {
+        ValueKind::Bytes(bytes) => bytes.as_slice(),
+        _ => unreachable!("BytesBacking::Borrowed only holds exact bytes Values"),
+    }
+}
 
 enum BytesBacking {
     /// Unexported backing buffer: zero extra `Rc<RefCell<...>>` or export counter.
     Inline(Vec<u8>),
+    /// Copy-on-write reference to an immutable exact `bytes` `Value` supplied to
+    /// `BytesIO(b)`. Any mutating op (`write`, `truncate`, `getbuffer`)
+    /// promotes this to `Inline` or `Shared` before modifying the bytes.
+    Borrowed(Value),
     /// Promoted lazily by `getbuffer()` so `memoryview` shares the buffer and
     /// tracks active exports.
     Shared {
@@ -44,7 +56,7 @@ impl BytesBacking {
     #[inline]
     fn check_resizable(&self) -> Result<()> {
         match self {
-            BytesBacking::Inline(_) => Ok(()),
+            BytesBacking::Inline(_) | BytesBacking::Borrowed(_) => Ok(()),
             BytesBacking::Shared { exports, .. } => {
                 pyrust_builtins::bytearray::check_resizable(exports)
             }
@@ -62,13 +74,22 @@ impl BytesBacking {
                 *self = BytesBacking::Shared { buf, exports };
                 handle
             }
+            BytesBacking::Borrowed(val) => {
+                let data = borrowed_slice(val).to_vec();
+                let buf = Rc::new(RefCell::new(data));
+                let exports = Rc::new(Cell::new(0));
+                let handle = (Rc::clone(&buf), Rc::clone(&exports));
+                *self = BytesBacking::Shared { buf, exports };
+                handle
+            }
         }
     }
 
-    fn clone_bytes(&self) -> Vec<u8> {
+    fn clone_backing(&self) -> BytesBacking {
         match self {
-            BytesBacking::Inline(vec) => vec.clone(),
-            BytesBacking::Shared { buf, .. } => buf.borrow().clone(),
+            BytesBacking::Inline(vec) => BytesBacking::Inline(vec.clone()),
+            BytesBacking::Borrowed(val) => BytesBacking::Borrowed(val.clone()),
+            BytesBacking::Shared { buf, .. } => BytesBacking::Inline(buf.borrow().clone()),
         }
     }
 
@@ -76,6 +97,7 @@ impl BytesBacking {
     fn len(&self) -> usize {
         match self {
             BytesBacking::Inline(vec) => vec.len(),
+            BytesBacking::Borrowed(val) => borrowed_slice(val).len(),
             BytesBacking::Shared { buf, .. } => buf.borrow().len(),
         }
     }
@@ -84,6 +106,7 @@ impl BytesBacking {
     fn with_slice<R>(&self, f: impl FnOnce(&[u8]) -> R) -> R {
         match self {
             BytesBacking::Inline(vec) => f(vec.as_slice()),
+            BytesBacking::Borrowed(val) => f(borrowed_slice(val)),
             BytesBacking::Shared { buf, .. } => {
                 let guard = buf.borrow();
                 f(guard.as_slice())
@@ -95,6 +118,14 @@ impl BytesBacking {
     fn with_vec_mut<R>(&mut self, f: impl FnOnce(&mut Vec<u8>) -> R) -> R {
         match self {
             BytesBacking::Inline(vec) => f(vec),
+            BytesBacking::Borrowed(val) => {
+                let data = borrowed_slice(val).to_vec();
+                *self = BytesBacking::Inline(data);
+                let BytesBacking::Inline(vec) = self else {
+                    unreachable!()
+                };
+                f(vec)
+            }
             BytesBacking::Shared { buf, .. } => {
                 let mut guard = buf.borrow_mut();
                 f(&mut guard)
@@ -114,6 +145,15 @@ impl BytesIoState {
     fn new(initial: Vec<u8>) -> Self {
         BytesIoState {
             backing: BytesBacking::Inline(initial),
+            pos: 0,
+            closed: false,
+        }
+    }
+
+    fn new_borrowed(bytes: Value) -> Self {
+        debug_assert!(matches!(bytes.kind(), ValueKind::Bytes(_)));
+        BytesIoState {
+            backing: BytesBacking::Borrowed(bytes),
             pos: 0,
             closed: false,
         }
@@ -164,20 +204,28 @@ fn bytesio_recycle_storage(state: InlineOpsStateRc) {
     debug_assert_eq!(Rc::weak_count(&state), 0);
     // SAFETY: `bytesio_recycle_storage` is only registered on private
     // `BYTESIO_STATE_OPS`, which is only ever paired with `BytesIoState`.
-    let reusable = match unsafe { state.cell_unchecked::<BytesIoState>() }.try_borrow_mut() {
-        Ok(mut st) => match &mut st.backing {
-            BytesBacking::Inline(vec) if vec.capacity() <= POOL_BYTESIO_MAX_BUF_CAP => {
-                vec.clear();
-                st.pos = 0;
-                st.closed = false;
-                true
-            }
-            // Never retain exported `Shared` buffers (`memoryview`) or
-            // oversized buffers (`cap > 1024`).
-            BytesBacking::Inline(_) | BytesBacking::Shared { .. } => false,
-        },
-        Err(_) => false,
-    };
+    let (reusable, released_borrowed) =
+        match unsafe { state.cell_unchecked::<BytesIoState>() }.try_borrow_mut() {
+            Ok(mut st) => match &mut st.backing {
+                BytesBacking::Inline(vec) if vec.capacity() <= POOL_BYTESIO_MAX_BUF_CAP => {
+                    vec.clear();
+                    st.pos = 0;
+                    st.closed = false;
+                    (true, None)
+                }
+                BytesBacking::Borrowed(_) => {
+                    let old = std::mem::replace(&mut st.backing, BytesBacking::Inline(Vec::new()));
+                    st.pos = 0;
+                    st.closed = false;
+                    (true, Some(old))
+                }
+                // Never retain exported `Shared` buffers (`memoryview`) or
+                // oversized buffers (`cap > 1024`).
+                BytesBacking::Inline(_) | BytesBacking::Shared { .. } => (false, None),
+            },
+            Err(_) => (false, None),
+        };
+    drop(released_borrowed);
     if !reusable {
         return;
     }
@@ -209,6 +257,23 @@ fn alloc_state_from_slice(initial: &[u8]) -> InlineOpsStateRc {
     Rc::new(InlineOpsCell::new(
         &BYTESIO_STATE_OPS,
         BytesIoState::new(initial.to_vec()),
+    ))
+}
+
+#[inline]
+fn alloc_state_borrowed(bytes: Value) -> InlineOpsStateRc {
+    debug_assert!(matches!(bytes.kind(), ValueKind::Bytes(_)));
+    if let Some(cell) = pool_bytesio_state_take() {
+        {
+            // SAFETY: `POOL_BYTESIO_STATE` only parks reset `BytesIoState` cells.
+            let mut st = unsafe { cell.cell_unchecked::<BytesIoState>() }.borrow_mut();
+            st.backing = BytesBacking::Borrowed(bytes);
+        }
+        return cell;
+    }
+    Rc::new(InlineOpsCell::new(
+        &BYTESIO_STATE_OPS,
+        BytesIoState::new_borrowed(bytes),
     ))
 }
 
@@ -256,7 +321,7 @@ fn bytesio_copy_storage(state: &InlineOpsStateRc) -> Option<InlineOpsStateRc> {
     // paired with `BytesIoState` in `InlineOpsCell::new`.
     let st = unsafe { state.cell_unchecked::<BytesIoState>() }.borrow();
     let cloned = BytesIoState {
-        backing: BytesBacking::Inline(st.backing.clone_bytes()),
+        backing: st.backing.clone_backing(),
         pos: st.pos,
         closed: st.closed,
     };
@@ -276,6 +341,18 @@ fn bytesio_loop_step(state: &InlineOpsStateRc) -> NativeLoopStep {
     let pos = st.pos;
     let next = match &st.backing {
         BytesBacking::Inline(buffer) => {
+            let total = buffer.len();
+            let start = clamp_start(pos, total);
+            if start >= total {
+                None
+            } else {
+                let rest = &buffer[start..];
+                let count = memchr::memchr(b'\n', rest).map_or(rest.len(), |index| index + 1);
+                Some((Value::bytes_from_slice(&rest[..count]), start + count))
+            }
+        }
+        BytesBacking::Borrowed(val) => {
+            let buffer = borrowed_slice(val);
             let total = buffer.len();
             let start = clamp_start(pos, total);
             if start >= total {
@@ -381,6 +458,13 @@ pub(super) fn initialize_from_slice(inst: &Rc<RefCell<PyInstance>>, initial: &[u
 }
 
 #[inline]
+pub(super) fn initialize_borrowed(inst: &Rc<RefCell<PyInstance>>, bytes: Value) {
+    let cell = alloc_state_borrowed(bytes);
+    let replaced = inst.borrow_mut().attrs.set_native_state_inline_ops(cell);
+    replaced.recycle_or_drop();
+}
+
+#[inline]
 pub(super) fn initialize(inst: &Rc<RefCell<PyInstance>>, initial: Vec<u8>) {
     let cell = alloc_state_from_vec(initial);
     let replaced = inst.borrow_mut().attrs.set_native_state_inline_ops(cell);
@@ -402,6 +486,9 @@ pub(super) fn buffer_handle(
 pub(super) fn close(inst: &Rc<RefCell<PyInstance>>) -> Result<()> {
     let existed = try_with_state(inst, |st| -> Result<()> {
         st.backing.check_resizable()?;
+        if matches!(st.backing, BytesBacking::Borrowed(_)) {
+            st.backing = BytesBacking::Inline(Vec::new());
+        }
         st.closed = true;
         Ok(())
     })?;
@@ -425,6 +512,9 @@ pub(super) fn contents(inst: &Rc<RefCell<PyInstance>>, fn_name: &str) -> Result<
     with_state(inst, fn_name, |st| {
         if st.closed {
             return Err(closed_error_dot());
+        }
+        if let BytesBacking::Borrowed(val) = &st.backing {
+            return Ok(val.clone());
         }
         Ok(st.backing.with_slice(Value::bytes_from_slice))
     })?
@@ -454,15 +544,32 @@ pub(super) fn read(
             return Err(closed_error_dot());
         }
         let position = st.pos;
-        let (result, total, end) = st.backing.with_slice(|buffer| {
-            let total = buffer.len();
-            let start = clamp_start(position, total);
-            let end = match size {
-                None => total,
-                Some(size) => start.saturating_add(size).min(total),
-            };
-            (Value::bytes_from_slice(&buffer[start..end]), total, end)
-        });
+        let (result, total, end) = match &st.backing {
+            BytesBacking::Borrowed(val) => {
+                let buffer = borrowed_slice(val);
+                let total = buffer.len();
+                let start = clamp_start(position, total);
+                let end = match size {
+                    None => total,
+                    Some(size) => start.saturating_add(size).min(total),
+                };
+                let slice_val = if start == 0 && end == total {
+                    val.clone()
+                } else {
+                    Value::bytes_from_slice(&buffer[start..end])
+                };
+                (slice_val, total, end)
+            }
+            _ => st.backing.with_slice(|buffer| {
+                let total = buffer.len();
+                let start = clamp_start(position, total);
+                let end = match size {
+                    None => total,
+                    Some(size) => start.saturating_add(size).min(total),
+                };
+                (Value::bytes_from_slice(&buffer[start..end]), total, end)
+            }),
+        };
         advance_cursor(st, position, total, end);
         Ok(result)
     })?
@@ -648,13 +755,21 @@ pub(super) fn truncate(inst: &Rc<RefCell<PyInstance>>, size: i64, fn_name: &str)
             return Err(closed_error_dot());
         }
         st.backing.check_resizable()?;
-        st.backing.with_vec_mut(|buffer| {
-            if size < buffer.len() as i64 {
-                let new_len =
-                    usize::try_from(size).expect("truncate size is validated as non-negative");
-                buffer.truncate(new_len);
+        if size < st.backing.len() as i64 {
+            let new_len =
+                usize::try_from(size).expect("truncate size is validated as non-negative");
+            match &mut st.backing {
+                BytesBacking::Borrowed(val) => {
+                    let prefix = borrowed_slice(val)[..new_len].to_vec();
+                    st.backing = BytesBacking::Inline(prefix);
+                }
+                _ => {
+                    st.backing.with_vec_mut(|buffer| {
+                        buffer.truncate(new_len);
+                    });
+                }
             }
-        });
+        }
         // CPython reports the requested size even though truncating past EOF
         // does not extend an in-memory stream.
         Ok(size)
@@ -680,6 +795,16 @@ pub(super) fn read_into(
         let position = st.pos;
         let (read_len, total, end) = match &st.backing {
             BytesBacking::Inline(buffer) => {
+                let mut dest = dest_data.borrow_mut();
+                let total = buffer.len();
+                let start = clamp_start(position, total);
+                let read_len = (total - start).min(dest_len);
+                dest[dest_offset..dest_offset + read_len]
+                    .copy_from_slice(&buffer[start..start + read_len]);
+                (read_len, total, start + read_len)
+            }
+            BytesBacking::Borrowed(val) => {
+                let buffer = borrowed_slice(val);
                 let mut dest = dest_data.borrow_mut();
                 let total = buffer.len();
                 let start = clamp_start(position, total);
@@ -744,7 +869,7 @@ mod loop_step_tests {
     use super::{
         BYTESIO_STATE_OPS, POOL_BYTESIO_MAX_BUF_CAP, POOL_BYTESIO_STATE, POOL_BYTESIO_STATE_CAP,
         alloc_state_from_slice, buffer_handle, bytesio_recycle_storage, close, contents,
-        initialize_from_slice, seek, write,
+        initialize_borrowed, initialize_from_slice, seek, truncate, write,
     };
     use crate::interpreter::Interpreter;
     use crate::value::{PyClass, Value, ValueKind};
@@ -770,6 +895,84 @@ mod loop_step_tests {
         };
         assert_eq!(Some(name), BYTESIO_STATE_OPS.loop_step_next_name);
         assert!(BYTESIO_STATE_OPS.loop_step.is_some());
+
+        // Verify fast-method registry keys match the wired class methods.
+        let sio_cls_val = interp
+            .get_attr(&io_mod, "StringIO")
+            .expect("StringIO class");
+        let ValueKind::PyClass(sio_class) = sio_cls_val.kind() else {
+            panic!("io.StringIO must be a class");
+        };
+        for (method, expected) in [
+            ("readline", "io.StringIO.readline"),
+            ("write", "io.StringIO.write"),
+            ("getvalue", "io.StringIO.getvalue"),
+        ] {
+            let attr = crate::interpreter::lookup_class_attr(sio_class, method).expect(method);
+            assert!(
+                matches!(attr.kind(), ValueKind::BuiltinFunction(n) if n == expected),
+                "unexpected StringIO.{method} registry name: {attr:?}"
+            );
+        }
+        for (method, expected) in [
+            ("readline", "io.BytesIO.readline"),
+            ("write", "io.BytesIO.write"),
+            ("getvalue", "io.BytesIO.getvalue"),
+        ] {
+            let attr = crate::interpreter::lookup_class_attr(class, method).expect(method);
+            assert!(
+                matches!(attr.kind(), ValueKind::BuiltinFunction(n) if n == expected),
+                "unexpected BytesIO.{method} registry name: {attr:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn bytesio_borrowed_cow_and_pool_recycle() {
+        std::thread::spawn(|| {
+            assert_eq!(pool_len(), 0);
+            let cls = Rc::new(RefCell::new(PyClass::new(
+                "BytesIO",
+                "BytesIO",
+                None,
+                indexmap::IndexMap::new(),
+            )));
+            let original = Value::bytes(vec![b'a'; POOL_BYTESIO_MAX_BUF_CAP + 128]);
+            let (bio, _) = Value::py_instance_aux_tracked(Rc::clone(&cls));
+            let rc = bio.as_py_instance_rc().unwrap();
+            initialize_borrowed(rc, original.clone());
+
+            // Read-only getvalue returns identical immutable bytes without copying.
+            let gv = contents(rc, "getvalue").unwrap();
+            assert!(gv.is_identical_to(&original));
+
+            // Dropping a Borrowed BytesIO (even for >1024 B bytes) releases the
+            // borrowed Value and parks the empty cell in POOL_BYTESIO_STATE.
+            drop(bio);
+            assert_eq!(pool_len(), 1);
+
+            // COW promotion on write and truncate leaves `original` untouched.
+            let (bio2, _) = Value::py_instance_aux_tracked(Rc::clone(&cls));
+            let rc2 = bio2.as_py_instance_rc().unwrap();
+            initialize_borrowed(rc2, original.clone());
+            assert_eq!(pool_len(), 0);
+            write(rc2, b"XYZ").unwrap();
+            let gv2 = contents(rc2, "getvalue").unwrap();
+            let bytes_slice = |v: &Value| -> Vec<u8> {
+                match v.kind() {
+                    ValueKind::Bytes(b) => b.as_slice().to_vec(),
+                    _ => panic!("expected bytes, got {v:?}"),
+                }
+            };
+            assert_eq!(&bytes_slice(&gv2)[..4], b"XYZa");
+            assert_eq!(&bytes_slice(&original)[..4], b"aaaa");
+            truncate(rc2, 5, "truncate").unwrap();
+            assert_eq!(bytes_slice(&contents(rc2, "getvalue").unwrap()), b"XYZaa");
+            assert_eq!(bytes_slice(&original).len(), POOL_BYTESIO_MAX_BUF_CAP + 128);
+            drop(bio2);
+        })
+        .join()
+        .expect("bytesio borrowed cow test thread");
     }
 
     #[test]

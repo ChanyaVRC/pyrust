@@ -20,6 +20,15 @@ pub(super) struct SsaRenamer<'a> {
     pub(super) analysis: &'a SsaAnalysis,
     pub(super) mir: &'a mut MirFn,
     pub(super) stacks: Vec<Vec<Option<Val>>>,
+    /// Named locals (`< num_locals`) that may currently hold `Some(_)` at the
+    /// top of `stacks[r]`. Allows O(active) invalidation on `SyncModuleGlobal`
+    /// and handler entry instead of scanning `0..num_locals` on every op.
+    active_locals: Vec<Reg>,
+    /// Exact shadow of `stacks[r].last().copied().flatten().is_some()` for
+    /// `r < num_locals`, kept in lockstep across both pushes and block-exit pops.
+    is_active: Vec<bool>,
+    #[cfg(test)]
+    bruteforce_invalidation: bool,
 }
 
 /// Per-block instruction/stack builder active while lifting a single block.
@@ -33,8 +42,30 @@ impl BlockBuilder<'_, '_> {
     #[inline]
     pub(super) fn push_def(&mut self, r: Reg, val: Option<Val>) {
         if (r as usize) < self.renamer.stacks.len() {
-            self.renamer.stacks[r as usize].push(val);
+            self.renamer.push_stack(r, val);
             self.pushed_regs.push(r);
+        }
+    }
+
+    /// Invalidate all currently active named locals (`0..num_locals`) in
+    /// amortized O(active) time, producing the exact same `top(r)` state as
+    /// pushing `None` onto every `0..num_locals`.
+    #[inline]
+    fn invalidate_named_locals(&mut self) {
+        #[cfg(test)]
+        if self.renamer.bruteforce_invalidation {
+            for r in 0..self.renamer.num_locals {
+                self.push_def(r, None);
+            }
+            return;
+        }
+        while let Some(r) = self.renamer.active_locals.pop() {
+            let idx = r as usize;
+            if self.renamer.is_active[idx] {
+                self.renamer.is_active[idx] = false;
+                self.renamer.stacks[idx].push(None);
+                self.pushed_regs.push(r);
+            }
         }
     }
 
@@ -112,6 +143,43 @@ impl<'a> SsaRenamer<'a> {
             analysis,
             mir,
             stacks: vec![Vec::new(); num_regs],
+            active_locals: Vec::new(),
+            is_active: vec![false; num_locals as usize],
+            #[cfg(test)]
+            bruteforce_invalidation: false,
+        }
+    }
+
+    #[inline]
+    fn push_stack(&mut self, r: Reg, val: Option<Val>) {
+        let idx = r as usize;
+        self.stacks[idx].push(val);
+        if r < self.num_locals {
+            if val.is_some() {
+                if !self.is_active[idx] {
+                    self.is_active[idx] = true;
+                    self.active_locals.push(r);
+                }
+            } else {
+                self.is_active[idx] = false;
+            }
+        }
+    }
+
+    #[inline]
+    fn pop_stack(&mut self, r: Reg) {
+        let idx = r as usize;
+        self.stacks[idx].pop();
+        if r < self.num_locals {
+            let now_active = self.stacks[idx].last().copied().flatten().is_some();
+            if now_active {
+                if !self.is_active[idx] {
+                    self.is_active[idx] = true;
+                    self.active_locals.push(r);
+                }
+            } else {
+                self.is_active[idx] = false;
+            }
         }
     }
 
@@ -155,9 +223,7 @@ impl<'a> SsaRenamer<'a> {
 
         // At an exception handler block, clear named locals so reads reload from R[r].
         if builder.renamer.compact_raw[bi].is_handler {
-            for r in 0..builder.renamer.num_locals {
-                builder.push_def(r, None);
-            }
+            builder.invalidate_named_locals();
         }
 
         // Soundness guard for non-phi merges: if `bi` is not the entry block and
@@ -170,6 +236,11 @@ impl<'a> SsaRenamer<'a> {
                 let r = r_usize as Reg;
                 if !builder.renamer.analysis.def_blocks[r_usize].is_empty()
                     && !builder.renamer.analysis.def_in[bi].contains(r)
+                    && builder.renamer.stacks[r_usize]
+                        .last()
+                        .copied()
+                        .flatten()
+                        .is_some()
                 {
                     builder.push_def(r, None);
                 }
@@ -194,9 +265,7 @@ impl<'a> SsaRenamer<'a> {
             // At module / class scope, external namespace aliases may mutate
             // named locals during protocol-dispatching instructions.
             if builder.renamer.aliased_locals && insn_may_invalidate_named_locals(insn) {
-                for r in 0..builder.renamer.num_locals {
-                    builder.push_def(r, None);
-                }
+                builder.invalidate_named_locals();
             }
         }
 
@@ -253,7 +322,7 @@ impl<'a> SsaRenamer<'a> {
             {
                 for &(r, v) in bindings {
                     if (r as usize) < self.stacks.len() {
-                        self.stacks[r as usize].push(Some(v));
+                        self.push_stack(r, Some(v));
                         extra_pushes += 1;
                     }
                 }
@@ -285,7 +354,7 @@ impl<'a> SsaRenamer<'a> {
                 }
                 for &(r, _) in bindings.iter().rev() {
                     if (r as usize) < self.stacks.len() {
-                        self.stacks[r as usize].pop();
+                        self.pop_stack(r);
                     }
                 }
             }
@@ -293,7 +362,7 @@ impl<'a> SsaRenamer<'a> {
 
         // Unwind stack pushes from this block.
         for r in pushed_regs.into_iter().rev() {
-            self.stacks[r as usize].pop();
+            self.pop_stack(r);
         }
     }
 }
@@ -403,5 +472,237 @@ pub(super) fn insert_pinned_edge_bridges(
 
     if !bridges.is_empty() {
         mir.blocks.extend(bridges);
+    }
+}
+
+#[cfg(test)]
+mod active_locals_equivalence_tests {
+    use super::super::analysis::analyze_and_place_phis;
+    use super::super::cfg::build_raw_cfg;
+    use super::super::lower_fncode_to_mir;
+    use super::{SsaRenamer, insert_pinned_edge_bridges};
+    use crate::bytecode::{FnCode, Insn};
+    use crate::interpreter::Interpreter;
+    use crate::mir::ir::{BlockId, MirFn, infer_mir_types};
+    use crate::mir::print::format_mir_fn;
+    use crate::mir::verify::verify_mir;
+
+    fn lower_fncode_bruteforce(code: &FnCode) -> MirFn {
+        let insns = &code.insns;
+        let num_locals = code.num_locals;
+        let num_regs = (code.num_regs as usize).max(num_locals as usize);
+        let aliased_locals = !code.is_function_scope
+            || insns.iter().any(|i| {
+                matches!(
+                    i,
+                    Insn::SyncModuleGlobal(..)
+                        | Insn::RecordClassStore(..)
+                        | Insn::RecordClassDel(..)
+                        | Insn::LoadClassName(..)
+                )
+            });
+
+        let mut mir = MirFn {
+            qualname: code.qualname.clone(),
+            filename: code.filename.clone(),
+            first_lineno: code.first_lineno,
+            blocks: Vec::new(),
+            entry: BlockId(0),
+            val_types: Vec::new(),
+            next_val: 0,
+            num_locals,
+            num_iters: code.num_iters,
+            consts: code.consts.clone(),
+            names: code.names.clone(),
+            descs: code.descs.clone(),
+            cell_slots: code.cell_slots.clone(),
+            own_cell_count: code.own_cell_count,
+            fn_protos: code.fn_protos.clone(),
+            free_var_candidates: code.free_var_candidates.clone(),
+            is_generator: code.is_generator,
+            is_coroutine: code.is_coroutine,
+            is_class_method: code.is_class_method,
+            is_function_scope: code.is_function_scope,
+            is_nested: code.is_nested,
+            is_inlined_comp: code.is_inlined_comp,
+            comp_enclosing_locals: code.comp_enclosing_locals.clone(),
+        };
+
+        let compact_raw = build_raw_cfg(insns);
+        let analysis = analyze_and_place_phis(
+            &compact_raw,
+            insns,
+            &code.descs,
+            num_locals,
+            num_regs,
+            aliased_locals,
+            &mut mir,
+        );
+
+        let mut renamer = SsaRenamer::new(
+            &compact_raw,
+            code,
+            num_locals,
+            num_regs,
+            aliased_locals,
+            &analysis,
+            &mut mir,
+        );
+        renamer.bruteforce_invalidation = true;
+        renamer.rename_block(0);
+
+        insert_pinned_edge_bridges(&compact_raw, insns, &code.descs, &analysis.pinned, &mut mir);
+        mir.rebuild_preds();
+        infer_mir_types(&mut mir);
+        mir
+    }
+
+    fn assert_code_and_protos_identical(label: &str, code: &FnCode) {
+        let fast = lower_fncode_to_mir(code);
+        let brute = lower_fncode_bruteforce(code);
+        verify_mir(&fast).unwrap_or_else(|e| panic!("{label}: fast MIR invalid: {e}"));
+        verify_mir(&brute).unwrap_or_else(|e| panic!("{label}: brute MIR invalid: {e}"));
+        let fast_text = format_mir_fn(&fast);
+        let brute_text = format_mir_fn(&brute);
+        assert_eq!(
+            fast_text, brute_text,
+            "{label} ({}): O(N) active_locals MIR diverged from brute-force 0..num_locals",
+            code.qualname
+        );
+        for proto in &code.fn_protos {
+            assert_code_and_protos_identical(label, &proto.code);
+        }
+    }
+
+    #[test]
+    fn active_locals_invalidation_matches_bruteforce_bit_for_bit() {
+        let straight_100: String = (0..100)
+            .map(|i| format!("x_{i} = {i}\n"))
+            .chain(std::iter::once("total = x_0 + x_50 + x_99\n".to_string()))
+            .collect();
+
+        let cases: [(&str, &str); 7] = [
+            ("module_straight_line", &straight_100),
+            (
+                "module_if_else_and_siblings",
+                "\
+a = 1
+b = 2
+c = 3
+if a:
+    if b:
+        x = a + b
+        y = x * 2
+    else:
+        y = a + c
+    z = y + c
+else:
+    z = a - b
+out = z + a + b + c
+",
+            ),
+            (
+                "module_nested_loops",
+                "\
+acc = 0
+for i in range(5):
+    for j in range(4):
+        if j == 2:
+            continue
+        acc += i * 10 + j
+        if acc > 30:
+            break
+    acc += 1
+",
+            ),
+            (
+                "module_try_except_finally_del",
+                "\
+a = 10
+b = 20
+try:
+    c = a + b
+    if c > 5:
+        del a
+    d = b // (c - 30)
+except ZeroDivisionError as e:
+    a = 99
+    d = b + a
+finally:
+    done = d + b
+",
+            ),
+            (
+                "class_scope_aliased_locals",
+                "\
+class Box:
+    a = 1
+    b = a + 2
+    if b > 2:
+        c = b * 3
+    else:
+        c = 0
+    del a
+    d = b + c
+",
+            ),
+            (
+                "sync_module_global_functions",
+                "\
+g1 = 0
+g2 = 1
+def update(n):
+    global g1, g2
+    s = 0
+    for i in range(n):
+        if i % 2 == 0:
+            g1 = g1 + i
+            s += g1
+        else:
+            g2 = g2 + i
+            s += g2
+    return s + g1 + g2
+",
+            ),
+            (
+                "for_iter_fallthrough_and_invalidation",
+                "\
+def helper(v):
+    return v + 1
+
+xs = [1, 2, 3]
+res = 0
+for item in xs:
+    tmp = helper(item)
+    if tmp > 2:
+        res += tmp
+    else:
+        res += item
+",
+            ),
+        ];
+
+        for (label, src) in cases {
+            let (stmts, linenos) = Interpreter::parse_source_to_stmts_with_linenos(src)
+                .unwrap_or_else(|e| panic!("{label}: parse failed: {e}"));
+            let empty = std::collections::HashSet::new();
+            let names = crate::interpreter::collect_local_names(&[], &stmts, &empty, &empty);
+            let local_index: std::rc::Rc<std::collections::HashMap<String, crate::bytecode::Reg>> =
+                std::rc::Rc::new(
+                    (0u32..)
+                        .zip(names.iter())
+                        .map(|(i, n)| (n.clone(), i))
+                        .collect(),
+                );
+            let raw_code = crate::compiler::compile_script_with_linenos(
+                &stmts,
+                local_index,
+                false,
+                &linenos,
+                "<test>",
+            )
+            .unwrap_or_else(|e| panic!("{label}: compile failed: {e}"));
+            assert_code_and_protos_identical(label, &raw_code);
+        }
     }
 }
