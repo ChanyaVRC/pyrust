@@ -86,6 +86,7 @@ mod bytecode_verifier;
 mod cleanup;
 mod concat_and_loop_inversion;
 mod constant_folding;
+mod copy_prop_p4c;
 mod cross_jump;
 mod ctx_p2d;
 mod elimination;
