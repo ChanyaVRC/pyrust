@@ -99,499 +99,31 @@ impl<'a> FrameExitKind<'a> {
     }
 }
 
-/// Classification of how a single instruction interacts with a candidate
-/// temporary register `target_reg`.
-enum RegAccess {
-    /// Instruction reads `target_reg` (so it is live here).
-    Reads,
-    /// Instruction unconditionally overwrites `target_reg` without reading it
-    /// first (kills liveness along this path).
-    WritesOnly,
-    /// Instruction may write `target_reg` without reading it, but not on every
-    /// path (so it does not kill liveness). The register still counts as
-    /// touched: the value it gets can die on the way to the next instruction.
-    MayWrite,
-    /// Instruction does not access `target_reg`.
-    None,
-}
-
+/// Returns `true` for instructions whose register write(s) happen only on some
+/// outgoing paths, so the write does not kill liveness (`maybe_defs`) while
+/// still counting as a touch whose result can die on the way to a successor:
+///
+/// - `ForIter` / `ForIterBack` / `ForIterBackInt`: only writes `dst` on the
+///   non-exhausted branch.
+/// - `CallInlineBinOp`: only writes `dst` when the inline guard succeeds
+///   (falls through without writing otherwise).
+/// - `MatchClassPositional`: does not write the full result window when the
+///   match fails early.
+/// - `MatchExceptStar`: only writes `matched_dst` when a sub-group matches
+///   (`src_group` is also visited by `for_each_read`, so its `uses` bit
+///   dominates in backward liveness).
 #[inline]
-fn reg_in_range(target: u32, base: u32, count: u32) -> bool {
-    count > 0 && target >= base && target < base.saturating_add(count)
-}
-
-fn kw_call_name_reads(name: &crate::bytecode::KwCallName, target: u32) -> bool {
-    match name {
-        crate::bytecode::KwCallName::Callee(r) => *r == target,
-        crate::bytecode::KwCallName::Method { obj, .. } => *obj == target,
-    }
-}
-
-/// Conservative register access classification for `target` at `insn`.
-/// Returns `RegAccess::Reads` whenever `target` might be read before being
-/// overwritten, guaranteeing dead-temp scrubbing is 100% sound.
-fn insn_reg_access(
-    insn: &crate::bytecode::Insn,
-    code: &crate::bytecode::FnCode,
-    target: u32,
-) -> RegAccess {
+fn insn_writes_conditionally(insn: &crate::bytecode::Insn) -> bool {
     use crate::bytecode::Insn;
-    match insn {
-        Insn::LoadConst(dst, _)
-        | Insn::LoadGlobal(dst, _)
-        | Insn::LoadCell(dst, _)
-        | Insn::LoadClassDeref(dst, _)
-        | Insn::LoadNone(dst)
-        | Insn::ImportModule(dst, _)
-        | Insn::LoadExc(dst)
-        | Insn::MakeTypeVar(dst, _, _) => {
-            if *dst == target {
-                RegAccess::WritesOnly
-            } else {
-                RegAccess::None
-            }
-        }
-        Insn::LoadClassName(dst, local, _) => {
-            if *local != crate::bytecode::NO_CLASS_LOCAL && *local == target {
-                RegAccess::Reads
-            } else if *dst == target {
-                RegAccess::WritesOnly
-            } else {
-                RegAccess::None
-            }
-        }
-        Insn::StoreGlobal(_, src)
-        | Insn::StoreCell(_, src)
-        | Insn::DeleteAttr(src, _)
-        | Insn::JumpIfFalse(src, _)
-        | Insn::JumpIfTrue(src, _)
-        | Insn::CmpJumpIfFalseConst(src, _, _, _)
-        | Insn::CmpJumpIfTrueConst(src, _, _, _)
-        | Insn::JumpIfNotInt(src, _)
-        | Insn::JumpIfNotSeq(src, _)
-        | Insn::JumpIfNotBuiltinLen(src, _)
-        | Insn::Return(src)
-        | Insn::GetIter(_, src)
-        | Insn::CheckLocal(src, _)
-        | Insn::RaiseValue(src)
-        | Insn::RaiseExceptStarResidual(src)
-        | Insn::ImportStar(src)
-        | Insn::MatchExcept(src, _)
-        | Insn::PushExcContext(src)
-        | Insn::PrintExpr(src)
-        | Insn::RecordClassStore(src)
-        | Insn::SyncModuleGlobal(src, _)
-        | Insn::TypeIsGlobalJump { arg: src, .. } => {
-            if *src == target {
-                RegAccess::Reads
-            } else {
-                RegAccess::None
-            }
-        }
-        Insn::RaiseAssert(msg) => {
-            if *msg != crate::bytecode::NO_ASSERT_MSG && *msg == target {
-                RegAccess::Reads
-            } else {
-                RegAccess::None
-            }
-        }
-        Insn::Move(dst, src)
-        | Insn::BinOpConst(dst, src, _, _, _)
-        | Insn::BinOpImm(dst, src, _, _, _)
-        | Insn::UnaryOp(dst, _, src)
-        | Insn::MatchSeqExcluded(dst, src)
-        | Insn::MatchMapping(dst, src)
-        | Insn::GetAttr(dst, src, _)
-        | Insn::GetAttrForWith(dst, src, _, _)
-        | Insn::LenSeqOrExit(dst, src, _)
-        | Insn::BuildListReserve(dst, src)
-        | Insn::BuildDictReserve(dst, src)
-        | Insn::FormatValue(dst, src)
-        | Insn::ImportFromAttr(dst, src, _)
-        | Insn::LoadExcTraceback(dst, src)
-        | Insn::GetAwaitable(dst, src)
-        | Insn::Yield { src, dst }
-        | Insn::TypeIsGlobal { dst, arg: src, .. }
-        | Insn::CallGlobalUnary { dst, arg: src, .. }
-        | Insn::IsInstanceGlobal { dst, arg: src, .. } => {
-            if *src == target {
-                RegAccess::Reads
-            } else if *dst == target {
-                RegAccess::WritesOnly
-            } else {
-                RegAccess::None
-            }
-        }
-        Insn::BinOp(dst, a, _, b)
-        | Insn::BinOpInPlace(dst, a, _, b)
-        | Insn::GetItem(dst, a, b)
-        | Insn::GetItemSeqIntOrExit(dst, a, b, _)
-        | Insn::FormatValueSpec(dst, a, b)
-        | Insn::MakeTypeAlias(dst, _, a, b) => {
-            if *a == target || *b == target {
-                RegAccess::Reads
-            } else if *dst == target {
-                RegAccess::WritesOnly
-            } else {
-                RegAccess::None
-            }
-        }
-        Insn::SetAttr(a, _, b)
-        | Insn::SetTypeVarAttr(a, _, b)
-        | Insn::DeleteItem(a, b)
-        | Insn::CmpJumpIfFalse(a, _, b, _)
-        | Insn::CmpJumpIfTrue(a, _, b, _)
-        | Insn::CountCmpJumpTrue(a, _, b, _, _)
-        | Insn::CountCmpJumpFalse(a, _, b, _, _)
-        | Insn::RaiseFrom(a, b)
-        | Insn::SetAdd(a, b)
-        | Insn::SumStep(a, b)
-        | Insn::ListAppend(a, b)
-        | Insn::ListExtend(a, b)
-        | Insn::DictUpdate(a, b) => {
-            if *a == target || *b == target {
-                RegAccess::Reads
-            } else {
-                RegAccess::None
-            }
-        }
-        Insn::SetItem(a, b, c) => {
-            if *a == target || *b == target || *c == target {
-                RegAccess::Reads
-            } else {
-                RegAccess::None
-            }
-        }
-        Insn::GetSlice(dst, obj, base) => {
-            if *obj == target || reg_in_range(target, *base, 3) {
-                RegAccess::Reads
-            } else if *dst == target {
-                RegAccess::WritesOnly
-            } else {
-                RegAccess::None
-            }
-        }
-        Insn::BuildSlice(dst, base) => {
-            if reg_in_range(target, *base, 3) {
-                RegAccess::Reads
-            } else if *dst == target {
-                RegAccess::WritesOnly
-            } else {
-                RegAccess::None
-            }
-        }
-        Insn::BuildList(dst, base, n) | Insn::BuildTuple(dst, base, n) => {
-            if reg_in_range(target, *base, *n) {
-                RegAccess::Reads
-            } else if *dst == target {
-                RegAccess::WritesOnly
-            } else {
-                RegAccess::None
-            }
-        }
-        Insn::BuildString(dst, base, n)
-        | Insn::Concat {
-            dst,
-            base,
-            count: n,
-        } => {
-            if reg_in_range(target, *base, u32::from(*n)) {
-                RegAccess::Reads
-            } else if *dst == target {
-                RegAccess::WritesOnly
-            } else {
-                RegAccess::None
-            }
-        }
-        Insn::BuildDict(dst, base, n, _) => {
-            if reg_in_range(target, *base, n.saturating_mul(2)) {
-                RegAccess::Reads
-            } else if *dst == target {
-                RegAccess::WritesOnly
-            } else {
-                RegAccess::None
-            }
-        }
-        Insn::BuildConstKeyDict {
-            dst,
-            val_base,
-            template_idx,
-        } => {
-            let n = code.descs[*template_idx as usize]
-                .as_const_key_dict()
-                .keys
-                .len() as u32;
-            if reg_in_range(target, *val_base, n) {
-                RegAccess::Reads
-            } else if *dst == target {
-                RegAccess::WritesOnly
-            } else {
-                RegAccess::None
-            }
-        }
-        Insn::Unpack(dst_base, src, n) => {
-            if *src == target {
-                RegAccess::Reads
-            } else if reg_in_range(target, *dst_base, *n) {
-                RegAccess::WritesOnly
-            } else {
-                RegAccess::None
-            }
-        }
-        Insn::UnpackEx {
-            src,
-            before,
-            after,
-            dst_base,
-        } => {
-            let total = u32::from(*before).saturating_add(1).saturating_add(*after);
-            if *src == target {
-                RegAccess::Reads
-            } else if reg_in_range(target, *dst_base, total) {
-                RegAccess::WritesOnly
-            } else {
-                RegAccess::None
-            }
-        }
-        Insn::Call(func, argc) | Insn::CallMemo(func, argc) => {
-            if reg_in_range(target, *func, 1 + u32::from(*argc)) {
-                RegAccess::Reads
-            } else {
-                RegAccess::None
-            }
-        }
-        Insn::CallKw { func, total, .. } => {
-            if reg_in_range(target, *func, 1 + u32::from(*total)) {
-                RegAccess::Reads
-            } else {
-                RegAccess::None
-            }
-        }
-        Insn::CallMethod {
-            dst,
-            obj,
-            args_base,
-            nargs,
-            ..
-        } => {
-            if *obj == target || reg_in_range(target, *args_base, u32::from(*nargs)) {
-                RegAccess::Reads
-            } else if *dst == target {
-                RegAccess::WritesOnly
-            } else {
-                RegAccess::None
-            }
-        }
-        Insn::CallInlineBinOp(desc_idx, _) => {
-            let d = code.descs[*desc_idx as usize].as_call_inline_binop();
-            if d.callee == target || d.a == target || d.b == target {
-                RegAccess::Reads
-            } else if d.dst == target {
-                // Only conditionally writes (may fall through).
-                RegAccess::MayWrite
-            } else {
-                RegAccess::None
-            }
-        }
-        Insn::CallMethodExpanded(desc_idx) => {
-            let d = code.descs[*desc_idx as usize].as_call_method_expanded();
-            if d.obj == target || d.pos_list == target || d.kw_dict == target {
-                RegAccess::Reads
-            } else if d.dst == target {
-                RegAccess::WritesOnly
-            } else {
-                RegAccess::None
-            }
-        }
-        Insn::CallExArgs(desc_idx) => {
-            let d = code.descs[*desc_idx as usize].as_call_ex_args();
-            let pos_read = reg_in_range(target, d.func, 1 + u32::from(d.npos));
-            let kw_base = d.func.saturating_add(1).saturating_add(u32::from(d.npos));
-            let kw_read = reg_in_range(target, kw_base, u32::from(d.nkw));
-            let splat_read =
-                d.args_splat != crate::bytecode::NO_ARGS_SPLAT && d.args_splat == target;
-            let kwargs_read = d.kwargs != crate::bytecode::NO_KWARGS && d.kwargs == target;
-            if pos_read || kw_read || splat_read || kwargs_read {
-                RegAccess::Reads
-            } else {
-                RegAccess::None
-            }
-        }
-        Insn::CallMethodKw(desc_idx) => {
-            let d = code.descs[*desc_idx as usize].as_call_method_kw();
-            if d.obj == target || reg_in_range(target, d.args_base, u32::from(d.total)) {
-                RegAccess::Reads
-            } else if d.dst == target {
-                RegAccess::WritesOnly
-            } else {
-                RegAccess::None
-            }
-        }
-        Insn::LoadSuperMethod {
-            func, recv, callee, ..
-        } => {
-            if *callee == target {
-                RegAccess::Reads
-            } else if *func == target || *recv == target {
-                RegAccess::WritesOnly
-            } else {
-                RegAccess::None
-            }
-        }
-        Insn::CallSuperMethod(desc_idx) => {
-            let d = code.descs[*desc_idx as usize].as_call_super_method();
-            if d.func == target
-                || d.recv == target
-                || reg_in_range(target, d.args_base, u32::from(d.nargs))
-            {
-                RegAccess::Reads
-            } else if d.dst == target {
-                RegAccess::WritesOnly
-            } else {
-                RegAccess::None
-            }
-        }
-        Insn::LoadSpecialForWith {
-            dst, method, obj, ..
-        } => {
-            if *obj == target {
-                RegAccess::Reads
-            } else if *dst == target || *method == target {
-                RegAccess::WritesOnly
-            } else {
-                RegAccess::None
-            }
-        }
-        Insn::CallSpecialForWith { func, method, argc } => {
-            if *method == target || reg_in_range(target, *func, 1 + u32::from(*argc)) {
-                RegAccess::Reads
-            } else {
-                RegAccess::None
-            }
-        }
-        Insn::MatchClassPositional(desc_idx) => {
-            let d = code.descs[*desc_idx as usize].as_match_class_positional();
-            if d.subj == target || d.cls == target {
-                RegAccess::Reads
-            } else if reg_in_range(target, d.dst_base, d.window_len()) {
-                // The result window is not written when the match fails early.
-                RegAccess::MayWrite
-            } else {
-                RegAccess::None
-            }
-        }
-        Insn::MakeFunction(desc_idx) => {
-            let d = code.descs[*desc_idx as usize].as_make_function();
-            if reg_in_range(target, d.defs_base, d.defs_n)
-                || reg_in_range(target, d.annots_base, d.annots_n)
-            {
-                RegAccess::Reads
-            } else if d.dst == target {
-                RegAccess::WritesOnly
-            } else {
-                RegAccess::None
-            }
-        }
-        Insn::MatchExceptStar(desc_idx, _) => {
-            let d = code.descs[*desc_idx as usize].as_match_except_star();
-            if d.type_reg == target || d.src_group == target {
-                RegAccess::Reads
-            } else if d.matched_dst == target {
-                RegAccess::MayWrite
-            } else {
-                RegAccess::None
-            }
-        }
-        Insn::MakeClass(desc_idx) => {
-            let d = code.descs[*desc_idx as usize].as_make_class();
-            if reg_in_range(target, d.bases_base, d.bases_n)
-                || reg_in_range(target, d.kwarg_base, d.kwarg_n.saturating_mul(2))
-                || (d.meta_reg != crate::bytecode::NO_METACLASS && d.meta_reg == target)
-            {
-                RegAccess::Reads
-            } else if d.dst == target {
-                RegAccess::WritesOnly
-            } else {
-                RegAccess::None
-            }
-        }
-        Insn::ListExtendCall(desc_idx) => {
-            let d = code.descs[*desc_idx as usize].as_list_extend_call();
-            if d.list == target || d.src == target || kw_call_name_reads(&d.name, target) {
-                RegAccess::Reads
-            } else {
-                RegAccess::None
-            }
-        }
-        Insn::DictMergeKwCall(desc_idx) => {
-            let d = code.descs[*desc_idx as usize].as_dict_merge_kw_call();
-            if d.dict == target || d.src == target || kw_call_name_reads(&d.name, target) {
-                RegAccess::Reads
-            } else {
-                RegAccess::None
-            }
-        }
-        Insn::SetItemKwCall(desc_idx) => {
-            let d = code.descs[*desc_idx as usize].as_set_item_kw_call();
-            if d.dict == target
-                || d.key == target
-                || d.val == target
-                || kw_call_name_reads(&d.name, target)
-            {
-                RegAccess::Reads
-            } else {
-                RegAccess::None
-            }
-        }
-        Insn::YieldFrom {
-            iter_reg,
-            sent_reg,
-            result_reg,
-        } => {
-            if *iter_reg == target || *sent_reg == target {
-                RegAccess::Reads
-            } else if *result_reg == target {
-                RegAccess::WritesOnly
-            } else {
-                RegAccess::None
-            }
-        }
-        Insn::ForIter(dst, _, _)
-        | Insn::ForIterBack(dst, _, _)
-        | Insn::ForIterBackInt(dst, _, _) => {
-            if *dst == target {
-                // Only writes on the non-exhausted branch.
-                RegAccess::MayWrite
-            } else {
-                RegAccess::None
-            }
-        }
-        Insn::DeleteLocal(reg, _, _) => {
-            if *reg == target {
-                RegAccess::WritesOnly
-            } else {
-                RegAccess::None
-            }
-        }
-        Insn::DeleteCell(..)
-        | Insn::DeleteName(_)
-        | Insn::PushTypeParamEnv
-        | Insn::PopTypeParamEnv
-        | Insn::Jump(_)
-        | Insn::JumpIfIterNotIntRange(..)
-        | Insn::JumpIfIterNotIndexedSeq(..)
-        | Insn::JumpIfIterNotPairCursor(..)
-        | Insn::JumpIfIterNotEnumerate(..)
-        | Insn::JumpIfIterNotIntRangeExact(..)
-        | Insn::ReturnNone
-        | Insn::RaiseReRaise
-        | Insn::SetupExcept(_)
-        | Insn::PopExcept
-        | Insn::EndExcept
-        | Insn::PopExcContext
-        | Insn::RecordClassDel(_)
-        | Insn::DeleteModuleGlobal(_) => RegAccess::None,
-    }
+    matches!(
+        insn,
+        Insn::ForIter(..)
+            | Insn::ForIterBack(..)
+            | Insn::ForIterBackInt(..)
+            | Insn::CallInlineBinOp(..)
+            | Insn::MatchClassPositional(..)
+            | Insn::MatchExceptStar(..)
+    )
 }
 
 /// The header `ForIter` pc of a rotated `for` back-edge (`ForIterBack`,
@@ -615,6 +147,7 @@ fn rotated_for_header_pc(code: &crate::bytecode::FnCode, pc: usize) -> Option<us
 /// its exception-handler edge (if any) and its own control-flow successors.
 fn for_each_successor(code: &crate::bytecode::FnCode, pc: usize, mut f: impl FnMut(usize)) {
     use crate::bytecode::Insn;
+    use crate::bytecode::insn_meta::{InsnEffects, insn_effects, jump_offset};
     let len = code.insns.len();
     let mut push = |next_pc: usize| {
         if next_pc < len {
@@ -629,70 +162,29 @@ fn for_each_successor(code: &crate::bytecode::FnCode, pc: usize, mut f: impl FnM
         push(handler as usize);
     }
 
+    let insn = &code.insns[pc];
+    if insn_effects(insn).contains(InsnEffects::TERMINATOR) {
+        return;
+    }
+
     let next = pc + 1;
     let jump_target = |offset: i32| -> Option<usize> {
         let tgt = next as i64 + i64::from(offset);
         (tgt >= 0 && (tgt as usize) < len).then_some(tgt as usize)
     };
 
-    match &code.insns[pc] {
-        Insn::Return(_)
-        | Insn::ReturnNone
-        | Insn::RaiseAssert(_)
-        | Insn::RaiseValue(_)
-        | Insn::RaiseFrom(_, _)
-        | Insn::RaiseReRaise
-        | Insn::RaiseExceptStarResidual(_) => {}
-        Insn::Jump(off) => {
-            if let Some(t) = jump_target(*off) {
-                push(t);
-            }
-        }
-        Insn::JumpIfFalse(_, off)
-        | Insn::JumpIfTrue(_, off)
-        | Insn::CmpJumpIfFalse(_, _, _, off)
-        | Insn::CmpJumpIfTrue(_, _, _, off)
-        | Insn::CmpJumpIfFalseConst(_, _, _, off)
-        | Insn::CmpJumpIfTrueConst(_, _, _, off)
-        | Insn::JumpIfNotInt(_, off)
-        | Insn::JumpIfNotSeq(_, off)
-        | Insn::CountCmpJumpTrue(_, _, _, _, off)
-        | Insn::CountCmpJumpFalse(_, _, _, _, off)
-        | Insn::JumpIfIterNotIntRange(_, off)
-        | Insn::JumpIfIterNotIndexedSeq(_, off)
-        | Insn::JumpIfIterNotPairCursor(_, off)
-        | Insn::JumpIfIterNotEnumerate(_, off)
-        | Insn::JumpIfIterNotIntRangeExact(_, off)
-        | Insn::JumpIfNotBuiltinLen(_, off)
-        | Insn::LenSeqOrExit(_, _, off)
-        | Insn::CallInlineBinOp(_, off)
-        | Insn::ForIter(_, _, off)
-        | Insn::ForIterBack(_, _, off)
-        | Insn::SetupExcept(off)
-        | Insn::MatchExcept(_, off)
-        | Insn::MatchExceptStar(_, off)
-        | Insn::TypeIsGlobalJump { offset: off, .. } => {
-            push(next);
-            if let Some(t) = jump_target(*off) {
-                push(t);
-            }
-        }
-        Insn::GetItemSeqIntOrExit(_, _, _, off) => {
-            push(next);
-            if let Some(t) = jump_target(i32::from(*off)) {
-                push(t);
-            }
-        }
+    if !matches!(insn, Insn::Jump(_)) {
+        push(next);
+    }
+    if let Some(off) = jump_offset(insn)
+        && let Some(t) = jump_target(off)
+    {
+        push(t);
         // The fused back-edge lands on its body-start int guard or, for an
         // int element, one past it (#3726).
-        Insn::ForIterBackInt(_, _, off) => {
-            push(next);
-            if let Some(t) = jump_target(*off) {
-                push(t);
-                push(t + 1);
-            }
+        if matches!(insn, Insn::ForIterBackInt(..)) {
+            push(t + 1);
         }
-        _ => push(next),
     }
 }
 
@@ -788,22 +280,22 @@ fn iter_slot_liveness(
     let mut uses = vec![0u64; len];
     let mut defs = vec![0u64; len];
     for (pc, insn) in code.insns.iter().enumerate() {
-        match insn {
-            Insn::GetIter(slot, _) => defs[pc] |= bit(*slot),
-            Insn::ForIter(_, slot, _)
-            | Insn::ForIterBack(_, slot, _)
-            | Insn::ForIterBackInt(_, slot, _)
-            | Insn::JumpIfIterNotIntRange(slot, _)
-            | Insn::JumpIfIterNotIndexedSeq(slot, _)
-            | Insn::JumpIfIterNotPairCursor(slot, _)
-            | Insn::JumpIfIterNotEnumerate(slot, _) => uses[pc] |= bit(*slot),
-            Insn::JumpIfIterNotIntRangeExact(desc_idx, _) => {
-                uses[pc] |= code
-                    .descs
-                    .get(*desc_idx as usize)
-                    .map_or(u64::MAX, |desc| bit(desc.as_int_range_exact_guard().slot));
+        if let Insn::GetIter(slot, _) = insn {
+            defs[pc] |= bit(*slot);
+        } else {
+            crate::bytecode::insn_meta::for_each_insn_iter_slot(insn, |slot| {
+                uses[pc] |= bit(slot);
+            });
+            if let Some(desc_idx) = crate::bytecode::insn_meta::desc_idx(insn) {
+                match code.descs.get(desc_idx as usize) {
+                    Some(desc) => {
+                        crate::bytecode::insn_meta::for_each_desc_iter_slot(desc, |slot| {
+                            uses[pc] |= bit(slot);
+                        });
+                    }
+                    None => uses[pc] = u64::MAX,
+                }
             }
-            _ => {}
         }
     }
     // CPython keeps a `for` loop's iterator on the stack until control leaves
@@ -863,26 +355,43 @@ fn temp_register_liveness(
     succ: &[usize],
     succ_start: &[usize],
 ) -> (Box<[u64]>, Vec<u32>) {
+    use crate::bytecode::insn_meta::{for_each_read, for_each_write};
     use crate::bytecode::{Insn, ReleaseHint};
     let len = code.insns.len();
     let words = temps.div_ceil(64);
+    let regs_len = num_locals + temps;
 
     // Registers each instruction reads (`uses`), overwrites without reading
     // first (`defs`), or may overwrite on some paths only (`maybe_defs`).
+    // For read-modify-write registers (e.g. `Call` base, `CountCmpJump*` var,
+    // `YieldFrom.sent_reg`, `MatchExceptStar.src_group`), both `uses` and
+    // `defs`/`maybe_defs` receive the bit; `uses` dominates in `live_in = uses
+    // | (live_out & !defs)` and `live_in >= uses` in `dying`, preserving exact
+    // read-before-write liveness.
     let mut uses = vec![0u64; len * words];
     let mut defs = vec![0u64; len * words];
     let mut maybe_defs = vec![0u64; len * words];
     for (pc, insn) in code.insns.iter().enumerate() {
-        for t in 0..temps {
-            let slot = pc * words + t / 64;
-            let bit = 1u64 << (t % 64);
-            match insn_reg_access(insn, code, (num_locals + t) as u32) {
-                RegAccess::Reads => uses[slot] |= bit,
-                RegAccess::WritesOnly => defs[slot] |= bit,
-                RegAccess::MayWrite => maybe_defs[slot] |= bit,
-                RegAccess::None => {}
+        let row = pc * words;
+        for_each_read(insn, &code.descs, |reg| {
+            let r = reg as usize;
+            if r >= num_locals && r < regs_len {
+                let t = r - num_locals;
+                uses[row + t / 64] |= 1u64 << (t % 64);
             }
-        }
+        });
+        let write_table = if insn_writes_conditionally(insn) {
+            &mut maybe_defs
+        } else {
+            &mut defs
+        };
+        for_each_write(insn, &code.descs, |reg| {
+            let r = reg as usize;
+            if r >= num_locals && r < regs_len {
+                let t = r - num_locals;
+                write_table[row + t / 64] |= 1u64 << (t % 64);
+            }
+        });
     }
 
     let mut live_in = vec![0u64; len * words];
@@ -1979,69 +1488,24 @@ fn trace_jump_normal_successors(
     pc: usize,
 ) -> smallvec::SmallVec<[usize; 2]> {
     use crate::bytecode::Insn;
+    use crate::bytecode::insn_meta::{InsnEffects, insn_effects, jump_offset};
     let n = insns.len();
     let mut out = smallvec::SmallVec::new();
-    let target = |off: i32| -> Option<usize> {
+    let insn = &insns[pc];
+    if insn_effects(insn).contains(InsnEffects::TERMINATOR) {
+        return out;
+    }
+    if !matches!(insn, Insn::Jump(_)) && pc + 1 < n {
+        out.push(pc + 1);
+    }
+    // Exclude `SetupExcept`: its jump target is an exception handler entry,
+    // walked separately at `except_depth + 1` in `analyze_trace_jump`.
+    if !matches!(insn, Insn::SetupExcept(_))
+        && let Some(off) = jump_offset(insn)
+    {
         let t = pc as isize + 1 + off as isize;
-        (t >= 0 && (t as usize) < n).then_some(t as usize)
-    };
-    let next = (pc + 1 < n).then_some(pc + 1);
-    match &insns[pc] {
-        Insn::Return(_)
-        | Insn::ReturnNone
-        | Insn::RaiseAssert(_)
-        | Insn::RaiseValue(_)
-        | Insn::RaiseFrom(_, _)
-        | Insn::RaiseReRaise
-        | Insn::RaiseExceptStarResidual(_) => {}
-        Insn::Jump(off) => {
-            if let Some(t) = target(*off) {
-                out.push(t);
-            }
-        }
-        Insn::JumpIfFalse(_, off)
-        | Insn::JumpIfTrue(_, off)
-        | Insn::JumpIfNotInt(_, off)
-        | Insn::JumpIfNotSeq(_, off)
-        | Insn::JumpIfIterNotIntRange(_, off)
-        | Insn::JumpIfIterNotIndexedSeq(_, off)
-        | Insn::JumpIfIterNotPairCursor(_, off)
-        | Insn::JumpIfIterNotEnumerate(_, off)
-        | Insn::JumpIfIterNotIntRangeExact(_, off)
-        | Insn::JumpIfNotBuiltinLen(_, off)
-        | Insn::LenSeqOrExit(_, _, off)
-        | Insn::CmpJumpIfFalse(_, _, _, off)
-        | Insn::CmpJumpIfTrue(_, _, _, off)
-        | Insn::CmpJumpIfFalseConst(_, _, _, off)
-        | Insn::CmpJumpIfTrueConst(_, _, _, off)
-        | Insn::CountCmpJumpTrue(_, _, _, _, off)
-        | Insn::CountCmpJumpFalse(_, _, _, _, off)
-        | Insn::ForIter(_, _, off)
-        | Insn::ForIterBack(_, _, off)
-        | Insn::ForIterBackInt(_, _, off)
-        | Insn::CallInlineBinOp(_, off)
-        | Insn::MatchExcept(_, off)
-        | Insn::MatchExceptStar(_, off)
-        | Insn::TypeIsGlobalJump { offset: off, .. } => {
-            if let Some(nx) = next {
-                out.push(nx);
-            }
-            if let Some(t) = target(*off) {
-                out.push(t);
-            }
-        }
-        Insn::GetItemSeqIntOrExit(_, _, _, off) => {
-            if let Some(nx) = next {
-                out.push(nx);
-            }
-            if let Some(t) = target(i32::from(*off)) {
-                out.push(t);
-            }
-        }
-        _ => {
-            if let Some(nx) = next {
-                out.push(nx);
-            }
+        if t >= 0 && (t as usize) < n {
+            out.push(t as usize);
         }
     }
     out
