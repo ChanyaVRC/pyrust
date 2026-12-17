@@ -63,9 +63,10 @@ fn pass_licm(
     locs: &mut SourceLocs,
     descs: &[InsnDesc],
     num_locals: u32,
+    ctx: &mut BytecodeCtx,
 ) -> Vec<Insn> {
     let n = insns.len();
-    if n == 0 {
+    if n == 0 || !ctx.has_uncond_back_edge(&insns) {
         return insns;
     }
 
@@ -91,7 +92,6 @@ fn pass_licm(
     // Work on a mutable copy; `hoist` marks which positions to move out.
     let mut insns = insns;
 
-    let has_any_setup_except = insns.iter().any(|i| matches!(i, Insn::SetupExcept(_)));
     let mut write_count: HashMap<u32, usize> = HashMap::new();
     let mut written_scratch: Vec<u32> = Vec::new();
     let mut to_hoist: Vec<usize> = Vec::new();
@@ -177,11 +177,7 @@ fn pass_licm(
                     }
                 });
             }
-            let handler_stacks = if has_any_setup_except {
-                analyze_active_handler_stacks(&insns)
-            } else {
-                Some(Vec::new())
-            };
+            let handler_stacks = ctx.handler_stacks_if_except(&insns);
 
             // Collect indices (in order) of instructions to hoist.
             // Only consider instructions strictly within [body_start .. hoist_bound).
@@ -190,7 +186,7 @@ fn pass_licm(
                 if is_loop_invariant(
                     &insns,
                     descs,
-                    handler_stacks.as_deref(),
+                    handler_stacks,
                     body_start,
                     pc,
                     &write_count,
@@ -310,6 +306,7 @@ fn pass_licm(
                 new_insns[new_i] = rewrite_offsets_with(insn, old_i, &placement_map, target_map);
             }
             insns = new_insns;
+            ctx.invalidate_cfg();
 
             // Advance body_start past the just-hoisted instructions: they now live
             // at [old_body_start .. old_body_start+num_hoisted) and are no longer

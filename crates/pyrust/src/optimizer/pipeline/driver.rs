@@ -1,11 +1,27 @@
 fn optimize_fn_code(code: FnCode) -> FnCode {
+    let mut ctx = BytecodeCtx::new();
+    optimize_fn_code_with_ctx(code, &mut ctx)
+}
+
+fn optimize_fn_code_with_ctx(code: FnCode, ctx: &mut BytecodeCtx) -> FnCode {
+    #[cfg(test)]
+    let force_recompute = ctx.force_recompute;
+
     // Recursively optimize nested function / class bodies first.
     let fn_protos: Vec<FnProto> = code
         .fn_protos
         .into_iter()
         .map(|mut proto| {
             let inner = Rc::try_unwrap(proto.code).unwrap_or_else(|rc| (*rc).clone());
-            proto.code = Rc::new(optimize_fn_code(inner));
+            #[cfg(test)]
+            let mut child_ctx = if force_recompute {
+                BytecodeCtx::new_uncached()
+            } else {
+                BytecodeCtx::new()
+            };
+            #[cfg(not(test))]
+            let mut child_ctx = BytecodeCtx::new();
+            proto.code = Rc::new(optimize_fn_code_with_ctx(inner, &mut child_ctx));
             proto.refresh_trampoline_arity();
             proto
         })
@@ -45,17 +61,21 @@ fn optimize_fn_code(code: FnCode) -> FnCode {
     // aliases and re-entrant protocols. Keep calls explicit unless a future
     // guarded optimizer carries binding identity and frame-observability facts.
     stream.insns = pass_thread_jumps(stream.insns);
+    ctx.invalidate_cfg();
     stream.debug_assert_aligned();
-    stream.insns = pass_binop_const_fusion(stream.insns, &mut stream.locs, &descs, num_locals);
+    stream.insns = pass_binop_const_fusion(stream.insns, &mut stream.locs, &descs, num_locals, ctx);
     stream.debug_assert_aligned();
+    ctx.debug_assert_consistent(&stream.insns, "pass_binop_const_fusion");
     stream.insns = pass_fold_const_tuple(
         stream.insns,
         &mut stream.locs,
         &descs,
         num_locals,
         &mut consts,
+        ctx,
     );
     stream.debug_assert_aligned();
+    ctx.debug_assert_consistent(&stream.insns, "pass_fold_const_tuple");
     stream.insns = pass_str_method_const_fold(
         stream.insns,
         &mut stream.locs,
@@ -63,27 +83,38 @@ fn optimize_fn_code(code: FnCode) -> FnCode {
         &mut consts,
         &names,
         num_locals,
+        ctx,
     );
     stream.debug_assert_aligned();
-    stream.insns = pass_cmpjump_fusion(stream.insns, &mut stream.locs, &descs, num_locals);
+    ctx.debug_assert_consistent(&stream.insns, "pass_str_method_const_fold");
+    stream.insns = pass_cmpjump_fusion(stream.insns, &mut stream.locs, &descs, num_locals, ctx);
     stream.debug_assert_aligned();
-    stream.insns = pass_not_invert(stream.insns, &mut stream.locs, &descs, num_locals);
+    ctx.debug_assert_consistent(&stream.insns, "pass_cmpjump_fusion#1");
+    stream.insns = pass_not_invert(stream.insns, &mut stream.locs, &descs, num_locals, ctx);
     stream.debug_assert_aligned();
+    ctx.debug_assert_consistent(&stream.insns, "pass_not_invert");
     // Run cmpjump fusion again: `pass_not_invert` can expose new
     // `BinOp + Cond-Jump` pairs (e.g. when an outer `not` was stripped from
     // `not (a == b)`, leaving `BinOp(Eq) + JumpIfTrue` ready to fuse into
     // `CmpJumpIfTrue`).
-    stream.insns = pass_cmpjump_fusion(stream.insns, &mut stream.locs, &descs, num_locals);
+    stream.insns = pass_cmpjump_fusion(stream.insns, &mut stream.locs, &descs, num_locals, ctx);
     stream.debug_assert_aligned();
+    ctx.debug_assert_consistent(&stream.insns, "pass_cmpjump_fusion#2");
     // Run lightweight constant-branch elimination AFTER cmpjump fusion and
     // not-inversion so `LoadConst + CmpJumpIf*Const` produced by
     // `pass_str_method_const_fold` + `pass_cmpjump_fusion` (e.g.
     // `assert "Hi".casefold() == "hi"`) and `LoadConst + JumpIf*` exposed by
     // `pass_not_invert` both fold away cleanly.
-    stream.insns = pass_const_branch_elim(stream.insns, &mut stream.locs, &consts);
+    stream.insns = pass_const_branch_elim(stream.insns, &mut stream.locs, &consts, ctx);
     stream.debug_assert_aligned();
+    ctx.debug_assert_consistent(&stream.insns, "pass_const_branch_elim");
+    let pre_const_prop_len = stream.insns.len();
     stream.insns = pass_const_reg_prop(stream.insns, &mut stream.locs, &descs, num_locals, &consts);
+    if stream.insns.len() != pre_const_prop_len {
+        ctx.invalidate_cfg();
+    }
     stream.debug_assert_aligned();
+    ctx.debug_assert_consistent(&stream.insns, "pass_const_reg_prop");
     stream.insns = pass_concat_merge(
         stream.insns,
         &mut stream.locs,
@@ -91,12 +122,16 @@ fn optimize_fn_code(code: FnCode) -> FnCode {
         num_locals,
         &mut num_regs,
         &consts,
+        ctx,
     );
     stream.debug_assert_aligned();
-    stream.insns = pass_exit_inline(stream.insns, &mut stream.locs);
+    ctx.debug_assert_consistent(&stream.insns, "pass_concat_merge");
+    stream.insns = pass_exit_inline(stream.insns, &mut stream.locs, ctx);
     stream.debug_assert_aligned();
-    stream.insns = pass_licm(stream.insns, &mut stream.locs, &descs, num_locals);
+    ctx.debug_assert_consistent(&stream.insns, "pass_exit_inline");
+    stream.insns = pass_licm(stream.insns, &mut stream.locs, &descs, num_locals, ctx);
     stream.debug_assert_aligned();
+    ctx.debug_assert_consistent(&stream.insns, "pass_licm");
     stream.insns = pass_pre(
         stream.insns,
         &mut stream.locs,
@@ -104,16 +139,31 @@ fn optimize_fn_code(code: FnCode) -> FnCode {
         &consts,
         num_locals,
         &mut num_regs,
+        ctx,
     );
     stream.debug_assert_aligned();
-    stream.insns = pass_dead_code(stream.insns, &mut stream.locs);
+    ctx.debug_assert_consistent(&stream.insns, "pass_pre");
+    stream.insns = pass_dead_code(stream.insns, &mut stream.locs, ctx);
     stream.debug_assert_aligned();
-    stream.insns = pass_dead_store_elim(stream.insns, &mut stream.locs, &descs, num_locals);
+    ctx.debug_assert_consistent(&stream.insns, "pass_dead_code");
+    let pre_dse1_len = stream.insns.len();
+    stream.insns = pass_dead_store_elim(stream.insns, &mut stream.locs, &descs, num_locals, ctx);
+    let dse1_changed = stream.insns.len() != pre_dse1_len;
     stream.debug_assert_aligned();
+    ctx.debug_assert_consistent(&stream.insns, "pass_dead_store_elim#1");
     // Second run catches argument-prep moves that became dead after the first
-    // pass removed their consuming dead store (store-chain cascade).
-    stream.insns = pass_dead_store_elim(stream.insns, &mut stream.locs, &descs, num_locals);
-    stream.debug_assert_aligned();
+    // pass removed their consuming dead store (store-chain cascade).  When the
+    // first run removed nothing, DSE is already at a fixed point.
+    let dse_at_fixed_point = if dse1_changed {
+        let pre_dse2_len = stream.insns.len();
+        stream.insns =
+            pass_dead_store_elim(stream.insns, &mut stream.locs, &descs, num_locals, ctx);
+        stream.debug_assert_aligned();
+        ctx.debug_assert_consistent(&stream.insns, "pass_dead_store_elim#2");
+        stream.insns.len() == pre_dse2_len
+    } else {
+        true
+    };
     // Keep every module-global synchronization at its original program point.
     // An opcode does not need to be an explicit Call to re-enter Python:
     // BinOp/Cmp/GetAttr/SetItem and protocol dispatch can invoke user dunders
@@ -123,25 +173,47 @@ fn optimize_fn_code(code: FnCode) -> FnCode {
     // opcode/type facts rather than a call-opcode blacklist.
     // Tail-merging preserves each raising site's exception region, source
     // line, and PEP 657 caret span directly via `stream.locs`.
-    stream.insns = pass_cross_jump(stream.insns, &mut stream.locs);
+    let pre_cj_len = stream.insns.len();
+    stream.insns = pass_cross_jump(stream.insns, &mut stream.locs, ctx);
+    let cross_jump_changed = stream.insns.len() != pre_cj_len;
     stream.debug_assert_aligned();
-    stream.insns = pass_copy_prop(stream.insns, &mut descs, num_locals);
+    ctx.debug_assert_consistent(&stream.insns, "pass_cross_jump");
+    let (cp_insns, copy_prop_changed) =
+        pass_copy_prop_tracked(stream.insns, &mut descs, num_locals, ctx);
+    stream.insns = cp_insns;
     stream.debug_assert_aligned();
-    stream.insns = pass_dead_store_elim(stream.insns, &mut stream.locs, &descs, num_locals);
-    stream.debug_assert_aligned();
+    ctx.debug_assert_consistent(&stream.insns, "pass_copy_prop");
+    if !(dse_at_fixed_point && !cross_jump_changed && !copy_prop_changed) {
+        stream.insns =
+            pass_dead_store_elim(stream.insns, &mut stream.locs, &descs, num_locals, ctx);
+        stream.debug_assert_aligned();
+        ctx.debug_assert_consistent(&stream.insns, "pass_dead_store_elim#3");
+    }
     // Close `while True:` loops with a top or bottom `break` test with a single
     // conditional back-edge so they match the inverted-loop shape (#3676).
-    stream.insns = pass_thread_loop_exit_backedges(stream.insns, &mut stream.locs);
+    stream.insns = pass_thread_loop_exit_backedges(stream.insns, &mut stream.locs, ctx);
     stream.debug_assert_aligned();
-    stream.insns = pass_loop_inversion(stream.insns, &mut stream.locs);
+    ctx.debug_assert_consistent(&stream.insns, "pass_thread_loop_exit_backedges");
+    stream.insns = pass_loop_inversion(stream.insns, &mut stream.locs, ctx);
     stream.debug_assert_aligned();
+    ctx.debug_assert_consistent(&stream.insns, "pass_loop_inversion");
+    let pre_nop_len = stream.insns.len();
     stream.insns = pass_trivial_nop(stream.insns, &mut stream.locs);
+    if stream.insns.len() != pre_nop_len {
+        ctx.invalidate_cfg();
+    }
     stream.debug_assert_aligned();
+    ctx.debug_assert_consistent(&stream.insns, "pass_trivial_nop");
     // Guarded leaf-call inlining precedes loop versioning: its guard opcode
     // is not in the versioning whitelist, so a loop containing a call site
     // simply keeps its original form.
+    let pre_inline_len = stream.insns.len();
     stream.insns = pass_inline_leaf_binop(stream.insns, &mut stream.locs, &mut descs, &fn_protos);
+    if stream.insns.len() != pre_inline_len {
+        ctx.invalidate_cfg();
+    }
     stream.debug_assert_aligned();
+    ctx.debug_assert_consistent(&stream.insns, "pass_inline_leaf_binop");
     let versioned = pass_int_loop_version(
         stream.insns,
         &mut stream.locs,
@@ -150,9 +222,11 @@ fn optimize_fn_code(code: FnCode) -> FnCode {
         &names,
         num_locals,
         &mut num_regs,
+        ctx,
     );
     stream.insns = versioned.insns;
     stream.debug_assert_aligned();
+    ctx.debug_assert_consistent(&stream.insns, "pass_int_loop_version");
 
     // Zero-cost exception handling (CPython 3.11): build the per-pc handler
     // table from the balanced SetupExcept/PopExcept structure and strip those
@@ -160,10 +234,12 @@ fn optimize_fn_code(code: FnCode) -> FnCode {
     // On the (never-observed) bail path the stream is handed back unchanged
     // with an empty table, and the VM falls back to the dynamic
     // SetupExcept/PopExcept handler stack — always correct, never wrong.
-    let (insns, mut exc_table) = build_exc_table_with_locs(stream.insns, &mut stream.locs);
+    let (insns, mut exc_table) = build_exc_table_with_locs(stream.insns, &mut stream.locs, ctx);
     stream.insns = insns;
     stream.debug_assert_aligned();
-    let has_exc_handlers = has_exception_handlers(&stream.insns, &exc_table);
+    ctx.debug_assert_consistent(&stream.insns, "build_exc_table_with_locs");
+    let has_exc_handlers = exc_table.iter().any(|&target| target != EXC_NO_HANDLER)
+        || ctx.has_setup_except(&stream.insns);
 
     // Fuse `type(arg) is T` / `type(arg) is not T` global checks (#4154) right
     // after exception-table construction and before `for` loop rotation so
@@ -175,8 +251,10 @@ fn optimize_fn_code(code: FnCode) -> FnCode {
         &names,
         num_locals,
         &mut exc_table,
+        ctx,
     );
     stream.debug_assert_aligned();
+    ctx.debug_assert_consistent(&stream.insns, "pass_type_is_fusion");
     // Fuse global unary builtin calls (`abs`, `len`, `id`, `bool`, `ord`,
     // `chr`, `str`) and `isinstance(x, T0)` / `isinstance(x, (T0, T1))` (#4163)
     // right after `pass_type_is_fusion` and before `for` loop rotation.
@@ -187,17 +265,23 @@ fn optimize_fn_code(code: FnCode) -> FnCode {
         &names,
         num_locals,
         &mut exc_table,
+        ctx,
     );
     stream.debug_assert_aligned();
+    ctx.debug_assert_consistent(&stream.insns, "pass_builtin_call_fusion");
     // Rotate `for` loops last (#3680): the 1:1 back-edge rewrite needs the
     // final exception table and source tables, and no shape pass after this
     // point models `ForIterBack`.
-    pass_rotate_for_loops(
-        &mut stream.insns,
-        &exc_table,
-        &mut stream.locs.linenos,
-        &mut stream.locs.cols,
-    );
+    if ctx.has_uncond_back_edge(&stream.insns)
+        && !fusion_has_dynamic_except_bail(&stream.insns, &exc_table, ctx)
+    {
+        pass_rotate_for_loops(
+            &mut stream.insns,
+            &exc_table,
+            &mut stream.locs.linenos,
+            &mut stream.locs.cols,
+        );
+    }
     stream.debug_assert_aligned();
     let (insns, mut descs) = pass_compact_descs(stream.insns, descs);
     let (insns, mut consts) = pass_compact_consts(insns, &mut descs, consts);

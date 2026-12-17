@@ -48,6 +48,12 @@ fn pass_const_reg_prop(
     consts: &[Value],
 ) -> Vec<Insn> {
     debug_assert_no_late_stage_insns(&insns, "pass_const_reg_prop");
+    if !insns
+        .iter()
+        .any(|insn| matches!(insn, Insn::LoadConst(r, _) if *r >= num_locals))
+    {
+        return insns;
+    }
     // Pre-scan: count writes and record LoadConst targets.
     //
     // Use collect_writes (not writable_dst) to capture ALL write destinations,

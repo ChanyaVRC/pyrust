@@ -243,6 +243,25 @@ impl InlineBoolBuf {
             Self::Heap(vec) => vec.as_mut_slice(),
         }
     }
+
+    /// Resize and fill the buffer in place, reusing an existing heap allocation
+    /// when `self` is already `Heap` and avoiding heap allocation whenever
+    /// `len <= 128`.
+    #[inline]
+    fn reset(&mut self, len: usize, init: bool) {
+        match self {
+            Self::Inline(arr) if len <= 128 => {
+                arr[..len].fill(init);
+            }
+            Self::Inline(_) => {
+                *self = Self::Heap(vec![init; len]);
+            }
+            Self::Heap(vec) => {
+                vec.clear();
+                vec.resize(len, init);
+            }
+        }
+    }
 }
 
 /// Small stack-backed `usize` array for per-temp liveness slots (zero heap

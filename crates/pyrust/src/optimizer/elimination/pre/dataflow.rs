@@ -6,22 +6,27 @@ fn pre_jump_target(pc: usize, off: i32) -> usize {
 }
 
 /// Steps 0 & 1: Derive exception-handler regions and build basic-block CFG.
-fn pre_build_cfg(insns: &[Insn]) -> Option<PreCfg> {
+fn pre_build_cfg(insns: &[Insn], ctx: &mut BytecodeCtx) -> Option<PreCfg> {
     let n = insns.len();
-    let has_except = insns.iter().any(|i| matches!(i, Insn::SetupExcept(_)));
+    let (is_jump_target, has_except, handler_stacks) = ctx.jump_targets_and_except_stacks(insns);
     let (region_at, handler_pc_at): (Vec<u32>, Vec<usize>) = if has_except {
-        let stack_in = analyze_active_handler_stacks(insns)?;
+        let stack_in = handler_stacks?;
         let mut region_map: HashMap<Vec<usize>, u32> = HashMap::new();
         region_map.insert(Vec::new(), 0);
         let mut regions = vec![0u32; n];
         let mut handlers = vec![usize::MAX; n];
-        for (pc, stack) in stack_in.into_iter().enumerate() {
+        for (pc, stack) in stack_in.iter().enumerate() {
             if let Some(s) = stack {
                 if let Some(&h) = s.last() {
                     handlers[pc] = h;
                 }
-                let next_id = region_map.len() as u32;
-                let id = *region_map.entry(s).or_insert(next_id);
+                let id = if let Some(&existing) = region_map.get(s) {
+                    existing
+                } else {
+                    let next_id = region_map.len() as u32;
+                    region_map.insert(s.clone(), next_id);
+                    next_id
+                };
                 regions[pc] = id;
             }
         }
@@ -32,14 +37,9 @@ fn pre_build_cfg(insns: &[Insn]) -> Option<PreCfg> {
 
     let mut is_leader_buf = InlineBoolBuf::new(n, false);
     let is_leader = &mut is_leader_buf.as_mut_slice()[..n];
+    is_leader.copy_from_slice(&is_jump_target[..n]);
     is_leader[0] = true;
     for (pc, insn) in insns.iter().enumerate() {
-        if let Some(off) = insn_jump_off(insn) {
-            let target = pc as i64 + 1 + i64::from(off);
-            if target >= 0 && (target as usize) < n {
-                is_leader[target as usize] = true;
-            }
-        }
         if insn_ends_basic_block(insn) && pc + 1 < n {
             is_leader[pc + 1] = true;
         }

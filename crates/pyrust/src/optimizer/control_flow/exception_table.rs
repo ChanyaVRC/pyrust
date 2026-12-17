@@ -21,37 +21,43 @@ pub(crate) const EXC_NO_HANDLER: u32 = u32::MAX;
 /// the check is a safety net that guarantees we never produce an incorrect table.
 #[cfg(test)]
 fn build_exc_table(insns: Vec<Insn>) -> (Vec<Insn>, Vec<u32>) {
-    build_exc_table_with_locs(insns, &mut SourceLocs::empty())
+    build_exc_table_with_locs(insns, &mut SourceLocs::empty(), &mut BytecodeCtx::new())
 }
 
 /// [`build_exc_table`] updating parallel [`SourceLocs`] in lockstep when
 /// `SetupExcept`/`PopExcept` instructions are stripped.
-fn build_exc_table_with_locs(insns: Vec<Insn>, locs: &mut SourceLocs) -> (Vec<Insn>, Vec<u32>) {
+fn build_exc_table_with_locs(
+    insns: Vec<Insn>,
+    locs: &mut SourceLocs,
+    ctx: &mut BytecodeCtx,
+) -> (Vec<Insn>, Vec<u32>) {
     let n = insns.len();
     locs.debug_assert_aligned(n);
 
     // Fast out: no exception handlers at all → zero-allocation empty table,
     // nothing to strip.  The VM treats an empty `exc_table` with no
     // `SetupExcept` instructions identically to all-`EXC_NO_HANDLER`.
-    if !insns.iter().any(|i| matches!(i, Insn::SetupExcept(_))) {
+    if !ctx.has_setup_except(&insns) {
         return (insns, Vec::new());
     }
 
     // Safety net: a statically inconsistent handler stack means the per-pc table
     // would be ambiguous.  Hand the (unstripped) stream back with an empty table
     // and let the VM keep the dynamic SetupExcept/PopExcept handler stack.
-    let Some(stack_in) = analyze_active_handler_stacks(&insns) else {
-        return (insns, Vec::new());
-    };
-
+    //
     // `handler_at[pc]` (original PC space) = innermost active handler at `pc`,
     // or `usize::MAX` for none / unreachable.
     let mut handler_at: Vec<usize> = vec![usize::MAX; n];
-    for pc in 0..n {
-        if let Some(stack) = &stack_in[pc]
-            && let Some(&h) = stack.last()
-        {
-            handler_at[pc] = h;
+    {
+        let Some(stack_in) = ctx.handler_stacks(&insns) else {
+            return (insns, Vec::new());
+        };
+        for pc in 0..n {
+            if let Some(stack) = &stack_in[pc]
+                && let Some(&h) = stack.last()
+            {
+                handler_at[pc] = h;
+            }
         }
     }
 
@@ -76,6 +82,7 @@ fn build_exc_table_with_locs(insns: Vec<Insn>, locs: &mut SourceLocs) -> (Vec<In
     let new_insns = compact_with_locs(insns, locs, &keep);
     let new_len = new_insns.len();
     debug_assert_eq!(new_len, cnt);
+    ctx.invalidate_cfg();
 
     let mut exc_table = vec![EXC_NO_HANDLER; new_len];
     let mut has_any_handler = false;
@@ -107,6 +114,7 @@ fn build_exc_table_with_locs(insns: Vec<Insn>, locs: &mut SourceLocs) -> (Vec<In
 /// fallback stream.  On the latter path `build_exc_table` intentionally returns
 /// an empty table while retaining `SetupExcept`; treating that code as
 /// handler-free would incorrectly admit it to call/generator trampolines.
+#[cfg(test)]
 fn has_exception_handlers(insns: &[Insn], exc_table: &[u32]) -> bool {
     exc_table.iter().any(|&target| target != EXC_NO_HANDLER)
         || insns

@@ -3,9 +3,14 @@
 /// Remove instructions that are unreachable from `pc = 0`.
 /// Uses a BFS reachability pass that follows all possible instruction successors
 /// (both fallthrough and jump targets, including exception handler targets).
-fn pass_dead_code(insns: Vec<Insn>, locs: &mut SourceLocs) -> Vec<Insn> {
+fn pass_dead_code(insns: Vec<Insn>, locs: &mut SourceLocs, ctx: &mut BytecodeCtx) -> Vec<Insn> {
     debug_assert_no_late_stage_insns(&insns, "pass_dead_code");
     let n = insns.len();
+    // A single-block stream has no jump or early terminator before `n - 1`, so
+    // every instruction `0..n` is reachable by fallthrough from `pc = 0`.
+    if n == 0 || !ctx.has_multi_block(&insns) {
+        return insns;
+    }
     let mut reachable = vec![false; n];
     let mut queue = vec![0usize];
 
@@ -32,5 +37,9 @@ fn pass_dead_code(insns: Vec<Insn>, locs: &mut SourceLocs) -> Vec<Insn> {
         }
     }
 
-    compact_with_locs(insns, locs, &reachable)
+    let out = compact_with_locs(insns, locs, &reachable);
+    if out.len() != n {
+        ctx.invalidate_cfg();
+    }
+    out
 }

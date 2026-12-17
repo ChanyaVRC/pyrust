@@ -55,6 +55,7 @@ fn versioned_with_names_and_descs(
         names,
         0,
         &mut num_regs,
+        &mut BytecodeCtx::new(),
     );
     (res, descs)
 }
@@ -329,6 +330,7 @@ fn appended_fast_copy_preserves_direct_source_locations() {
         &[],
         0,
         &mut num_regs,
+        &mut BytecodeCtx::new(),
     );
 
     assert_eq!(locs.linenos.len(), versioned.insns.len());
@@ -379,6 +381,7 @@ fn constant_stop_fusion_allocates_one_temporary_and_uses_it() {
         &[],
         0,
         &mut num_regs,
+        &mut BytecodeCtx::new(),
     );
 
     assert_eq!(num_regs, 3);
@@ -417,6 +420,7 @@ fn constant_stop_fusion_respects_the_frame_register_limit() {
         &[],
         0,
         &mut num_regs,
+        &mut BytecodeCtx::new(),
     );
 
     assert_eq!(num_regs, MAX_FRAME_REGS);
@@ -446,6 +450,7 @@ fn interior_landing_rejects_fusion_without_allocating_a_temporary() {
         &[],
         0,
         &mut num_regs,
+        &mut BytecodeCtx::new(),
     );
 
     assert_eq!(num_regs, 2);
@@ -509,7 +514,7 @@ fn exception_table_follows_guard_and_counted_jump_edges() {
         linenos: (100..100 + input.len() as u32).collect(),
         cols: (0..input.len() as u32).map(|i| (1, i, 1, i + 1)).collect(),
     };
-    let (output, table) = build_exc_table_with_locs(input, &mut locs);
+    let (output, table) = build_exc_table_with_locs(input, &mut locs, &mut BytecodeCtx::new());
 
     assert!(
         !output
@@ -938,7 +943,7 @@ fn early_passes_reject_late_stage_opcodes_in_debug() {
     // helpers use wildcard arms).  The debug guard must fail loudly instead.
     let insns = vec![Insn::JumpIfNotInt(0, 1), Insn::ReturnNone];
     let mut descs = Vec::new();
-    let _ = pass_copy_prop(insns, &mut descs, 1);
+    let _ = pass_copy_prop(insns, &mut descs, 1, &mut BytecodeCtx::new());
 }
 
 #[test]
@@ -1259,6 +1264,7 @@ fn closed_form_constants_hold_the_exact_fold() {
         &range_names(),
         0,
         &mut num_regs,
+        &mut BytecodeCtx::new(),
     );
 
     let copies = fast_copies(&result);
@@ -1466,6 +1472,7 @@ fn closed_form_traces_a_negated_literal_bound() {
         &range_names(),
         0,
         &mut num_regs,
+        &mut BytecodeCtx::new(),
     );
 
     let guard = result
@@ -1525,6 +1532,7 @@ fn closed_form_declines_a_negated_literal_that_leaves_i64() {
         &range_names(),
         0,
         &mut num_regs,
+        &mut BytecodeCtx::new(),
     );
 
     assert!(
@@ -1562,6 +1570,7 @@ fn closed_form_declines_a_computed_bound_in_the_call_setup() {
         &range_names(),
         0,
         &mut num_regs,
+        &mut BytecodeCtx::new(),
     );
 
     assert!(
@@ -2116,6 +2125,7 @@ fn len_header_declines_when_the_call_base_aliases_a_fast_local() {
         &names,
         6,
         &mut num_regs,
+        &mut BytecodeCtx::new(),
     );
     assert_eq!(
         result.insns, input,
@@ -2431,6 +2441,7 @@ fn pair_copy_declines_direct_unpack_when_scratch_is_read_after_prefix() {
         &[],
         4,
         &mut num_regs,
+        &mut BytecodeCtx::new(),
     );
     let (_, enum_head) = enumerate_copy(&res.insns).expect("enumerate copy");
     assert!(
@@ -2675,6 +2686,7 @@ fn sub_i16_min_overflow_is_rejected_without_allocating_const_temp() {
         &[],
         0,
         &mut num_regs,
+        &mut BytecodeCtx::new(),
     );
     assert_eq!(num_regs, 2);
     assert_eq!(result.insns, input);
@@ -2701,6 +2713,7 @@ fn sub_i16_min_overflow_is_rejected_without_allocating_const_temp() {
         &[],
         0,
         &mut regs_reject,
+        &mut BytecodeCtx::new(),
     );
     assert_eq!(regs_reject, 2);
     assert_eq!(res_reject.insns, reject_const);
@@ -2721,6 +2734,7 @@ fn sub_i16_min_overflow_is_rejected_without_allocating_const_temp() {
         &[],
         0,
         &mut regs_accept,
+        &mut BytecodeCtx::new(),
     );
     assert_eq!(regs_accept, 3);
     assert!(
@@ -2951,6 +2965,7 @@ fn continue_latch_respects_interior_landing_variable_and_exception_guards() {
         &[],
         0,
         &mut num_regs,
+        &mut BytecodeCtx::new(),
     );
     assert_eq!(num_regs, 3);
     assert_eq!(res.insns, overflow_continue);

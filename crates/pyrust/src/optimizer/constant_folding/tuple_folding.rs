@@ -33,8 +33,16 @@ fn pass_fold_const_tuple(
     descs: &[InsnDesc],
     num_locals: u32,
     consts: &mut Vec<Value>,
+    ctx: &mut BytecodeCtx,
 ) -> Vec<Insn> {
     let n = insns.len();
+    if n < 2
+        || !insns
+            .iter()
+            .any(|insn| matches!(insn, Insn::BuildTuple(_, _, argc) if (1..=16).contains(argc)))
+    {
+        return insns;
+    }
     let mut transformed = insns;
     let mut keep = vec![true; n];
     // None of the instructions removed/replaced by a fold may be an incoming
@@ -42,24 +50,8 @@ fn pass_fold_const_tuple(
     // minimal counterexample: the then arm jumps directly over the else-arm's
     // LoadConst to the shared BuildTuple.  Folding the adjacent else constant
     // there would force `(else_value,)` onto both paths.
-    let mut jump_targets: HashSet<usize> = HashSet::new();
-    for (idx, insn) in transformed.iter().enumerate() {
-        if let Some(offset) = insn_jump_off(insn) {
-            let target = idx as i64 + 1 + offset as i64;
-            if target >= 0 && (target as usize) < n {
-                jump_targets.insert(target as usize);
-            }
-        }
-    }
-
-    let handler_stacks = if transformed
-        .iter()
-        .any(|i| matches!(i, Insn::SetupExcept(_)))
-    {
-        analyze_active_handler_stacks(&transformed)
-    } else {
-        Some(Vec::new())
-    };
+    let (is_jump_target, _, handler_stacks) = ctx.jump_targets_and_except_stacks(&transformed);
+    let mut dropped_any = false;
 
     let mut i = 0;
     while i < n {
@@ -67,7 +59,7 @@ fn pass_fold_const_tuple(
             let argc = argc as usize;
             if (1..=16).contains(&argc)
                 && i >= argc
-                && !(i - argc..=i).any(|idx| jump_targets.contains(&idx))
+                && !(i - argc..=i).any(|idx| is_jump_target[idx])
             {
                 // Check that insns[i-argc .. i] are LoadConst(base+j, c_j) for j in 0..argc
                 // and that all base+j >= num_locals.
@@ -111,7 +103,7 @@ fn pass_fold_const_tuple(
                                     &transformed,
                                     descs,
                                     Some(&keep),
-                                    handler_stacks.as_deref(),
+                                    handler_stacks,
                                     i + 1,
                                     reg,
                                 );
@@ -126,6 +118,7 @@ fn pass_fold_const_tuple(
                         for (j, &drop_slot) in can_drop.iter().take(argc).enumerate() {
                             if drop_slot {
                                 keep[i - argc + j] = false;
+                                dropped_any = true;
                             }
                         }
                         // Replace BuildTuple with LoadConst(dst, new_idx).
@@ -137,5 +130,10 @@ fn pass_fold_const_tuple(
         }
         i += 1;
     }
-    compact_with_locs(transformed, locs, &keep)
+    if !dropped_any {
+        return transformed;
+    }
+    let out = compact_with_locs(transformed, locs, &keep);
+    ctx.invalidate_cfg();
+    out
 }

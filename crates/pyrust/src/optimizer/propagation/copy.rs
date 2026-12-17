@@ -15,7 +15,22 @@
 /// subsequent `pass_trivial_nop`.
 ///
 /// Reference: GCC `-ftree-copy-prop`; Shi/Gregg/Beatty/Ertl *VEE'05*.
-fn pass_copy_prop(mut insns: Vec<Insn>, descs: &mut Vec<InsnDesc>, num_locals: u32) -> Vec<Insn> {
+#[cfg(test)]
+fn pass_copy_prop(
+    insns: Vec<Insn>,
+    descs: &mut Vec<InsnDesc>,
+    num_locals: u32,
+    ctx: &mut BytecodeCtx,
+) -> Vec<Insn> {
+    pass_copy_prop_tracked(insns, descs, num_locals, ctx).0
+}
+
+fn pass_copy_prop_tracked(
+    mut insns: Vec<Insn>,
+    descs: &mut Vec<InsnDesc>,
+    num_locals: u32,
+    ctx: &mut BytecodeCtx,
+) -> (Vec<Insn>, bool) {
     debug_assert_no_late_stage_insns(&insns, "pass_copy_prop");
     use std::collections::HashMap;
 
@@ -25,29 +40,29 @@ fn pass_copy_prop(mut insns: Vec<Insn>, descs: &mut Vec<InsnDesc>, num_locals: u
             .iter()
             .any(|i| matches!(i, Insn::Move(d, s) if d != s))
     {
-        return insns;
+        return (insns, false);
     }
 
-    // Step 1: mark all jump target indices so we can reset copies there.
-    let mut is_target_buf = InlineBoolBuf::new(n + 1, false);
-    let is_target = &mut is_target_buf.as_mut_slice()[..=n];
-    is_target[0] = true; // entry point is always a target
-    for (i, insn) in insns.iter().enumerate() {
-        if let Some(k) = insn_jump_off(insn) {
-            let target = (i as i64 + 1 + k as i64) as usize;
-            if target <= n {
-                is_target[target] = true;
-            }
-        }
-    }
+    // Step 1: reuse cached jump target indices from BytecodeCtx so we can reset
+    // copies at block boundaries.  Copy propagation only substitutes register
+    // operands and never alters CFG structure.
+    let is_target = ctx.is_jump_target(&insns);
 
     // Step 2: in-place forward pass (zero Vec<Insn> allocation).
-    let s = |copies: &HashMap<u32, u32>, r: u32| -> u32 { *copies.get(&r).unwrap_or(&r) };
+    let changed = std::cell::Cell::new(false);
+    let s = |copies: &HashMap<u32, u32>, r: u32| -> u32 {
+        if let Some(&canon) = copies.get(&r) {
+            changed.set(true);
+            canon
+        } else {
+            r
+        }
+    };
 
     let mut copies: HashMap<u32, u32> = HashMap::new();
 
     for (i, slot) in insns.iter_mut().enumerate() {
-        if is_target[i] {
+        if i == 0 || is_target[i] {
             copies.clear();
         }
 
@@ -322,5 +337,5 @@ fn pass_copy_prop(mut insns: Vec<Insn>, descs: &mut Vec<InsnDesc>, num_locals: u
 
         *slot = insn;
     }
-    insns
+    (insns, changed.get())
 }

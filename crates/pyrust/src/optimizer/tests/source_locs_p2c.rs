@@ -52,7 +52,15 @@ fn p2c_s10_pre_compensation_preserves_all_binop_carets_and_block_lines() {
     let consts = vec![Value::int(1), Value::int(2), Value::int(3)];
     let mut num_regs = 7;
 
-    let out = pass_pre(insns, &mut locs, &[], &consts, 7, &mut num_regs);
+    let out = pass_pre(
+        insns,
+        &mut locs,
+        &[],
+        &consts,
+        7,
+        &mut num_regs,
+        &mut BytecodeCtx::new(),
+    );
     assert_eq!(locs.linenos.len(), out.len());
     assert_eq!(locs.cols.len(), out.len());
 
@@ -108,7 +116,7 @@ fn p2c_binop_const_and_cmpjump_fusion_preserve_binop_caret_and_line() {
         ],
     };
 
-    let out = pass_binop_const_fusion(insns, &mut locs, &[], 2);
+    let out = pass_binop_const_fusion(insns, &mut locs, &[], 2, &mut BytecodeCtx::new());
     assert_eq!(out.len(), 4);
     assert!(matches!(
         out[0],
@@ -117,7 +125,7 @@ fn p2c_binop_const_and_cmpjump_fusion_preserve_binop_caret_and_line() {
     assert_eq!(locs.linenos, vec![5, 6, 7, 8]);
     assert_eq!(locs.cols[0], cmp_col);
 
-    let out = pass_cmpjump_fusion(out, &mut locs, &[], 2);
+    let out = pass_cmpjump_fusion(out, &mut locs, &[], 2, &mut BytecodeCtx::new());
     assert_eq!(out.len(), 3);
     assert!(matches!(
         out[0],
@@ -149,7 +157,7 @@ fn p2c_not_invert_recovers_operand_caret_only_when_prev_writes_src() {
             EMPTY_CARET_SPAN,
         ],
     };
-    let out = pass_not_invert(insns, &mut locs, &[], 2);
+    let out = pass_not_invert(insns, &mut locs, &[], 2, &mut BytecodeCtx::new());
     assert_eq!(out.len(), 4);
     assert!(matches!(out[1], Insn::JumpIfTrue(2, 1)));
     assert_eq!(locs.linenos, vec![10, 10, 11, 12]);
@@ -174,7 +182,7 @@ fn p2c_not_invert_recovers_operand_caret_only_when_prev_writes_src() {
             EMPTY_CARET_SPAN,
         ],
     };
-    let out2 = pass_not_invert(insns2, &mut locs2, &[], 2);
+    let out2 = pass_not_invert(insns2, &mut locs2, &[], 2, &mut BytecodeCtx::new());
     assert_eq!(out2.len(), 4);
     assert!(matches!(out2[1], Insn::JumpIfTrue(0, 1)));
     assert_eq!(locs2.cols[1], EMPTY_CARET_SPAN);
@@ -204,7 +212,7 @@ fn p2c_licm_hoisted_load_const_uses_loop_header_line_not_body_line() {
             EMPTY_CARET_SPAN,
         ],
     };
-    let out = pass_licm(insns, &mut locs, &[], 2);
+    let out = pass_licm(insns, &mut locs, &[], 2, &mut BytecodeCtx::new());
     assert!(matches!(out[0], Insn::LoadConst(5, 0)));
     assert!(matches!(
         out[1],
@@ -231,7 +239,7 @@ fn p2c_loop_inversion_and_top_break_rotation_copy_header_loc_to_backedge() {
         linenos: vec![20, 21, 21, 22],
         cols: vec![hdr_col, (21, 4, 21, 10), EMPTY_CARET_SPAN, EMPTY_CARET_SPAN],
     };
-    let out = pass_loop_inversion(insns, &mut locs);
+    let out = pass_loop_inversion(insns, &mut locs, &mut BytecodeCtx::new());
     assert!(matches!(
         out[2],
         Insn::CmpJumpIfTrue(0, BinaryOp::Lt, 1, -2)
@@ -255,7 +263,7 @@ fn p2c_loop_inversion_and_top_break_rotation_copy_header_loc_to_backedge() {
         linenos: vec![30, 31, 32, 32],
         cols: vec![brk_col, EMPTY_CARET_SPAN, (32, 4, 32, 10), EMPTY_CARET_SPAN],
     };
-    let out2 = pass_thread_loop_exit_backedges(insns2, &mut locs2);
+    let out2 = pass_thread_loop_exit_backedges(insns2, &mut locs2, &mut BytecodeCtx::new());
     // Rotated layout:
     //   0: CmpJumpIfTrue(0, Eq, 1, +2)  (line 30, brk_col)
     //   1: BinOpImm(...)                (line 32, (32,4,32,10))
@@ -287,7 +295,7 @@ fn p2c_exit_inline_copies_return_line_and_cross_jump_compacts_locs() {
         linenos: vec![2, 3, 3, 5, 6],
         cols: vec![EMPTY_CARET_SPAN; 5],
     };
-    let out = pass_exit_inline(insns, &mut locs);
+    let out = pass_exit_inline(insns, &mut locs, &mut BytecodeCtx::new());
     assert!(matches!(out[2], Insn::Return(1)));
     assert_eq!(locs.linenos[2], 6);
 
@@ -315,7 +323,7 @@ fn p2c_exit_inline_copies_return_line_and_cross_jump_compacts_locs() {
             EMPTY_CARET_SPAN,
         ],
     };
-    let cj_out = pass_cross_jump(cj_insns, &mut cj_locs);
+    let cj_out = pass_cross_jump(cj_insns, &mut cj_locs, &mut BytecodeCtx::new());
     assert_eq!(cj_out.len(), 6);
     assert_eq!(cj_locs.linenos.len(), 6);
     assert_eq!(cj_locs.cols.len(), 6);
