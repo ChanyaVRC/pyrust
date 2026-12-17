@@ -4447,4 +4447,429 @@ assert len(set(dead)) == created, (len(set(dead)), created)
         assert!(interp.tramp_arena.is_empty());
         assert!(interp.gen_drive_stack.is_empty());
     }
+
+    #[test]
+    fn safepoint_table_conditional_writes_preserve_liveness_across_non_writing_paths() {
+        use crate::ast::BinaryOp;
+        use crate::bytecode::{
+            CallInlineBinOpDesc, InsnDesc, MatchClassPositionalDesc, MatchExceptStarDesc,
+        };
+
+        // 1. ForIter / ForIterBack / ForIterBackInt only write `dst` on the
+        //    non-exhausted branch, so a prior value in `dst` that is read after
+        //    loop exit must remain live across the header/back-edge.
+        let mut loop_code = empty_code(vec![
+            Insn::LoadConst(1, 0),          // 0: r1 = prior value
+            Insn::GetIter(0, 0),            // 1: iter0 = iter(local0)
+            Insn::ForIter(1, 0, 3),         // 2: exhausted -> 6, else r1 = next
+            Insn::JumpIfNotInt(1, 2),       // 3: guard -> 6
+            Insn::Move(0, 1),               // 4: body reads r1 (r2 untouched here)
+            Insn::ForIterBackInt(1, 0, -3), // 5: back -> 3 (or skip -> 4), exhausted -> 6
+            Insn::Return(1),                // 6: reads r1 (prior value if 0 iterations)
+        ]);
+        loop_code.num_locals = 1;
+        loop_code.num_regs = 2;
+        loop_code.num_iters = 1;
+        let loop_table = super::build_safepoint_table(&loop_code, 1, 2);
+        // r1 must stay live at pc 2 (ForIter) and pc 5 (ForIterBackInt) because
+        // the exhausted path reads r1 at pc 6 without overwriting it.
+        assert!(loop_table.is_live_at(2, 1));
+        assert!(loop_table.is_live_at(5, 1));
+        assert!(loop_table.is_live_at(6, 1));
+
+        // ForIterBack (without int fusion) also preserves liveness when `dst`
+        // is live on exit, and triggers release when `dst` is dead on exit.
+        let mut dead_loop_code = empty_code(vec![
+            Insn::GetIter(0, 0),         // 0
+            Insn::ForIter(1, 0, 2),      // 1: exhausted -> 4, else r1 = next
+            Insn::Move(0, 1),            // 2: body reads r1
+            Insn::ForIterBack(1, 0, -2), // 3: back -> 2, exhausted -> 4
+            Insn::Return(0),             // 4: r1 is dead here
+        ]);
+        dead_loop_code.num_locals = 1;
+        dead_loop_code.num_regs = 2;
+        dead_loop_code.num_iters = 1;
+        let dead_loop_table = super::build_safepoint_table(&dead_loop_code, 1, 2);
+        assert!(dead_loop_table.is_live_at(2, 1));
+        assert!(!dead_loop_table.is_live_at(4, 1));
+        assert!(dead_loop_table.may_release(4));
+
+        // 2. MatchExceptStar: `type_reg` and `src_group` are read (live-in),
+        //    while `matched_dst` is a conditional write (live across no-match).
+        let mut star_code = empty_code(vec![
+            Insn::LoadConst(1, 0),       // 0: r1 = type
+            Insn::LoadConst(2, 0),       // 1: r2 = exc group
+            Insn::LoadConst(3, 0),       // 2: r3 = prior matched_dst
+            Insn::MatchExceptStar(0, 1), // 3: no-match -> 5, match -> 4
+            Insn::Move(0, 3),            // 4: matched arm reads r3
+            Insn::Return(3),             // 5: no-match arm also reads r3
+        ]);
+        star_code
+            .descs
+            .push(InsnDesc::MatchExceptStar(MatchExceptStarDesc {
+                type_reg: 1,
+                src_group: 2,
+                matched_dst: 3,
+            }));
+        star_code.num_locals = 1;
+        star_code.num_regs = 4;
+        let star_table = super::build_safepoint_table(&star_code, 1, 4);
+        assert!(star_table.is_live_at(3, 1));
+        assert!(star_table.is_live_at(3, 2));
+        assert!(star_table.is_live_at(3, 3));
+        assert!(!star_table.is_live_at(4, 1));
+        assert!(!star_table.is_live_at(4, 2));
+        assert!(star_table.may_release(4));
+        assert!(star_table.may_release(5));
+
+        // 3. CallInlineBinOp & MatchClassPositional conditional writes.
+        let mut cond_code = empty_code(vec![
+            Insn::LoadConst(1, 0),         // 0: r1 = callee/subj
+            Insn::LoadConst(2, 0),         // 1: r2 = a/cls
+            Insn::LoadConst(3, 0),         // 2: r3 = b
+            Insn::LoadConst(4, 0),         // 3: r4 = prior dst
+            Insn::CallInlineBinOp(0, 1),   // 4: inline hit -> 6, miss -> 5
+            Insn::Move(0, 4),              // 5: miss path reads prior r4
+            Insn::MatchClassPositional(1), // 6: conditionally writes r4..=r5
+            Insn::Return(4),               // 7: reads r4
+        ]);
+        cond_code
+            .descs
+            .push(InsnDesc::CallInlineBinOp(CallInlineBinOpDesc {
+                callee: 1,
+                dst: 4,
+                a: 2,
+                op: BinaryOp::Add,
+                b: 3,
+                proto: 0,
+            }));
+        cond_code
+            .descs
+            .push(InsnDesc::MatchClassPositional(MatchClassPositionalDesc {
+                dst_base: 4,
+                subj: 1,
+                cls: 2,
+                n: 1,
+                nkw: 0,
+                kwnames_idx: 0,
+            }));
+        cond_code.num_locals = 1;
+        cond_code.num_regs = 6;
+        let cond_table = super::build_safepoint_table(&cond_code, 1, 6);
+        // Prior r4 must remain live into both CallInlineBinOp (pc 4) and
+        // MatchClassPositional (pc 6) because neither unconditionally writes it.
+        assert!(cond_table.is_live_at(4, 4));
+        assert!(cond_table.is_live_at(6, 4));
+        // r3 dies after CallInlineBinOp (pc 4); r5 (found flag) dies at pc 7.
+        assert!(!cond_table.is_live_at(5, 3));
+        assert!(!cond_table.is_live_at(7, 5));
+        assert!(cond_table.may_release(5));
+        assert!(cond_table.may_release(7));
+    }
+
+    #[test]
+    fn safepoint_table_tracks_calls_builders_yield_from_and_fused_globals() {
+        use crate::bytecode::{DictKeyKindHint, InsnDesc, MakeClassDesc, NO_METACLASS};
+
+        // Call, CallKw, CallMethod, BuildList, BuildTuple, BuildDict,
+        // YieldFrom, TypeIsGlobalJump, CallGlobalUnary, IsInstanceGlobal,
+        // MakeClass (verifying exact `kwarg_n`, not `2 * kwarg_n`).
+        let mut code = empty_code(vec![
+            Insn::LoadConst(1, 0), // 0: r1 (func)
+            Insn::LoadConst(2, 0), // 1: r2 (arg0)
+            Insn::Call(1, 1),      // 2: reads r1..=r2, writes r1
+            Insn::LoadConst(3, 0), // 3: r3 (kw arg)
+            Insn::CallKw {
+                // 4: reads r1..=r3, writes r1
+                func: 1,
+                total: 2,
+                nkw: 1,
+                kwnames_idx: 0,
+            },
+            Insn::CallMethod {
+                // 5: reads r1, r2..r3; writes r4
+                dst: 4,
+                obj: 1,
+                name_idx: 0,
+                args_base: 2,
+                nargs: 1,
+            },
+            Insn::BuildList(5, 1, 2),  // 6: reads r1..r3; writes r5
+            Insn::BuildTuple(6, 4, 2), // 7: reads r4..r6; writes r6
+            Insn::BuildDict(7, 5, 1, DictKeyKindHint::Unknown), // 8: reads r5..r7; writes r7
+            Insn::YieldFrom {
+                // 9: reads r6, r7; writes r8, r7
+                iter_reg: 6,
+                sent_reg: 7,
+                result_reg: 8,
+            },
+            Insn::CallGlobalUnary {
+                // 10: reads r8; writes r9
+                dst: 9,
+                arg: 8,
+                name_idx: 0,
+                expected_tag: Insn::UNARY_BUILTIN_LEN,
+            },
+            Insn::IsInstanceGlobal {
+                // 11: reads r9; writes r10
+                dst: 10,
+                arg: 9,
+                fn_name_idx: 0,
+                t0_idx: 0,
+                t1_idx: u16::MAX,
+            },
+            Insn::TypeIsGlobalJump {
+                // 12: reads r10; jump -> 14
+                arg: 10,
+                type_name_idx: 0,
+                target_name_idx: 0,
+                jump_if_match: true,
+                offset: 1,
+            },
+            Insn::MakeClass(0), // 13: bases r1..r2, kwargs r2..r3 (n=1), dst r0
+            Insn::Return(0),    // 14
+        ]);
+        code.descs.push(InsnDesc::MakeClass(MakeClassDesc {
+            dst: 0,
+            proto_idx: 0,
+            bases_base: 1,
+            bases_n: 1,
+            name_idx: 0,
+            kwarg_base: 2,
+            kwarg_n: 1,
+            meta_reg: NO_METACLASS,
+        }));
+        code.num_locals = 1;
+        code.num_regs = 11;
+
+        let table = super::build_safepoint_table(&code, 1, 11);
+        // Call (pc 2) reads r1 & r2 (and r1, r2 stay live into CallKw/CallMethod/MakeClass).
+        assert!(table.is_live_at(2, 1));
+        assert!(table.is_live_at(2, 2));
+        // CallKw (pc 4) reads r3; r3 dies after pc 4 (not read by MakeClass at pc 13!).
+        assert!(table.is_live_at(4, 3));
+        assert!(
+            !table.is_live_at(5, 3),
+            "MakeClass kwarg_n=1 must read only kwarg_base..kwarg_base+1 (r2), not r3"
+        );
+        assert!(table.may_release(5));
+        // CallMethod (pc 5) writes r4; BuildList (pc 6) writes r5; BuildTuple (pc 7) reads r4, r5.
+        assert!(table.is_live_at(7, 4));
+        assert!(table.is_live_at(7, 5));
+        assert!(!table.is_live_at(8, 4));
+        // BuildDict (pc 8) reads r5, r6 (1 key-value pair) and writes r7.
+        assert!(table.is_live_at(8, 5));
+        assert!(table.is_live_at(8, 6));
+        assert!(!table.is_live_at(9, 5));
+        // YieldFrom (pc 9) reads r6, r7 and writes r8 (r6, r7 die at pc 10).
+        assert!(table.is_live_at(9, 6));
+        assert!(table.is_live_at(9, 7));
+        assert!(!table.is_live_at(10, 6));
+        assert!(!table.is_live_at(10, 7));
+        // CallGlobalUnary (pc 10) reads r8, writes r9; r8 dies at pc 11.
+        assert!(table.is_live_at(10, 8));
+        assert!(!table.is_live_at(11, 8));
+        // IsInstanceGlobal (pc 11) reads r9, writes r10; r9 dies at pc 12.
+        assert!(table.is_live_at(11, 9));
+        assert!(!table.is_live_at(12, 9));
+        // TypeIsGlobalJump (pc 12) reads r10; r10 dies on both pc 13 and pc 14.
+        assert!(table.is_live_at(12, 10));
+        assert!(!table.is_live_at(13, 10));
+        assert!(!table.is_live_at(14, 10));
+        assert!(table.may_release(13));
+        assert!(table.may_release(14));
+        // MakeClass (pc 13) reads r1 (bases) and r2 (kwargs), not r3.
+        assert!(table.is_live_at(13, 1));
+        assert!(table.is_live_at(13, 2));
+        assert!(!table.is_live_at(13, 3));
+    }
+
+    #[test]
+    fn safepoint_table_exc_table_and_trace_jump_normal_successors_match_meta() {
+        // Zero-cost exc_table handler edge keeps r1 live across the try body,
+        // while r2 dies on entry to the handler.
+        let mut code = empty_code(vec![
+            Insn::LoadConst(1, 0), // 0: r1 = used in handler
+            Insn::LoadConst(2, 0), // 1: r2 = used only in normal path
+            Insn::Move(0, 2),      // 2: protected by handler at pc 4
+            Insn::Return(0),       // 3: normal exit
+            Insn::Move(0, 1),      // 4: handler reads r1 (r2 dead)
+            Insn::EndExcept,       // 5
+            Insn::Return(0),       // 6
+        ]);
+        code.num_locals = 1;
+        code.num_regs = 3;
+        code.exc_table = vec![
+            crate::bytecode::EXC_NO_HANDLER,
+            crate::bytecode::EXC_NO_HANDLER,
+            4,
+            crate::bytecode::EXC_NO_HANDLER,
+            crate::bytecode::EXC_NO_HANDLER,
+            crate::bytecode::EXC_NO_HANDLER,
+            crate::bytecode::EXC_NO_HANDLER,
+        ];
+        let table = super::build_safepoint_table(&code, 1, 3);
+        assert!(table.is_live_at(2, 1));
+        assert!(table.is_live_at(2, 2));
+        assert!(table.is_live_at(4, 1));
+        assert!(!table.is_live_at(4, 2));
+        assert!(table.may_release(4));
+
+        // Verify `trace_jump_normal_successors` vs `for_each_successor`:
+        // - `SetupExcept` jumps to its handler in `for_each_successor`, but
+        //   only falls through in `trace_jump_normal_successors`.
+        // - Terminators (`Return`, `RaiseExceptStarResidual`) have no normal
+        //   successors; `Jump` has only its jump target (no fallthrough).
+        let cfg_code = empty_code(vec![
+            Insn::SetupExcept(2),             // 0: fallthrough 1, handler 3
+            Insn::Jump(2),                    // 1: unconditional -> 4
+            Insn::RaiseExceptStarResidual(0), // 2: terminator -> []
+            Insn::PopExcept,                  // 3: handler -> 4
+            Insn::ReturnNone,                 // 4: terminator -> []
+        ]);
+        let mut succ0 = Vec::new();
+        super::for_each_successor(&cfg_code, 0, |s| succ0.push(s));
+        assert_eq!(succ0, vec![1, 3]);
+        assert_eq!(
+            super::trace_jump_normal_successors(&cfg_code.insns, 0).as_slice(),
+            &[1]
+        );
+        assert_eq!(
+            super::trace_jump_normal_successors(&cfg_code.insns, 1).as_slice(),
+            &[4]
+        );
+        assert!(super::trace_jump_normal_successors(&cfg_code.insns, 2).is_empty());
+        assert!(super::trace_jump_normal_successors(&cfg_code.insns, 4).is_empty());
+    }
+
+    #[test]
+    fn safepoint_deterministic_del_and_weakref_release_across_opcodes() {
+        let mut interp = Interpreter::default();
+        interp
+            .exec_source(
+                r#"
+import weakref
+
+events = []
+
+class Obj:
+    def __init__(self, tag):
+        self.tag = tag
+    def __del__(self):
+        events.append(("del", self.tag))
+
+def make_tracked(tag):
+    o = Obj(tag)
+    w = weakref.ref(o, lambda _r, t=tag: events.append(("wr", t)))
+    return o, w
+
+def check_straight_line_and_builders():
+    events.clear()
+    # Temp list/tuple/dict and fused unary/isinstance/type-is checks
+    o1, w1 = make_tracked("list_tmp")
+    n = len([o1])
+    del o1
+    assert n == 1 and w1() is None
+    assert ("wr", "list_tmp") in events and ("del", "list_tmp") in events
+
+    events.clear()
+    o2, w2 = make_tracked("dict_tmp")
+    d_len = len({"k": o2})
+    del o2
+    assert d_len == 1 and w2() is None
+    assert ("wr", "dict_tmp") in events and ("del", "dict_tmp") in events
+
+    events.clear()
+    o3, w3 = make_tracked("type_is")
+    is_obj = type(o3) is Obj
+    is_inst = isinstance(o3, (int, Obj))
+    del o3
+    assert is_obj and is_inst and w3() is None
+    assert ("wr", "type_is") in events and ("del", "type_is") in events
+
+def check_for_iter_and_break():
+    events.clear()
+    # 0-iteration loop must not clobber a live value before ForIter.
+    kept = Obj("kept")
+    for kept in ():
+        pass
+    assert kept.tag == "kept"
+    assert events == []
+    del kept
+    assert events == [("del", "kept")]
+
+    # Early break must drop the loop iterator promptly before next statement.
+    events.clear()
+    def gen():
+        try:
+            yield 1
+            yield 2
+        finally:
+            events.append(("gen_closed",))
+
+    for x in gen():
+        if x == 1:
+            break
+    assert ("gen_closed",) in events
+
+def check_yield_from():
+    events.clear()
+    def inner():
+        o = Obj("yf_inner")
+        yield o.tag
+        return "done"
+    def outer():
+        return (yield from inner())
+
+    g = outer()
+    assert next(g) == "yf_inner"
+    try:
+        next(g)
+        assert False
+    except StopIteration as e:
+        assert e.value == "done"
+    assert ("del", "yf_inner") in events
+
+def check_try_except_star():
+    events.clear()
+    def run():
+        o, w = make_tracked("star_tmp")
+        try:
+            raise ExceptionGroup("eg", [ValueError(o.tag)])
+        except* ValueError:
+            pass
+        finally:
+            del o
+        assert w() is None
+    run()
+    assert ("wr", "star_tmp") in events and ("del", "star_tmp") in events
+
+def check_calls():
+    events.clear()
+    def f(a, b=None):
+        return a.tag if b is None else f"{a.tag}:{b.tag}"
+    class Box:
+        def m(self, x):
+            return x.tag
+    r1 = f(Obj("call_pos"))
+    assert r1 == "call_pos" and ("del", "call_pos") in events
+    events.clear()
+    r2 = f(Obj("kw_a"), b=Obj("kw_b"))
+    assert r2 == "kw_a:kw_b"
+    assert ("del", "kw_a") in events and ("del", "kw_b") in events
+    events.clear()
+    r3 = Box().m(Obj("meth_arg"))
+    assert r3 == "meth_arg" and ("del", "meth_arg") in events
+
+check_straight_line_and_builders()
+check_for_iter_and_break()
+check_yield_from()
+check_try_except_star()
+check_calls()
+"#,
+                None,
+                None,
+            )
+            .expect("deterministic __del__ and weakref release must match CPython");
+    }
 }
