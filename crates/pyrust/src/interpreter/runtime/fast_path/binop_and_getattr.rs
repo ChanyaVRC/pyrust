@@ -612,6 +612,38 @@ impl Interpreter {
                         AttrFastResult::Miss
                     }
                 }
+                // Class-object attribute read (#3568, #4204): `Cls.name` where
+                // the name resolves to a plain value / `Regular` function
+                // through the class MRO and the metaclass is plain `type`.
+                // Kept ahead of colder descriptor arms, matching `Opaque::PyClass`
+                // directly without `Value::kind()` and verifying the class
+                // pointer before borrowing `RefCell<PyClass>`.
+                Some(AttrCacheEntry::ClassObjAttr(entry)) => {
+                    if let Some(pyrust_core::Opaque::PyClass(class)) =
+                        regs[obj as usize].as_some().and_then(Value::as_opaque)
+                        && Rc::as_ptr(class) == entry.class_ptr.as_ptr()
+                    {
+                        let valid = {
+                            let borrowed = class.borrow();
+                            pyrust_core::class_cache_stamp_matches(
+                                borrowed.mutation_version.get(),
+                                entry.class_version,
+                                entry.epoch,
+                            ) && crate::bytecode::class_metaclass_ptr(&borrowed)
+                                == entry.metaclass_ptr
+                        };
+                        if valid {
+                            entry
+                                .value
+                                .upgrade()
+                                .map_or(AttrFastResult::Miss, AttrFastResult::Hit)
+                        } else {
+                            AttrFastResult::Miss
+                        }
+                    } else {
+                        AttrFastResult::Miss
+                    }
+                }
                 // Two-class instance-dict / slot read (#3674): select the
                 // receiver class's shape and apply exactly the `InstanceAttr`
                 // / `SlotAttr` read it mirrors, under the same guards.
@@ -707,42 +739,17 @@ impl Interpreter {
                     }
                 }
                 Some(AttrCacheEntry::NativeClassMethod(entry)) => {
-                    if let ValueKind::PyClass(class) = regs[obj as usize].kind() {
-                        let same_class = Rc::as_ptr(class) == entry.class_ptr.as_ptr();
+                    if let Some(pyrust_core::Opaque::PyClass(class)) =
+                        regs[obj as usize].as_some().and_then(Value::as_opaque)
+                        && Rc::as_ptr(class) == entry.class_ptr.as_ptr()
+                    {
                         let stamp_ok = pyrust_core::class_cache_stamp_matches(
                             class.borrow().mutation_version.get(),
                             entry.class_version,
                             entry.epoch,
                         );
-                        if same_class && stamp_ok {
+                        if stamp_ok {
                             bind_cached_native_class_method(&entry.plan, Rc::clone(class))
-                                .map_or(AttrFastResult::Miss, AttrFastResult::Hit)
-                        } else {
-                            AttrFastResult::Miss
-                        }
-                    } else {
-                        AttrFastResult::Miss
-                    }
-                }
-                // Class-object attribute read (#3568): `Cls.name` where the name
-                // resolves to a plain value / `Regular` function through the
-                // class MRO and the metaclass is plain `type`.
-                Some(AttrCacheEntry::ClassObjAttr(entry)) => {
-                    if let ValueKind::PyClass(class) = regs[obj as usize].kind() {
-                        let borrowed = class.borrow();
-                        let hit = Rc::as_ptr(class) == entry.class_ptr.as_ptr()
-                            && pyrust_core::class_cache_stamp_matches(
-                                borrowed.mutation_version.get(),
-                                entry.class_version,
-                                entry.epoch,
-                            )
-                            && crate::bytecode::class_metaclass_ptr(&borrowed)
-                                == entry.metaclass_ptr;
-                        drop(borrowed);
-                        if hit {
-                            entry
-                                .value
-                                .upgrade()
                                 .map_or(AttrFastResult::Miss, AttrFastResult::Hit)
                         } else {
                             AttrFastResult::Miss

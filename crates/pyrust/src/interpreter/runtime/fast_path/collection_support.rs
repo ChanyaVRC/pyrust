@@ -54,16 +54,15 @@ pub(super) fn try_exact_dict_get_item(receiver: &Value, key: &Value) -> Option<V
 /// see [`Value::dict_store_pure_key`]. Returns `false`, having changed
 /// nothing, for every other shape so the generic store path runs.
 ///
-/// Only the receiver tag test is inline; the store itself stays out of line
-/// so the set-item entry keeps its generic shape for every other receiver.
+/// Inlined directly into the already out-of-line `exec_set_item_site` /
+/// `exec_set_item` fast path so `dict[k] = v` pays only one out-of-line call
+/// boundary instead of two (#4204).
 #[inline(always)]
 pub(super) fn try_exact_dict_set_item(receiver: &Value, key: &Value, value: &Value) -> bool {
-    receiver.is_dict() && store_exact_dict_item(receiver, key, value)
-}
-
-#[inline(never)]
-fn store_exact_dict_item(receiver: &Value, key: &Value, value: &Value) -> bool {
-    !key.is_unset() && !value.is_unset() && receiver.dict_store_pure_key(key, value)
+    receiver.is_dict()
+        && !key.is_unset()
+        && !value.is_unset()
+        && receiver.dict_store_pure_key(key, value)
 }
 
 /// `item in container` for an exact `dict` or `set` container answered by
