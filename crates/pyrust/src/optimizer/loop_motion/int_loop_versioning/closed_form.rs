@@ -1,5 +1,14 @@
 // ─── Int-loop closed-form analysis & reaching-constant precomputation ─────────
 
+use std::collections::{HashMap, HashSet};
+
+use crate::ast::BinaryOp;
+use crate::bytecode::{Insn, InsnDesc, IntRangeExactGuard, Reg};
+use crate::optimizer::register_analysis::{collect_reads, collect_writes};
+use crate::value::{Value, ValueKind, i64_range_native_cursor_safe, range_len};
+
+use super::types::{ClosedForm, int_loop_target};
+
 /// The `(start, stop, step)` produced by a `range(...)` call with visible
 /// int-constant arguments at the call site ahead of `head`.
 ///
@@ -126,7 +135,7 @@ fn traced_const_range_bounds(
 /// equal to the sum the iterated adds would have produced, so `acc + delta`
 /// promotes to `BigInt` at the same value the original loop would have reached
 /// by promoting mid-run.
-fn closed_form_for(
+pub(super) fn closed_form_for(
     insns: &[Insn],
     consts: &[Value],
     names: &[pyrust_core::Symbol],
@@ -233,7 +242,7 @@ fn closed_form_for(
 /// at or before the read: that write could be carried into the next iteration
 /// without re-running the producer.  Named locals are never facts because the
 /// live namespace mirror can replace them outside this instruction stream.
-fn compute_reaching_const_reads(
+pub(super) fn compute_reaching_const_reads(
     insns: &[Insn],
     descs: &[InsnDesc],
     num_locals: u32,

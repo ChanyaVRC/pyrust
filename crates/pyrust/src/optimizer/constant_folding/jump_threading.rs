@@ -1,5 +1,10 @@
 // ─── Jump threading ────────────────────────────────────────────────────────────
 
+use std::collections::HashSet;
+
+use crate::bytecode::Insn;
+use crate::optimizer::control_flow::insn_jump_off;
+
 /// Thread chains of unconditional `Jump`s so that any jump whose target is
 /// itself a `Jump` is redirected to the chain's final non-`Jump` destination.
 /// Conditional jumps have only their taken-branch target threaded; the
@@ -8,7 +13,7 @@
 /// Only **forward** `Jump`s (offset ≥ 0) are followed in the chain. Backward
 /// jumps (loop back-edges, offset < 0) are treated as opaque non-`Jump`
 /// instructions and terminate the chain, preserving the original loop edge.
-fn pass_thread_jumps(mut insns: Vec<Insn>) -> Vec<Insn> {
+pub(in crate::optimizer) fn pass_thread_jumps(mut insns: Vec<Insn>) -> Vec<Insn> {
     // Follow a chain of unconditional forward Jumps from `start`, returning the
     // index of the first instruction that is NOT an unconditional forward Jump.
     // The first 2 hops run inline with zero heap allocation; a visited-set is

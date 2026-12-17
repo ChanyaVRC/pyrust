@@ -1,5 +1,10 @@
 // ─── Zero-cost exception table ─────────────────────────────────────────────────
 
+use crate::bytecode::Insn;
+
+use super::compaction::{SourceLocs, compact_with_locs};
+use super::ctx::BytecodeCtx;
+
 /// Sentinel in an exception table meaning "no handler covers this pc".
 pub(crate) const EXC_NO_HANDLER: u32 = u32::MAX;
 
@@ -20,13 +25,13 @@ pub(crate) const EXC_NO_HANDLER: u32 = u32::MAX;
 /// properly-nested `SetupExcept`/`PopExcept`, so in practice this never bails;
 /// the check is a safety net that guarantees we never produce an incorrect table.
 #[cfg(test)]
-fn build_exc_table(insns: Vec<Insn>) -> (Vec<Insn>, Vec<u32>) {
+pub(in crate::optimizer) fn build_exc_table(insns: Vec<Insn>) -> (Vec<Insn>, Vec<u32>) {
     build_exc_table_with_locs(insns, &mut SourceLocs::empty(), &mut BytecodeCtx::new())
 }
 
 /// [`build_exc_table`] updating parallel [`SourceLocs`] in lockstep when
 /// `SetupExcept`/`PopExcept` instructions are stripped.
-fn build_exc_table_with_locs(
+pub(in crate::optimizer) fn build_exc_table_with_locs(
     insns: Vec<Insn>,
     locs: &mut SourceLocs,
     ctx: &mut BytecodeCtx,
@@ -115,7 +120,7 @@ fn build_exc_table_with_locs(
 /// an empty table while retaining `SetupExcept`; treating that code as
 /// handler-free would incorrectly admit it to call/generator trampolines.
 #[cfg(test)]
-fn has_exception_handlers(insns: &[Insn], exc_table: &[u32]) -> bool {
+pub(in crate::optimizer) fn has_exception_handlers(insns: &[Insn], exc_table: &[u32]) -> bool {
     exc_table.iter().any(|&target| target != EXC_NO_HANDLER)
         || insns
             .iter()

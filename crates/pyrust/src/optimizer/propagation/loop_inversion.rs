@@ -1,5 +1,8 @@
 // ─── Loop inversion ────────────────────────────────────────────────────────────
 
+use crate::bytecode::Insn;
+use crate::optimizer::control_flow::{BytecodeCtx, SourceLocs, compact_with_locs};
+
 /// Eliminate the unconditional back-edge `Jump` from `while COND: body` loops.
 ///
 /// ## Pattern (VM offset semantics: `jump_pc!(k) = current_pc + 1 + k`)
@@ -40,7 +43,7 @@
 ///   (`k == 1` would mean the body is just the Jump itself, which pass_dead_code
 ///   would already have removed or which is a degenerate loop with no real body.)
 /// - `j + k < n`: the back-edge index must be in bounds.
-fn pass_loop_inversion(
+pub(in crate::optimizer) fn pass_loop_inversion(
     insns: Vec<Insn>,
     locs: &mut SourceLocs,
     ctx: &mut BytecodeCtx,
@@ -157,7 +160,7 @@ fn is_trivial_nop(insn: &Insn) -> bool {
     }
 }
 
-fn pass_trivial_nop(insns: Vec<Insn>, locs: &mut SourceLocs) -> Vec<Insn> {
+pub(in crate::optimizer) fn pass_trivial_nop(insns: Vec<Insn>, locs: &mut SourceLocs) -> Vec<Insn> {
     if !insns.iter().any(is_trivial_nop) {
         return insns;
     }

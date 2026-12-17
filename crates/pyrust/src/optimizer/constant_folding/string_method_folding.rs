@@ -1,5 +1,12 @@
 // ─── Pure string method constant folding ──────────────────────────────────────
 
+use std::collections::HashMap;
+
+use crate::bytecode::{Insn, InsnDesc};
+use crate::optimizer::control_flow::{BytecodeCtx, SourceLocs};
+use crate::optimizer::register_analysis::for_each_write;
+use crate::value::{Value, ValueKind};
+
 /// Fold `CallMethod` instructions whose receiver and all arguments are
 /// compile-time constants (loaded via `LoadConst`) and whose method name is in
 /// the known-pure list into a single `LoadConst` of the pre-computed result.
@@ -11,7 +18,7 @@
 /// The const-register map is cleared at every basic-block boundary (any
 /// instruction index that is a jump target) to avoid propagating stale values
 /// across control-flow merge points.
-fn pass_str_method_const_fold(
+pub(in crate::optimizer) fn pass_str_method_const_fold(
     mut insns: Vec<Insn>,
     locs: &mut SourceLocs,
     descs: &[InsnDesc],

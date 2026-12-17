@@ -1,5 +1,13 @@
 // ─── CmpJump fusion ────────────────────────────────────────────────────────────
 
+use std::collections::HashMap;
+
+use crate::ast::BinaryOp;
+use crate::bytecode::{Insn, InsnDesc};
+use crate::optimizer::control_flow::{BytecodeCtx, SourceLocs, compact_with_locs, insn_jump_off};
+use crate::optimizer::effects::{insn_ends_basic_block, insn_may_raise, is_terminator};
+use crate::optimizer::register_analysis::{InlineBoolBuf, for_each_read, for_each_write};
+
 /// Fuse a comparison result into the following conditional jump:
 /// - `BinOp(r, lhs, op, rhs) + JumpIfFalse(r, k)` → `CmpJumpIfFalse(lhs, op, rhs, k)`
 /// - `BinOp(r, lhs, op, rhs) + JumpIfTrue(r, k)`  → `CmpJumpIfTrue(lhs, op, rhs, k)`
@@ -99,7 +107,7 @@ fn cmpjump_match_candidate(
     }
 }
 
-fn pass_cmpjump_fusion(
+pub(in crate::optimizer) fn pass_cmpjump_fusion(
     insns: Vec<Insn>,
     locs: &mut SourceLocs,
     descs: &[InsnDesc],

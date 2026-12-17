@@ -1,5 +1,11 @@
 // ─── Exit-block inlining ───────────────────────────────────────────────────────
 
+use crate::bytecode::{Insn, InsnDesc};
+use crate::optimizer::control_flow::{
+    BytecodeCtx, EMPTY_CARET_SPAN, SourceLocs, compact_with_locs,
+};
+use crate::optimizer::register_analysis::{for_each_write, temp_reg_live_from_cfg};
+
 /// Replace an unconditional `Jump(k)` with the instruction it targets when that
 /// target is a single-instruction terminal (`Return(r)` or `ReturnNone`).
 ///
@@ -24,7 +30,7 @@
 ///
 /// Only single-instruction terminals are inlined to avoid shifting instruction
 /// offsets (which would require a separate offset-fixup pass).
-fn pass_exit_inline(
+pub(in crate::optimizer) fn pass_exit_inline(
     mut insns: Vec<Insn>,
     locs: &mut SourceLocs,
     ctx: &mut BytecodeCtx,
@@ -84,7 +90,7 @@ fn pass_exit_inline(
 /// and removing the `UnaryOp` is semantically equivalent.
 ///
 /// Reference: Lua `lcode.c` `jumponcond()`.
-fn pass_not_invert(
+pub(in crate::optimizer) fn pass_not_invert(
     insns: Vec<Insn>,
     locs: &mut SourceLocs,
     descs: &[InsnDesc],

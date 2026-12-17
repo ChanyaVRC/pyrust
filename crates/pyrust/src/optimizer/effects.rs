@@ -1,10 +1,12 @@
+use crate::bytecode::Insn;
+
 /// Whether executing `insn` can invalidate optimizer facts about named-local
 /// registers without an explicit write to those registers in the bytecode.
 ///
 /// Delegates to the exhaustive single source of truth in
 /// [`crate::bytecode::insn_meta::insn_effects`].
 #[inline]
-fn may_invalidate_named_locals(insn: &crate::bytecode::Insn) -> bool {
+pub(super) fn may_invalidate_named_locals(insn: &Insn) -> bool {
     crate::bytecode::insn_meta::insn_effects(insn)
         .contains(crate::bytecode::insn_meta::InsnEffects::MAY_INVALIDATE_NAMED_LOCALS)
 }
@@ -13,7 +15,7 @@ fn may_invalidate_named_locals(insn: &crate::bytecode::Insn) -> bool {
 /// `pass_inline_leaf_binop`, `pass_type_is_fusion`, `pass_builtin_call_fusion`,
 /// `pass_rotate_for_loops`) may produce.
 #[inline]
-fn is_late_stage_guard_insn(insn: &crate::bytecode::Insn) -> bool {
+pub(super) fn is_late_stage_guard_insn(insn: &Insn) -> bool {
     crate::bytecode::insn_meta::insn_effects(insn)
         .contains(crate::bytecode::insn_meta::InsnEffects::LATE_STAGE_GUARD)
 }
@@ -21,7 +23,7 @@ fn is_late_stage_guard_insn(insn: &crate::bytecode::Insn) -> bool {
 /// Debug-build guard for passes that must run before the late-stage producers.
 /// See [`is_late_stage_guard_insn`].
 #[inline]
-fn debug_assert_no_late_stage_insns(insns: &[crate::bytecode::Insn], pass: &str) {
+pub(super) fn debug_assert_no_late_stage_insns(insns: &[Insn], pass: &str) {
     if cfg!(debug_assertions)
         && let Some(found) = insns.iter().find(|insn| is_late_stage_guard_insn(insn))
     {
@@ -34,7 +36,7 @@ fn debug_assert_no_late_stage_insns(insns: &[crate::bytecode::Insn], pass: &str)
 
 /// Whether `insn` ends a basic block (branches or terminates with no fallthrough).
 #[inline]
-fn insn_ends_basic_block(insn: &Insn) -> bool {
+pub(super) fn insn_ends_basic_block(insn: &Insn) -> bool {
     crate::bytecode::insn_meta::ends_basic_block(insn)
 }
 
@@ -42,7 +44,7 @@ fn insn_ends_basic_block(insn: &Insn) -> bool {
 /// runtime (and therefore transfer control to the innermost active exception
 /// handler when executed inside a `try` region).
 #[inline]
-fn insn_may_raise(insn: &Insn) -> bool {
+pub(super) fn insn_may_raise(insn: &Insn) -> bool {
     crate::bytecode::insn_meta::insn_effects(insn)
         .contains(crate::bytecode::insn_meta::InsnEffects::MAY_RAISE)
 }
@@ -50,7 +52,7 @@ fn insn_may_raise(insn: &Insn) -> bool {
 /// Returns `true` for instructions that unconditionally terminate the current
 /// execution path with no fallthrough: `Return`, `ReturnNone`, and `Raise*`.
 #[inline]
-fn is_terminator(insn: &Insn) -> bool {
+pub(super) fn is_terminator(insn: &Insn) -> bool {
     crate::bytecode::insn_meta::insn_effects(insn)
         .contains(crate::bytecode::insn_meta::InsnEffects::TERMINATOR)
 }
@@ -59,7 +61,7 @@ fn is_terminator(insn: &Insn) -> bool {
 /// to bail before incorrectly concluding that a later write kills an earlier
 /// store along all paths.
 #[inline]
-fn is_control_flow(insn: &Insn) -> bool {
+pub(super) fn is_control_flow(insn: &Insn) -> bool {
     crate::bytecode::insn_meta::insn_effects(insn)
         .contains(crate::bytecode::insn_meta::InsnEffects::CONTROL_FLOW)
 }

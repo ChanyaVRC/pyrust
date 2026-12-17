@@ -1,9 +1,17 @@
 // ─── Dead code elimination ─────────────────────────────────────────────────────
 
+use crate::bytecode::Insn;
+use crate::optimizer::control_flow::{BytecodeCtx, SourceLocs, compact_with_locs, insn_jump_off};
+use crate::optimizer::effects::{debug_assert_no_late_stage_insns, is_terminator};
+
 /// Remove instructions that are unreachable from `pc = 0`.
 /// Uses a BFS reachability pass that follows all possible instruction successors
 /// (both fallthrough and jump targets, including exception handler targets).
-fn pass_dead_code(insns: Vec<Insn>, locs: &mut SourceLocs, ctx: &mut BytecodeCtx) -> Vec<Insn> {
+pub(in crate::optimizer) fn pass_dead_code(
+    insns: Vec<Insn>,
+    locs: &mut SourceLocs,
+    ctx: &mut BytecodeCtx,
+) -> Vec<Insn> {
     debug_assert_no_late_stage_insns(&insns, "pass_dead_code");
     let n = insns.len();
     // A single-block stream has no jump or early terminator before `n - 1`, so

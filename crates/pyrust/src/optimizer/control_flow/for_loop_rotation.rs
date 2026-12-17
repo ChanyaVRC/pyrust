@@ -1,3 +1,5 @@
+use crate::bytecode::Insn;
+
 /// Rotate `for` loops so each iteration dispatches one control instruction
 /// instead of two (#3680).
 ///
@@ -47,7 +49,7 @@
 /// with the fused `ForIterBackInt(dst, slot, ->h+1)` instead (#3726): an int
 /// element resumes at `h + 2` without dispatching the guard, anything else
 /// lands on the guard exactly as `ForIterBack` would.
-fn pass_rotate_for_loops(
+pub(in crate::optimizer) fn pass_rotate_for_loops(
     insns: &mut [Insn],
     exc_table: &[u32],
     lineno_table: &mut [u32],

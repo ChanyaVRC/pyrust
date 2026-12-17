@@ -1,12 +1,25 @@
 // ─── PRE CFG construction, type analysis, and dataflow solvers ────────────────
 
+use std::collections::HashMap;
+
+use crate::bytecode::{Insn, InsnDesc};
+use crate::optimizer::control_flow::{BytecodeCtx, insn_jump_off};
+use crate::optimizer::effects::{insn_ends_basic_block, is_terminator};
+use crate::optimizer::register_analysis::{InlineBoolBuf, for_each_write};
+use crate::value::Value;
+
+use super::types::{
+    PreCfg, PreDataflow, PreDiscoveredExprs, PreExpr, PreTypeMap, pre_expr_is_safe,
+    pre_extract_expr, pre_step_types,
+};
+
 #[inline]
-fn pre_jump_target(pc: usize, off: i32) -> usize {
+pub(super) fn pre_jump_target(pc: usize, off: i32) -> usize {
     (pc as i64 + 1 + i64::from(off)) as usize
 }
 
 /// Steps 0 & 1: Derive exception-handler regions and build basic-block CFG.
-fn pre_build_cfg(insns: &[Insn], ctx: &mut BytecodeCtx) -> Option<PreCfg> {
+pub(super) fn pre_build_cfg(insns: &[Insn], ctx: &mut BytecodeCtx) -> Option<PreCfg> {
     let n = insns.len();
     let (is_jump_target, has_except, handler_stacks) = ctx.jump_targets_and_except_stacks(insns);
     let (region_at, handler_pc_at): (Vec<u32>, Vec<usize>) = if has_except {
@@ -106,7 +119,7 @@ fn pre_build_cfg(insns: &[Insn], ctx: &mut BytecodeCtx) -> Option<PreCfg> {
 }
 
 /// Step 2: Forward exact-type analysis (worklist fixpoint).
-fn pre_analyze_types(
+pub(super) fn pre_analyze_types(
     insns: &[Insn],
     descs: &[InsnDesc],
     consts: &[Value],
@@ -242,7 +255,7 @@ fn pre_analyze_types(
 
 /// Step 3: Discover candidate pure expressions and filter to those that can
 /// possibly be redundant (appear >= 2 times, or appear in a function with loops).
-fn pre_discover_exprs(
+pub(super) fn pre_discover_exprs(
     insns: &[Insn],
     descs: &[InsnDesc],
     consts: &[Value],
@@ -294,7 +307,7 @@ fn pre_discover_exprs(
 /// Steps 4, 5, 6: Compute per-block local bitmasks, anticipated (down-safe),
 /// real availability (forward MUST), and partial availability (forward MAY).
 #[allow(clippy::too_many_arguments)]
-fn pre_compute_dataflow(
+pub(super) fn pre_compute_dataflow(
     insns: &[Insn],
     descs: &[InsnDesc],
     consts: &[Value],

@@ -1,17 +1,17 @@
 #![allow(clippy::needless_range_loop)]
-// The optimizer is organized by pass family; all includes expand in this module
-// so passes retain the same private visibility and can share analysis helpers.
 
-include!("optimizer/effects.rs");
-include!("optimizer/pipeline.rs");
-include!("optimizer/constant_folding.rs");
-include!("optimizer/register_analysis.rs");
-include!("optimizer/loop_motion.rs");
-include!("optimizer/inlining.rs");
-include!("optimizer/elimination.rs");
-include!("optimizer/propagation.rs");
-include!("optimizer/control_flow.rs");
+mod constant_folding;
+mod control_flow;
+mod effects;
+mod elimination;
+mod inlining;
+mod loop_motion;
+mod pipeline;
+mod propagation;
+mod register_analysis;
+
+pub(crate) use control_flow::EXC_NO_HANDLER;
+pub(crate) use pipeline::optimize;
 
 #[cfg(test)]
-#[path = "optimizer/tests/mod.rs"]
 mod tests;

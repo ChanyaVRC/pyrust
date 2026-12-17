@@ -1,5 +1,21 @@
 // ─── Int-loop guard emission, fast-copy emission, and pass driver ─────────────
 
+use std::collections::HashMap;
+
+use crate::ast::BinaryOp;
+use crate::bytecode::{Insn, InsnDesc, Reg, push_desc};
+use crate::optimizer::control_flow::{
+    BytecodeCtx, EMPTY_CARET_SPAN, SourceLocs, SourceLocsBuilder, rewrite_offsets_with,
+};
+use crate::value::Value;
+
+use super::analysis::find_int_loop_candidates;
+use super::closed_form::compute_reaching_const_reads;
+use super::types::{
+    IntLoopCandidate, IntLoopCandidateKind, IntLoopFastEntry, IntLoopFastVariant,
+    IntLoopVersioningResult, int_loop_target, replace_jump_offset,
+};
+
 /// Materialise closed-form constants once candidate discovery has released the
 /// constant pool.  A pool that cannot address another entry simply drops the
 /// closed-form variant while retaining its per-iteration copies.
@@ -514,7 +530,7 @@ fn emit_int_loop_fast_copies(
 }
 
 #[allow(clippy::too_many_arguments)]
-fn pass_int_loop_version(
+pub(in crate::optimizer) fn pass_int_loop_version(
     insns: Vec<Insn>,
     locs: &mut SourceLocs,
     descs: &mut Vec<InsnDesc>,

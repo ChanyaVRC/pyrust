@@ -1,5 +1,14 @@
 // ─── Loop-Invariant Code Motion (LICM) ────────────────────────────────────────
 
+use std::collections::{HashMap, HashSet};
+
+use crate::bytecode::{Insn, InsnDesc};
+use crate::optimizer::control_flow::{
+    BytecodeCtx, SourceLocs, insn_jump_off, rewrite_offsets_with,
+};
+use crate::optimizer::effects::{insn_ends_basic_block, is_terminator};
+use crate::optimizer::register_analysis::{for_each_write, insn_reads_reg, temp_reg_live_from_cfg};
+
 /// Hoist loop-invariant pure instructions out of loop bodies to just before the
 /// loop header.
 ///
@@ -37,7 +46,7 @@
 /// The pass repeats the hoist loop until no new instructions are moved, so that
 /// an instruction whose invariant inputs were themselves just hoisted can also be
 /// hoisted in the same call.
-fn collect_complete_loop_intervals(insns: &[Insn]) -> Vec<(usize, usize)> {
+pub(in crate::optimizer) fn collect_complete_loop_intervals(insns: &[Insn]) -> Vec<(usize, usize)> {
     let mut intervals: Vec<(usize, usize)> = Vec::new();
     let mut interval_index_by_header: HashMap<usize, usize> = HashMap::new();
 
@@ -58,7 +67,7 @@ fn collect_complete_loop_intervals(insns: &[Insn]) -> Vec<(usize, usize)> {
     intervals
 }
 
-fn pass_licm(
+pub(in crate::optimizer) fn pass_licm(
     insns: Vec<Insn>,
     locs: &mut SourceLocs,
     descs: &[InsnDesc],

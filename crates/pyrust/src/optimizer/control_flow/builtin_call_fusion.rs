@@ -1,5 +1,15 @@
 // ─── Peephole fusion for global unary builtins & `isinstance` (#4163) ────────
 
+use crate::bytecode::{Insn, InsnDesc};
+
+use super::compaction::{SourceLocs, compact_with_locs_and_exc_table};
+use super::ctx::BytecodeCtx;
+use super::fusion_common::{
+    compute_fusion_escaping_temps, fusion_has_dynamic_except_bail, fusion_interior_ok,
+    fusion_jump_targets, fusion_temp_dead_after,
+};
+use super::insn_jump_off;
+
 #[inline]
 fn unary_builtin_expected_tag(name: &str) -> Option<u8> {
     match name {
@@ -26,7 +36,7 @@ fn unary_builtin_expected_tag(name: &str) -> Option<u8> {
 ///   `col_table` in lockstep.
 /// - Subsequent `pass_rotate_for_loops` still rotates enclosing `for` loops.
 #[allow(clippy::too_many_arguments)]
-fn pass_builtin_call_fusion(
+pub(in crate::optimizer) fn pass_builtin_call_fusion(
     mut insns: Vec<Insn>,
     locs: &mut SourceLocs,
     descs: &[InsnDesc],

@@ -1,5 +1,9 @@
 // ─── Constant-condition branch elimination ─────────────────────────────────────
 
+use crate::bytecode::Insn;
+use crate::optimizer::control_flow::{BytecodeCtx, SourceLocs};
+use crate::value::{Value, ValueKind};
+
 /// Evaluate a comparison between two compile-time constant `Value`s.  Returns
 /// `None` for combinations where the comparison is not defined at the constant
 /// level (e.g. mixed types, or an op outside the comparison set).
@@ -48,7 +52,7 @@ fn eval_const_cmp(lv: &Value, op: crate::ast::BinaryOp, rv: &Value) -> Option<bo
 ///
 /// The unconditional jumps are then cleaned up by `pass_dead_code` (removes
 /// unreachable instructions) and `pass_trivial_nop` (removes `Jump(0)`).
-fn pass_const_branch_elim(
+pub(in crate::optimizer) fn pass_const_branch_elim(
     insns: Vec<Insn>,
     locs: &mut SourceLocs,
     consts: &[Value],

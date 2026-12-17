@@ -1,5 +1,12 @@
 // ─── PRE types, safety classification, and forward type transfer ──────────────
 
+use std::collections::HashMap;
+
+use crate::bytecode::{Insn, InsnDesc};
+use crate::optimizer::effects::{insn_may_raise, may_invalidate_named_locals};
+use crate::optimizer::register_analysis::for_each_write;
+use crate::value::{Value, ValueKind};
+
 /// Exact primitive runtime type proven by forward dataflow analysis for PRE.
 ///
 /// Only exact built-in primitives (never user subclasses, never unknown
@@ -8,7 +15,7 @@
 /// `__bool__`, …), mutate shared namespaces, or introduce runtime exceptions
 /// when hoisted to a compensation point.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-enum PreExactType {
+pub(super) enum PreExactType {
     Int,
     Float,
     Bool,
@@ -16,12 +23,12 @@ enum PreExactType {
     NoneType,
 }
 
-type PreTypeMap = HashMap<u32, PreExactType>;
+pub(super) type PreTypeMap = HashMap<u32, PreExactType>;
 
 /// Canonical key for a pure, exception-free computational expression eligible
 /// for Partial Redundancy Elimination.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
-enum PreExpr {
+pub(super) enum PreExpr {
     BinOp {
         lhs: u32,
         op: crate::ast::BinaryOp,
@@ -45,7 +52,7 @@ enum PreExpr {
 
 impl PreExpr {
     /// Emit the bytecode instruction computing this expression into `dst`.
-    fn to_insn(self, dst: u32) -> Insn {
+    pub(super) fn to_insn(self, dst: u32) -> Insn {
         match self {
             PreExpr::BinOp { lhs, op, rhs } => Insn::BinOp(dst, lhs, op, rhs),
             PreExpr::BinOpConst { lhs, op, const_idx } => {
@@ -57,7 +64,7 @@ impl PreExpr {
     }
 
     #[inline]
-    fn reads_reg(self, r: u32) -> bool {
+    pub(super) fn reads_reg(self, r: u32) -> bool {
         match self {
             PreExpr::BinOp { lhs, rhs, .. } => lhs == r || rhs == r,
             PreExpr::BinOpConst { lhs, .. } | PreExpr::BinOpImm { lhs, .. } => lhs == r,
@@ -66,7 +73,7 @@ impl PreExpr {
     }
 
     #[inline]
-    fn reads_named_local(self, num_locals: u32) -> bool {
+    pub(super) fn reads_named_local(self, num_locals: u32) -> bool {
         match self {
             PreExpr::BinOp { lhs, rhs, .. } => lhs < num_locals || rhs < num_locals,
             PreExpr::BinOpConst { lhs, .. } | PreExpr::BinOpImm { lhs, .. } => lhs < num_locals,
@@ -76,56 +83,56 @@ impl PreExpr {
 }
 
 /// Basic-block CFG and exception-handler regions built for PRE.
-struct PreCfg {
-    has_except: bool,
-    handler_pc_at: Vec<usize>,
-    blocks: Vec<(usize, usize)>,
-    pc_to_block: Vec<usize>,
-    succs: Vec<Vec<usize>>,
-    preds: Vec<Vec<usize>>,
-    is_exit: Vec<bool>,
-    block_region: Vec<u32>,
+pub(super) struct PreCfg {
+    pub(super) has_except: bool,
+    pub(super) handler_pc_at: Vec<usize>,
+    pub(super) blocks: Vec<(usize, usize)>,
+    pub(super) pc_to_block: Vec<usize>,
+    pub(super) succs: Vec<Vec<usize>>,
+    pub(super) preds: Vec<Vec<usize>>,
+    pub(super) is_exit: Vec<bool>,
+    pub(super) block_region: Vec<u32>,
 }
 
 impl PreCfg {
     #[inline]
-    fn num_blocks(&self) -> usize {
+    pub(super) fn num_blocks(&self) -> usize {
         self.blocks.len()
     }
 
     #[inline]
-    fn safe_edge(&self, u: usize, v: usize) -> bool {
+    pub(super) fn safe_edge(&self, u: usize, v: usize) -> bool {
         self.block_region[u] == self.block_region[v]
     }
 }
 
 /// Candidate pure expressions discovered for PRE and their PC mapping.
-struct PreDiscoveredExprs {
-    exprs: Vec<PreExpr>,
-    expr_to_bit: HashMap<PreExpr, usize>,
-    pc_expr: Vec<Option<(u32, PreExpr)>>,
+pub(super) struct PreDiscoveredExprs {
+    pub(super) exprs: Vec<PreExpr>,
+    pub(super) expr_to_bit: HashMap<PreExpr, usize>,
+    pub(super) pc_expr: Vec<Option<(u32, PreExpr)>>,
 }
 
 /// Per-block dataflow sets computed for the discovered candidate expressions.
-struct PreDataflow {
-    comp: Vec<u64>,
-    transp_body: Vec<u64>,
-    term_kills: Vec<u64>,
-    type_safe_out: Vec<u64>,
-    ant_in: Vec<u64>,
-    ant_out: Vec<u64>,
-    real_av_out: Vec<u64>,
-    pav_in: Vec<u64>,
+pub(super) struct PreDataflow {
+    pub(super) comp: Vec<u64>,
+    pub(super) transp_body: Vec<u64>,
+    pub(super) term_kills: Vec<u64>,
+    pub(super) type_safe_out: Vec<u64>,
+    pub(super) ant_in: Vec<u64>,
+    pub(super) ant_out: Vec<u64>,
+    pub(super) real_av_out: Vec<u64>,
+    pub(super) pav_in: Vec<u64>,
 }
 
 /// Verified compensation and replacement plan for one candidate expression.
-struct PreExprPlan {
-    temp_reg: u32,
-    exit_blocks: Vec<usize>,
-    fallthrough_edges: Vec<usize>,
-    jump_edges: Vec<(usize, usize)>,
-    replace_pcs: Vec<usize>,
-    capture_pcs: Vec<usize>,
+pub(super) struct PreExprPlan {
+    pub(super) temp_reg: u32,
+    pub(super) exit_blocks: Vec<usize>,
+    pub(super) fallthrough_edges: Vec<usize>,
+    pub(super) jump_edges: Vec<(usize, usize)>,
+    pub(super) replace_pcs: Vec<usize>,
+    pub(super) capture_pcs: Vec<usize>,
 }
 
 /// Exact primitive type of a constant-pool entry, if it is one of the exact
@@ -235,7 +242,7 @@ fn pre_classify_unary(op: crate::ast::UnaryOp, st: PreExactType) -> Option<(PreE
 
 /// Check whether `expr` is both pure and exception-free given the proven exact
 /// register types in `types`.
-fn pre_expr_is_safe(expr: PreExpr, types: &PreTypeMap, consts: &[Value]) -> bool {
+pub(super) fn pre_expr_is_safe(expr: PreExpr, types: &PreTypeMap, consts: &[Value]) -> bool {
     match expr {
         PreExpr::BinOp { lhs, op, rhs } => {
             let (Some(&lt), Some(&rt)) = (types.get(&lhs), types.get(&rhs)) else {
@@ -273,7 +280,11 @@ fn pre_expr_is_safe(expr: PreExpr, types: &PreTypeMap, consts: &[Value]) -> bool
 
 /// Try to extract a pure, exception-free `(dst, PreExpr)` from `insn` given
 /// the current proven exact types.
-fn pre_extract_expr(insn: &Insn, types: &PreTypeMap, consts: &[Value]) -> Option<(u32, PreExpr)> {
+pub(super) fn pre_extract_expr(
+    insn: &Insn,
+    types: &PreTypeMap,
+    consts: &[Value],
+) -> Option<(u32, PreExpr)> {
     match insn {
         Insn::BinOp(dst, lhs, op, rhs) => {
             let (Some(&lt), Some(&rt)) = (types.get(lhs), types.get(rhs)) else {
@@ -326,7 +337,7 @@ fn pre_extract_expr(insn: &Insn, types: &PreTypeMap, consts: &[Value]) -> Option
 /// Pure primitive instructions (exact `Int`/`Float`/`Str`/`Bool` arithmetic,
 /// comparisons, truth tests, `LoadConst`, `Move`, `Jump`, etc.) cannot invoke
 /// user Python code and therefore do not invalidate named locals.
-fn pre_step_types(
+pub(super) fn pre_step_types(
     insn: &Insn,
     descs: &[InsnDesc],
     types: &mut PreTypeMap,

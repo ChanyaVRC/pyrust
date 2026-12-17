@@ -1,9 +1,37 @@
-fn optimize_fn_code(code: FnCode) -> FnCode {
+use std::cell::RefCell;
+use std::rc::Rc;
+
+use crate::bytecode::{FnCode, FnProto};
+use crate::optimizer::constant_folding::{
+    pass_binop_const_fusion, pass_cmpjump_fusion, pass_const_branch_elim, pass_dead_code,
+    pass_fold_const_tuple, pass_str_method_const_fold, pass_thread_jumps,
+};
+use crate::optimizer::control_flow::{
+    BytecodeCtx, BytecodeStream, EXC_NO_HANDLER, build_exc_table_with_locs,
+    fusion_has_dynamic_except_bail, pass_builtin_call_fusion, pass_concat_merge, pass_cross_jump,
+    pass_rotate_for_loops, pass_type_is_fusion,
+};
+use crate::optimizer::effects::is_late_stage_guard_insn;
+use crate::optimizer::elimination::{pass_dead_store_elim, pass_pre};
+use crate::optimizer::inlining::pass_inline_leaf_binop;
+use crate::optimizer::loop_motion::{
+    pass_exit_inline, pass_int_loop_version, pass_licm, pass_not_invert,
+};
+use crate::optimizer::propagation::{
+    pass_compact_consts, pass_compact_descs, pass_copy_prop_tracked, pass_loop_inversion,
+    pass_thread_loop_exit_backedges, pass_trivial_nop,
+};
+use crate::optimizer::register_analysis::pass_const_reg_prop;
+
+pub(super) fn optimize_fn_code(code: FnCode) -> FnCode {
     let mut ctx = BytecodeCtx::new();
     optimize_fn_code_with_ctx(code, &mut ctx)
 }
 
-fn optimize_fn_code_with_ctx(code: FnCode, ctx: &mut BytecodeCtx) -> FnCode {
+pub(in crate::optimizer) fn optimize_fn_code_with_ctx(
+    code: FnCode,
+    ctx: &mut BytecodeCtx,
+) -> FnCode {
     #[cfg(test)]
     let force_recompute = ctx.force_recompute;
 

@@ -1,5 +1,15 @@
 // ─── Peephole fusion for `type(x) is T` / `type(x) is not T` (#4154) ─────────
 
+use crate::ast::BinaryOp;
+use crate::bytecode::{Insn, InsnDesc};
+
+use super::compaction::{SourceLocs, compact_with_locs_and_exc_table};
+use super::ctx::BytecodeCtx;
+use super::fusion_common::{
+    compute_fusion_escaping_temps, fusion_has_dynamic_except_bail, fusion_interior_ok,
+    fusion_jump_targets, fusion_temp_dead_after,
+};
+
 /// Fuse global `type(arg) is T` / `type(arg) is not T` expressions and
 /// conditional branches into [`Insn::TypeIsGlobal`] / [`Insn::TypeIsGlobalJump`]
 /// (#4154).
@@ -12,7 +22,7 @@
 ///   `col_table` in lockstep.
 /// - Subsequent `pass_rotate_for_loops` still rotates enclosing `for` loops.
 #[allow(clippy::too_many_arguments)]
-fn pass_type_is_fusion(
+pub(in crate::optimizer) fn pass_type_is_fusion(
     mut insns: Vec<Insn>,
     locs: &mut SourceLocs,
     descs: &[InsnDesc],
