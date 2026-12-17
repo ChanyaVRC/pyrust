@@ -8,9 +8,7 @@ fn equal_valued_const_statements_keep_distinct_linenos() {
     // the optimizer dedups the constant-pool slot.  The `/ 1` divisions are
     // left as runtime BinOps (folding them would raise OverflowError).  The
     // surviving division for the FIRST statement must retain line 1, not
-    // inherit the second statement's line — otherwise an exception raised on
-    // line 1 is mis-attributed to line 2 (the bug: remap_linenos ran after
-    // constant-pool compaction reindexed the LoadConst slots).
+    // inherit the second statement's line.
     let code = compile_script_with_linenos_for_test(
         "(2 ** 1024) / 1\n(2 ** 512) * (2 ** 512) / 1\n",
         &[1, 2],
@@ -37,74 +35,6 @@ fn equal_valued_const_statements_keep_distinct_linenos() {
         optimized.insns,
         optimized.lineno_table
     );
-}
-
-// ── issue #2002: linear compile on long single-variable def-use chains ──────
-
-/// Brute-force reference for `remap_linenos`'s greedy forward scan.  The
-/// indexed implementation must produce byte-identical output.
-fn remap_linenos_reference(
-    old_insns: &[Insn],
-    old_linenos: &[u32],
-    new_insns: &[Insn],
-) -> Vec<u32> {
-    if old_linenos.is_empty() {
-        return vec![0u32; new_insns.len()];
-    }
-    let mut running = 0u32;
-    let old_prefix: Vec<u32> = old_linenos
-        .iter()
-        .map(|&ln| {
-            if ln != 0 {
-                running = ln;
-            }
-            running
-        })
-        .collect();
-    let mut old_pos = 0usize;
-    let mut result = Vec::with_capacity(new_insns.len());
-    'outer: for new_insn in new_insns {
-        // `old_pos` advances across outer iterations; the inner range is
-        // evaluated once per outer pass and the mutation only takes effect
-        // on the next pass, which is the intended scan behaviour.
-        #[allow(clippy::mut_range_bound)]
-        for i in old_pos..old_insns.len() {
-            if &old_insns[i] == new_insn {
-                result.push(old_linenos.get(i).copied().unwrap_or(0));
-                old_pos = i + 1;
-                continue 'outer;
-            }
-        }
-        result.push(old_prefix.get(old_pos).copied().unwrap_or(0));
-    }
-    result
-}
-
-#[test]
-fn remap_linenos_indexed_matches_reference() {
-    use crate::ast::BinaryOp;
-    // A stream with duplicate instructions, optimizer-created instructions
-    // that never match, and reordered survivors — the cases where the greedy
-    // cursor behaviour matters.
-    let old = vec![
-        Insn::LoadConst(2, 0),
-        Insn::BinOp(0, 0, BinaryOp::Add, 2),
-        Insn::LoadConst(2, 0),
-        Insn::BinOp(0, 0, BinaryOp::Add, 2),
-        Insn::LoadConst(2, 0),
-        Insn::Return(0),
-    ];
-    let old_ln = vec![1, 1, 2, 2, 3, 3];
-    let candidates = vec![
-        Insn::LoadConst(2, 0),               // matches first occurrence
-        Insn::BinOp(0, 0, BinaryOp::Add, 2), // matches
-        Insn::LoadConst(9, 5),               // never matches (optimizer-made)
-        Insn::LoadConst(2, 0),               // matches the next occurrence
-        Insn::Return(0),                     // matches
-    ];
-    let got = remap_linenos(&old, &old_ln, &candidates);
-    let want = remap_linenos_reference(&old, &old_ln, &candidates);
-    assert_eq!(got, want);
 }
 
 #[test]

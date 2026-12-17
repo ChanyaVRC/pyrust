@@ -14,7 +14,7 @@ fn bottom_break_threads_the_exit_test_into_the_back_edge() {
         Insn::Jump(-4),
     ];
     assert_eq!(
-        pass_thread_loop_exit_backedges(insns),
+        pass_thread_loop_exit_backedges(insns, &mut SourceLocs::empty()),
         vec![
             Insn::BinOpImm(0, 0, BinaryOp::Add, 1, true),
             Insn::CmpJumpIfFalseConst(0, BinaryOp::Ge, 0, -2),
@@ -33,7 +33,7 @@ fn bottom_break_threads_a_forward_jump_exit() {
         Insn::Return(0),
     ];
     assert_eq!(
-        pass_thread_loop_exit_backedges(insns),
+        pass_thread_loop_exit_backedges(insns, &mut SourceLocs::empty()),
         vec![
             Insn::BinOpImm(0, 0, BinaryOp::Add, 1, true),
             Insn::CmpJumpIfTrue(0, BinaryOp::Lt, 1, -2),
@@ -56,7 +56,10 @@ fn bottom_break_keeps_a_back_edge_other_jumps_land_on() {
     ];
     let mut expected = insns.clone();
     expected[2] = Insn::CmpJumpIfFalseConst(0, BinaryOp::Ge, 0, -3);
-    assert_eq!(pass_thread_loop_exit_backedges(insns), expected);
+    assert_eq!(
+        pass_thread_loop_exit_backedges(insns, &mut SourceLocs::empty()),
+        expected
+    );
 }
 
 #[test]
@@ -70,7 +73,7 @@ fn bottom_break_threads_through_a_multi_instruction_exit_block() {
         Insn::Jump(-5),
     ];
     assert_eq!(
-        pass_thread_loop_exit_backedges(insns),
+        pass_thread_loop_exit_backedges(insns, &mut SourceLocs::empty()),
         vec![
             Insn::BinOpImm(0, 0, BinaryOp::Add, 1, true),
             Insn::CmpJumpIfFalse(0, BinaryOp::Ge, 1, -2),
@@ -92,7 +95,10 @@ fn bottom_break_leaves_header_style_loops_to_loop_inversion() {
         Insn::Jump(-5),
         Insn::ReturnNone,
     ];
-    assert_eq!(pass_thread_loop_exit_backedges(insns.clone()), insns);
+    assert_eq!(
+        pass_thread_loop_exit_backedges(insns.clone(), &mut SourceLocs::empty()),
+        insns
+    );
 }
 
 #[test]
@@ -104,7 +110,10 @@ fn bottom_break_only_touches_comparison_fused_jumps() {
         Insn::ReturnNone,
         Insn::Jump(-4),
     ];
-    assert_eq!(pass_thread_loop_exit_backedges(insns.clone()), insns);
+    assert_eq!(
+        pass_thread_loop_exit_backedges(insns.clone(), &mut SourceLocs::empty()),
+        insns
+    );
 }
 
 #[test]
@@ -115,7 +124,10 @@ fn bottom_break_requires_a_strictly_earlier_loop_head() {
         Insn::ReturnNone,
         Insn::Jump(-3),
     ];
-    assert_eq!(pass_thread_loop_exit_backedges(insns.clone()), insns);
+    assert_eq!(
+        pass_thread_loop_exit_backedges(insns.clone(), &mut SourceLocs::empty()),
+        insns
+    );
 }
 
 #[test]
@@ -130,7 +142,7 @@ fn bottom_break_threads_inside_a_balanced_try_region() {
         Insn::PopExcept,
         Insn::ReturnNone,
     ];
-    let out = pass_thread_loop_exit_backedges(insns);
+    let out = pass_thread_loop_exit_backedges(insns, &mut SourceLocs::empty());
     assert_eq!(out.len(), 6, "the back-edge Jump is dropped: {out:?}");
     assert_eq!(out[2], Insn::CmpJumpIfFalseConst(0, BinaryOp::Ge, 0, -2));
 }
@@ -148,7 +160,10 @@ fn bottom_break_is_skipped_when_handler_stacks_conflict() {
         Insn::Jump(-5),
         Insn::ReturnNone,
     ];
-    assert_eq!(pass_thread_loop_exit_backedges(insns.clone()), insns);
+    assert_eq!(
+        pass_thread_loop_exit_backedges(insns.clone(), &mut SourceLocs::empty()),
+        insns
+    );
 }
 
 #[test]
@@ -161,7 +176,7 @@ fn bottom_break_inverts_a_test_that_skips_over_the_back_edge() {
         Insn::ReturnNone,
     ];
     assert_eq!(
-        pass_thread_loop_exit_backedges(insns),
+        pass_thread_loop_exit_backedges(insns, &mut SourceLocs::empty()),
         vec![
             Insn::BinOpImm(0, 0, BinaryOp::Add, 1, true),
             Insn::CmpJumpIfFalseConst(0, BinaryOp::Ge, 0, -2),
@@ -183,7 +198,7 @@ fn bottom_break_past_another_exit_block_retargets_the_back_edge_jump() {
         Insn::ReturnNone,
     ];
     assert_eq!(
-        pass_thread_loop_exit_backedges(insns),
+        pass_thread_loop_exit_backedges(insns, &mut SourceLocs::empty()),
         vec![
             Insn::BinOpImm(0, 0, BinaryOp::Add, 1, true),
             Insn::CmpJumpIfTrueConst(1, BinaryOp::Gt, 0, 2),
@@ -207,7 +222,10 @@ fn skipped_back_edge_that_other_jumps_reach_is_kept() {
         Insn::Jump(-5),
         Insn::ReturnNone,
     ];
-    assert_eq!(pass_thread_loop_exit_backedges(insns.clone()), insns);
+    assert_eq!(
+        pass_thread_loop_exit_backedges(insns.clone(), &mut SourceLocs::empty()),
+        insns
+    );
 }
 
 #[test]
@@ -221,7 +239,10 @@ fn skipped_back_edge_of_a_header_style_loop_is_left_to_loop_inversion() {
         Insn::Jump(-4),
         Insn::ReturnNone,
     ];
-    assert_eq!(pass_thread_loop_exit_backedges(insns.clone()), insns);
+    assert_eq!(
+        pass_thread_loop_exit_backedges(insns.clone(), &mut SourceLocs::empty()),
+        insns
+    );
 }
 
 // ── pass_thread_loop_exit_backedges: top break ──────────────────────────────
@@ -236,7 +257,7 @@ fn top_break_rotates_into_the_inverted_loop_shape() {
         Insn::Jump(-4),
     ];
     assert_eq!(
-        pass_thread_loop_exit_backedges(insns),
+        pass_thread_loop_exit_backedges(insns, &mut SourceLocs::empty()),
         vec![
             Insn::CmpJumpIfTrue(0, BinaryOp::Ge, 1, 2),
             Insn::BinOpImm(0, 0, BinaryOp::Add, 1, true),
@@ -258,7 +279,7 @@ fn top_break_rotation_retargets_a_forward_jump_exit_and_inner_jumps() {
         Insn::Return(0),
     ];
     assert_eq!(
-        pass_thread_loop_exit_backedges(insns),
+        pass_thread_loop_exit_backedges(insns, &mut SourceLocs::empty()),
         vec![
             Insn::CmpJumpIfTrueConst(0, BinaryOp::Ge, 0, 3),
             Insn::BinOpImm(0, 0, BinaryOp::Add, 1, true),
@@ -279,7 +300,10 @@ fn top_break_rotation_only_touches_comparison_fused_jumps() {
         Insn::BinOpImm(0, 0, BinaryOp::Add, 1, true),
         Insn::Jump(-4),
     ];
-    assert_eq!(pass_thread_loop_exit_backedges(insns.clone()), insns);
+    assert_eq!(
+        pass_thread_loop_exit_backedges(insns.clone(), &mut SourceLocs::empty()),
+        insns
+    );
 }
 
 #[test]
@@ -289,7 +313,10 @@ fn top_break_rotation_needs_a_body() {
         Insn::ReturnNone,
         Insn::Jump(-3),
     ];
-    assert_eq!(pass_thread_loop_exit_backedges(insns.clone()), insns);
+    assert_eq!(
+        pass_thread_loop_exit_backedges(insns.clone(), &mut SourceLocs::empty()),
+        insns
+    );
 }
 
 // ── end to end ──────────────────────────────────────────────────────────────

@@ -57,12 +57,11 @@ fn type_is_temp_dead_after(
 /// - Subsequent `pass_rotate_for_loops` still rotates enclosing `for` loops.
 fn pass_type_is_fusion(
     mut insns: Vec<Insn>,
+    locs: &mut SourceLocs,
     descs: &[InsnDesc],
     names: &[pyrust_core::Symbol],
     num_locals: u32,
     exc_table: &mut Vec<u32>,
-    lineno_table: &mut Vec<u32>,
-    col_table: &mut Vec<crate::ast::CaretSpan>,
 ) -> Vec<Insn> {
     let n = insns.len();
     if n < 4 {
@@ -185,7 +184,7 @@ fn pass_type_is_fusion(
                 interior_ok = false;
                 break;
             }
-            if !lineno_table.is_empty() && lineno_table[k] != lineno_table[i] {
+            if !locs.linenos.is_empty() && locs.linenos[k] != locs.linenos[i] {
                 interior_ok = false;
                 break;
             }
@@ -340,9 +339,7 @@ fn pass_type_is_fusion(
                 *k = false;
             }
             insns[cmp_idx] = fused_insn;
-            if cmp_idx < col_table.len() {
-                col_table[cmp_idx] = (0, 0, 0, 0);
-            }
+            locs.clear_col(cmp_idx);
             fused_any = true;
             i = cmp_idx + 1;
         } else {
@@ -354,8 +351,8 @@ fn pass_type_is_fusion(
         return insns;
     }
 
-    // Build old→new index map matching `compact()` so `exc_table`,
-    // `lineno_table`, and `col_table` stay 1:1 with the compacted stream.
+    // Build old→new index map matching `compact_with_locs()` so `exc_table`
+    // and `locs` stay 1:1 with the compacted stream.
     let mut to_new = vec![0usize; n + 1];
     let mut cnt = 0usize;
     for idx in 0..n {
@@ -380,24 +377,6 @@ fn pass_type_is_fusion(
         }
         *exc_table = new_exc;
     }
-    if !lineno_table.is_empty() {
-        let mut new_lines = Vec::with_capacity(cnt);
-        for (idx, &line) in lineno_table.iter().enumerate() {
-            if keep[idx] {
-                new_lines.push(line);
-            }
-        }
-        *lineno_table = new_lines;
-    }
-    if !col_table.is_empty() {
-        let mut new_cols = Vec::with_capacity(cnt);
-        for (idx, &col) in col_table.iter().enumerate() {
-            if keep[idx] {
-                new_cols.push(col);
-            }
-        }
-        *col_table = new_cols;
-    }
 
-    compact(insns, &keep)
+    compact_with_locs(insns, locs, &keep)
 }

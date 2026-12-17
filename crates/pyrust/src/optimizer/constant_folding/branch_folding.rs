@@ -48,7 +48,7 @@ fn eval_const_cmp(lv: &Value, op: crate::ast::BinaryOp, rv: &Value) -> Option<bo
 ///
 /// The unconditional jumps are then cleaned up by `pass_dead_code` (removes
 /// unreachable instructions) and `pass_trivial_nop` (removes `Jump(0)`).
-fn pass_const_branch_elim(insns: Vec<Insn>, consts: &[Value]) -> Vec<Insn> {
+fn pass_const_branch_elim(insns: Vec<Insn>, locs: &mut SourceLocs, consts: &[Value]) -> Vec<Insn> {
     let n = insns.len();
     if n < 2 {
         return insns;
@@ -122,6 +122,7 @@ fn pass_const_branch_elim(insns: Vec<Insn>, consts: &[Value]) -> Vec<Insn> {
             };
             if let Some(new_jump) = replacement {
                 out[i + 1] = new_jump;
+                locs.clear_col(i + 1);
                 i += 2;
                 continue;
             }

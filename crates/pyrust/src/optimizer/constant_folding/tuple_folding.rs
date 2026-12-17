@@ -29,6 +29,7 @@
 ///   or overwritten by `dst == base+j`; live element loads are preserved.
 fn pass_fold_const_tuple(
     insns: Vec<Insn>,
+    locs: &mut SourceLocs,
     descs: &[InsnDesc],
     num_locals: u32,
     consts: &mut Vec<Value>,
@@ -129,11 +130,12 @@ fn pass_fold_const_tuple(
                         }
                         // Replace BuildTuple with LoadConst(dst, new_idx).
                         transformed[i] = Insn::LoadConst(dst, new_idx);
+                        locs.clear_col(i);
                     }
                 }
             }
         }
         i += 1;
     }
-    compact(transformed, &keep)
+    compact_with_locs(transformed, locs, &keep)
 }

@@ -30,6 +30,7 @@ fn materialize_closed_form_consts(candidates: &mut [IntLoopCandidate], consts: &
 /// trailing barrier jump ahead of the out-of-line fast copies.
 struct IntLoopMainLayout {
     out: Vec<Insn>,
+    out_locs: SourceLocsBuilder,
     placement: Vec<usize>,
     jump_target: Vec<usize>,
     past_end_patches: Vec<usize>,
@@ -39,6 +40,7 @@ struct IntLoopMainLayout {
 
 fn emit_int_loop_guards_and_main(
     insns: &[Insn],
+    locs: &SourceLocs,
     descs: &mut Vec<InsnDesc>,
     candidates: &[IntLoopCandidate],
 ) -> IntLoopMainLayout {
@@ -65,6 +67,7 @@ fn emit_int_loop_guards_and_main(
 
     let main_len = placement[n];
     let mut out: Vec<Insn> = Vec::with_capacity(main_len + 32);
+    let mut out_locs = SourceLocsBuilder::like(locs, main_len + 32);
     let mut past_end_patches: Vec<usize> = Vec::new();
     let mut guard_jump_patches: Vec<Vec<usize>> = Vec::new();
     {
@@ -72,6 +75,7 @@ fn emit_int_loop_guards_and_main(
         for (i, insn) in insns.iter().enumerate() {
             if ci < candidates.len() && candidates[ci].head == i {
                 let cand = &candidates[ci];
+                let guard_start_len = out.len();
                 for &seq in &cand.seq_guards {
                     let gpos = out.len();
                     let fail_off = placement[i] as i64 - gpos as i64 - 1;
@@ -143,6 +147,9 @@ fn emit_int_loop_guards_and_main(
                     out.push(Insn::Jump(0)); // → fast head, patched below
                     debug_assert_eq!(out.len(), block_end);
                 }
+                for _ in guard_start_len..out.len() {
+                    out_locs.push_line_only(locs, i);
+                }
                 guard_jump_patches.push(patches);
                 ci += 1;
             }
@@ -165,6 +172,7 @@ fn emit_int_loop_guards_and_main(
                 past_end_patches.push(out.len());
             }
             out.push(remapped);
+            out_locs.push_from(locs, i);
         }
     }
     debug_assert_eq!(out.len(), main_len);
@@ -173,10 +181,13 @@ fn emit_int_loop_guards_and_main(
     // enter the first out-of-line copy.
     past_end_patches.push(out.len());
     out.push(Insn::Jump(0));
+    let barrier_line = if n > 0 { locs.line_at(n - 1) } else { 0 };
+    out_locs.push(barrier_line, EMPTY_CARET_SPAN);
     let source_prefix_len = out.len();
 
     IntLoopMainLayout {
         out,
+        out_locs,
         placement,
         jump_target,
         past_end_patches,
@@ -189,6 +200,7 @@ fn emit_int_loop_guards_and_main(
 /// patch all past-the-end edges to the final bytecode length.
 fn emit_int_loop_fast_copies(
     insns: &[Insn],
+    locs: &mut SourceLocs,
     candidates: &[IntLoopCandidate],
     mut layout: IntLoopMainLayout,
 ) -> IntLoopVersioningResult {
@@ -427,6 +439,11 @@ fn emit_int_loop_fast_copies(
                 let dest_abs = stub_abs(*target, &stub_targets);
                 let new_off = (dest_abs as i64 - abs as i64 - 1) as i32;
                 layout.out.push(replace_jump_offset(insn.clone(), new_off));
+                if matches!(insn, Insn::GetItemSeqIntOrExit(..)) {
+                    layout.out_locs.push_from(locs, *target);
+                } else {
+                    layout.out_locs.push_line_only(locs, cand.head);
+                }
                 continue;
             }
             let directly_targets_past_end =
@@ -454,12 +471,18 @@ fn emit_int_loop_fast_copies(
                 layout.past_end_patches.push(layout.out.len());
             }
             layout.out.push(new_insn);
+            if variant == IntLoopFastVariant::ClosedForm {
+                layout.out_locs.push_line_only(locs, cand.head);
+            } else {
+                layout.out_locs.push_from(locs, *old_i);
+            }
         }
 
         // Emit deferred-sync stubs.
         for &t in &stub_targets {
             for &(r, name_idx) in &cand.syncs {
                 layout.out.push(Insn::SyncModuleGlobal(r, name_idx));
+                layout.out_locs.push_line_only(locs, cand.back);
             }
             let abs = layout.out.len();
             if t == n {
@@ -473,6 +496,7 @@ fn emit_int_loop_fast_copies(
             layout
                 .out
                 .push(Insn::Jump((dest as i64 - abs as i64 - 1) as i32));
+            layout.out_locs.push_line_only(locs, cand.back);
         }
     }
 
@@ -482,6 +506,7 @@ fn emit_int_loop_fast_copies(
         layout.out[pc] = replace_jump_offset(layout.out[pc].clone(), offset);
     }
 
+    *locs = layout.out_locs.finish();
     IntLoopVersioningResult {
         insns: layout.out,
         source_prefix_len: layout.source_prefix_len,
@@ -490,6 +515,7 @@ fn emit_int_loop_fast_copies(
 
 fn pass_int_loop_version(
     insns: Vec<Insn>,
+    locs: &mut SourceLocs,
     descs: &mut Vec<InsnDesc>,
     consts: &mut Vec<Value>,
     names: &[pyrust_core::Symbol],
@@ -532,6 +558,6 @@ fn pass_int_loop_version(
     }
 
     materialize_closed_form_consts(&mut candidates, consts);
-    let layout = emit_int_loop_guards_and_main(&insns, descs, &candidates);
-    emit_int_loop_fast_copies(&insns, &candidates, layout)
+    let layout = emit_int_loop_guards_and_main(&insns, locs, descs, &candidates);
+    emit_int_loop_fast_copies(&insns, locs, &candidates, layout)
 }

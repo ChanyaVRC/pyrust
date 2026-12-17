@@ -9,7 +9,7 @@ fn dce_removes_instructions_after_return() {
         Insn::LoadNone(1), // unreachable
         Insn::Return(1),   // unreachable
     ];
-    let out = pass_dead_code(insns);
+    let out = pass_dead_code(insns, &mut SourceLocs::empty());
     assert_eq!(out.len(), 2);
     assert!(matches!(out[0], Insn::LoadNone(0)));
     assert!(matches!(out[1], Insn::Return(0)));
@@ -26,7 +26,7 @@ fn dce_keeps_instructions_after_conditional_jump() {
         Insn::LoadNone(1),
         Insn::Return(0),
     ];
-    let out = pass_dead_code(insns);
+    let out = pass_dead_code(insns, &mut SourceLocs::empty());
     assert_eq!(out.len(), 3, "all instructions reachable");
 }
 
@@ -38,7 +38,7 @@ fn dce_removes_dead_code_after_unconditional_jump() {
         Insn::LoadNone(0), // unreachable
         Insn::Return(1),
     ];
-    let out = pass_dead_code(insns);
+    let out = pass_dead_code(insns, &mut SourceLocs::empty());
     assert_eq!(out.len(), 2);
     assert!(
         matches!(out[0], Insn::Jump(0)),
@@ -69,7 +69,7 @@ fn trivial_nop_removes_jump0() {
         Insn::Jump(0), // <- should be removed
         Insn::Return(0),
     ];
-    let out = pass_trivial_nop(insns);
+    let out = pass_trivial_nop(insns, &mut SourceLocs::empty());
     assert_eq!(out.len(), 2, "Jump(0) should be removed");
     assert!(matches!(out[0], Insn::LoadNone(0)));
     assert!(matches!(out[1], Insn::Return(0)));
@@ -83,7 +83,7 @@ fn trivial_nop_removes_self_move() {
         Insn::Move(2, 2), // <- should be removed
         Insn::Return(1),
     ];
-    let out = pass_trivial_nop(insns);
+    let out = pass_trivial_nop(insns, &mut SourceLocs::empty());
     assert_eq!(out.len(), 2, "Move(r, r) should be removed");
 }
 
@@ -100,7 +100,7 @@ fn trivial_nop_fixes_jump_over_removed() {
         Insn::Jump(0), // no-op, removed
         Insn::Return(0),
     ];
-    let out = pass_trivial_nop(insns);
+    let out = pass_trivial_nop(insns, &mut SourceLocs::empty());
     assert_eq!(out.len(), 3);
     assert!(
         matches!(out[1], Insn::Jump(0)),
@@ -186,7 +186,7 @@ fn not_invert_jumpiffalse_becomes_jumpiftrue() {
         Insn::JumpIfFalse(5, 1),
         Insn::Return(0),
     ];
-    let out = pass_not_invert(insns, &[], 2);
+    let out = pass_not_invert(insns, &mut SourceLocs::empty(), &[], 2);
     assert_eq!(out.len(), 2, "UnaryOp should be removed");
     assert!(
         matches!(out[0], Insn::JumpIfTrue(0, 1)),
@@ -203,7 +203,7 @@ fn not_invert_jumpiftrue_becomes_jumpiffalse() {
         Insn::JumpIfTrue(5, 1),
         Insn::Return(0),
     ];
-    let out = pass_not_invert(insns, &[], 2);
+    let out = pass_not_invert(insns, &mut SourceLocs::empty(), &[], 2);
     assert_eq!(out.len(), 2, "UnaryOp should be removed");
     assert!(
         matches!(out[0], Insn::JumpIfFalse(0, 1)),
@@ -220,7 +220,7 @@ fn not_invert_skips_when_reg_is_local() {
         Insn::JumpIfFalse(1, 1),
         Insn::Return(0),
     ];
-    let out = pass_not_invert(insns, &[], 3);
+    let out = pass_not_invert(insns, &mut SourceLocs::empty(), &[], 3);
     assert_eq!(out.len(), 3, "no fusion when r is a local");
 }
 
@@ -233,7 +233,7 @@ fn not_invert_skips_when_reg_read_after() {
         Insn::JumpIfFalse(5, 0),
         Insn::Return(5), // reads r=5 → live
     ];
-    let out = pass_not_invert(insns, &[], 2);
+    let out = pass_not_invert(insns, &mut SourceLocs::empty(), &[], 2);
     assert_eq!(out.len(), 3, "no fusion when r is live after branch");
 }
 
@@ -253,7 +253,7 @@ fn not_invert_fuses_when_reg_not_reused() {
         Insn::Move(2, 0),
         Insn::Return(2),
     ];
-    let out = pass_not_invert(insns, &[], 2);
+    let out = pass_not_invert(insns, &mut SourceLocs::empty(), &[], 2);
     // UnaryOp should be removed; JumpIfFalse→JumpIfTrue
     assert_eq!(out.len(), 3, "UnaryOp should be removed");
     assert!(
@@ -291,7 +291,7 @@ fn binop_const_fusion_skips_when_back_edge_present() {
         Insn::ForIter(6, 0, -2),
         Insn::Return(3),
     ];
-    let out = pass_binop_const_fusion(insns, &[], 2);
+    let out = pass_binop_const_fusion(insns, &mut SourceLocs::empty(), &[], 2);
     // LoadConst must survive — r5 is live on the back-edge
     assert!(
         matches!(out[0], Insn::LoadConst(5, 0)),
@@ -601,7 +601,7 @@ fn dse_preserves_stores_read_by_descriptor_backed_insns() {
         Insn::MakeClass(d),
         Insn::Return(2),
     ];
-    let out = pass_dead_store_elim(insns, &descs, 2);
+    let out = pass_dead_store_elim(insns, &mut SourceLocs::empty(), &descs, 2);
     assert_eq!(
         out.len(),
         4,

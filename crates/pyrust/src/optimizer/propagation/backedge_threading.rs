@@ -95,9 +95,9 @@ fn is_single_exit_insn(insn: &Insn) -> bool {
 /// crosses a `try`/`with` region boundary, and only comparison-fused jumps
 /// are touched so source-line attribution of a raising comparison is
 /// recovered by the binop-origin map.
-fn pass_thread_loop_exit_backedges(insns: Vec<Insn>) -> Vec<Insn> {
-    let insns = rotate_top_break_loops(insns);
-    thread_bottom_break_backedges(insns)
+fn pass_thread_loop_exit_backedges(insns: Vec<Insn>, locs: &mut SourceLocs) -> Vec<Insn> {
+    let insns = rotate_top_break_loops(insns, locs);
+    thread_bottom_break_backedges(insns, locs)
 }
 
 /// Whether the loop opening at `l` has a header-style test among its first
@@ -134,7 +134,7 @@ fn loop_has_exit_header(insns: &[Insn], l: usize, back: usize) -> bool {
         || (matches!(insns[l], Insn::LoadGlobal(..)) && exits_past(l + INT_LOOP_LEN_HEADER_TRIPLE))
 }
 
-fn thread_bottom_break_backedges(insns: Vec<Insn>) -> Vec<Insn> {
+fn thread_bottom_break_backedges(insns: Vec<Insn>, locs: &mut SourceLocs) -> Vec<Insn> {
     let n = insns.len();
     if n < 4
         || !insns
@@ -238,13 +238,14 @@ fn thread_bottom_break_backedges(insns: Vec<Insn>) -> Vec<Insn> {
             keep[i + 1] = false;
         } else {
             out[i + 1] = Insn::Jump((exit - i - 2) as i32);
+            locs.clear_col(i + 1);
         }
         inverted = true;
     }
     if retargeted.is_empty() && !inverted {
         return insns;
     }
-    compact(out, &keep)
+    compact_with_locs(out, locs, &keep)
 }
 
 /// Locate the first `while True: if c: break; body` loop that can be rotated:
@@ -283,13 +284,19 @@ fn find_top_break_rotation(
 /// Apply the top-break rotation described on [`pass_thread_loop_exit_backedges`].
 /// The exit insn at `h + 1` moves behind the back-edge; every other jump is
 /// retargeted through the resulting permutation.
-fn rotate_top_break_loop(insns: Vec<Insn>, h: usize, b: usize) -> Vec<Insn> {
+fn rotate_top_break_loop(insns: Vec<Insn>, locs: &mut SourceLocs, h: usize, b: usize) -> Vec<Insn> {
     let n = insns.len();
     let mut new_of_old: Vec<usize> = (0..=n).collect();
     new_of_old[h + 1] = b;
     for old in h + 2..=b {
         new_of_old[old] = old - 1;
     }
+    let mut new_locs = locs.scatter_permuted(&new_of_old[..n]);
+    // The back-edge at `new = b - 1` re-runs the header comparison `insns[h]`
+    // and therefore inherits `h`'s exact source line and PEP 657 caret span.
+    new_locs.copy_slot(new_of_old[b], new_of_old[h]);
+    *locs = new_locs;
+
     let mut out = vec![Insn::ReturnNone; n];
     for (old, insn) in insns.iter().enumerate() {
         let new = new_of_old[old];
@@ -306,7 +313,7 @@ fn rotate_top_break_loop(insns: Vec<Insn>, h: usize, b: usize) -> Vec<Insn> {
     out
 }
 
-fn rotate_top_break_loops(mut insns: Vec<Insn>) -> Vec<Insn> {
+fn rotate_top_break_loops(mut insns: Vec<Insn>, locs: &mut SourceLocs) -> Vec<Insn> {
     // Each rotation consumes one `C(+1); X` header, so this terminates; the
     // bound only guards against a logic error ever looping forever.
     for _ in 0..insns.len() {
@@ -322,7 +329,7 @@ fn rotate_top_break_loops(mut insns: Vec<Insn>) -> Vec<Insn> {
         let Some((h, b)) = find_top_break_rotation(&insns, &stacks) else {
             break;
         };
-        insns = rotate_top_break_loop(insns, h, b);
+        insns = rotate_top_break_loop(insns, locs, h, b);
     }
     insns
 }

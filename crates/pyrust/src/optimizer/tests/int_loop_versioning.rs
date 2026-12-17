@@ -47,7 +47,15 @@ fn versioned_with_names_and_descs(
     let mut num_regs = 16;
     let mut constants = constants.to_vec();
     let mut descs = Vec::new();
-    let res = pass_int_loop_version(input, &mut descs, &mut constants, names, 0, &mut num_regs);
+    let res = pass_int_loop_version(
+        input,
+        &mut SourceLocs::empty(),
+        &mut descs,
+        &mut constants,
+        names,
+        0,
+        &mut num_regs,
+    );
     (res, descs)
 }
 
@@ -290,7 +298,7 @@ fn appended_generic_binop_does_not_pollute_source_origin_counts() {
 }
 
 #[test]
-fn appended_fast_copy_cannot_consume_source_origins() {
+fn appended_fast_copy_preserves_direct_source_locations() {
     let input = vec![
         Insn::CmpJumpIfFalse(0, BinaryOp::Lt, 1, 4),
         Insn::BinOpInPlace(4, 4, BinaryOp::Add, 0),
@@ -306,30 +314,50 @@ fn appended_fast_copy_cannot_consume_source_origins() {
         (13, 2, 13, 3),
         (14, 0, 14, 6),
     ];
-    let versioned = versioned(input.clone(), &[]);
-
-    let (linenos, cols) = remap_lineno_and_col_tables_with_source_prefix(
-        &input,
-        &old_linenos,
-        &old_cols,
-        &versioned.insns,
-        versioned.source_prefix_len,
+    let mut locs = SourceLocs {
+        linenos: old_linenos,
+        cols: old_cols,
+    };
+    let mut descs = Vec::new();
+    let mut consts = Vec::new();
+    let mut num_regs = 16;
+    let versioned = pass_int_loop_version(
+        input,
+        &mut locs,
+        &mut descs,
+        &mut consts,
+        &[],
+        0,
+        &mut num_regs,
     );
 
-    assert_eq!(linenos.len(), versioned.insns.len());
-    assert_eq!(cols.len(), versioned.insns.len());
-    assert!(
-        versioned.insns[versioned.source_prefix_len..]
-            .iter()
-            .any(|insn| matches!(insn, Insn::BinOpInPlace(..))),
-        "the suffix must contain a structurally duplicated generic binop"
+    assert_eq!(locs.linenos.len(), versioned.insns.len());
+    assert_eq!(locs.cols.len(), versioned.insns.len());
+    // Entry guards before the original header inherit header line 10 and no caret.
+    let main_header = versioned.insns[..versioned.source_prefix_len]
+        .iter()
+        .position(|i| matches!(i, Insn::CmpJumpIfFalse(..)))
+        .expect("main loop header must survive");
+    assert!(main_header > 0, "entry guards must precede main header");
+    for pc in 0..main_header {
+        assert_eq!(locs.linenos[pc], 10);
+        assert_eq!(locs.cols[pc], EMPTY_CARET_SPAN);
+    }
+    // Original loop body retains its exact per-instruction lines and carets.
+    assert_eq!(
+        locs.linenos[main_header..main_header + 5],
+        [10, 11, 12, 13, 14]
     );
-    assert!(
-        cols[versioned.source_prefix_len..]
-            .iter()
-            .all(|&span| span == (0, 0, 0, 0)),
-        "out-of-line copies must never inherit a source caret: {cols:?}"
-    );
+    assert_eq!(locs.cols[main_header + 1], (11, 2, 11, 7));
+
+    // The out-of-line fast copy carries its own copied source line/caret directly.
+    let fast_binop_rel = versioned.insns[versioned.source_prefix_len..]
+        .iter()
+        .position(|insn| matches!(insn, Insn::BinOpInPlace(..)))
+        .expect("the suffix must contain a structurally duplicated generic binop");
+    let fast_binop_pc = versioned.source_prefix_len + fast_binop_rel;
+    assert_eq!(locs.linenos[fast_binop_pc], 11);
+    assert_eq!(locs.cols[fast_binop_pc], (11, 2, 11, 7));
 }
 
 #[test]
@@ -343,7 +371,15 @@ fn constant_stop_fusion_allocates_one_temporary_and_uses_it() {
     let mut num_regs = 2;
 
     let mut descs = Vec::new();
-    let result = pass_int_loop_version(input, &mut descs, &mut constants, &[], 0, &mut num_regs);
+    let result = pass_int_loop_version(
+        input,
+        &mut SourceLocs::empty(),
+        &mut descs,
+        &mut constants,
+        &[],
+        0,
+        &mut num_regs,
+    );
 
     assert_eq!(num_regs, 3);
     assert!(
@@ -375,6 +411,7 @@ fn constant_stop_fusion_respects_the_frame_register_limit() {
     let mut descs = Vec::new();
     let result = pass_int_loop_version(
         input.clone(),
+        &mut SourceLocs::empty(),
         &mut descs,
         &mut constants,
         &[],
@@ -403,6 +440,7 @@ fn interior_landing_rejects_fusion_without_allocating_a_temporary() {
     let mut descs = Vec::new();
     let result = pass_int_loop_version(
         input.clone(),
+        &mut SourceLocs::empty(),
         &mut descs,
         &mut constants,
         &[],
@@ -467,9 +505,11 @@ fn exception_table_follows_guard_and_counted_jump_edges() {
         Insn::Return(9),
     ];
 
-    let source_prefix_len = 9;
-    let (output, table, remapped_source_prefix_len) =
-        build_exc_table_with_source_prefix(input, source_prefix_len);
+    let mut locs = SourceLocs {
+        linenos: (100..100 + input.len() as u32).collect(),
+        cols: (0..input.len() as u32).map(|i| (1, i, 1, i + 1)).collect(),
+    };
+    let (output, table) = build_exc_table_with_locs(input, &mut locs);
 
     assert!(
         !output
@@ -490,10 +530,15 @@ fn exception_table_follows_guard_and_counted_jump_edges() {
         assert_ne!(table[pc], EXC_NO_HANDLER, "raise at pc {pc} lost handler");
         assert_eq!(table[pc] as usize, handler);
     }
-    assert_eq!(
-        remapped_source_prefix_len, 7,
-        "SetupExcept and PopExcept before the boundary must each compact it"
-    );
+    assert_eq!(locs.linenos.len(), output.len());
+    assert_eq!(locs.cols.len(), output.len());
+    // Original PCs 5, 6 (RaiseValue) and 9 (handler LoadNone) compact to PCs 4, 5, 7.
+    assert_eq!(locs.linenos[4], 105);
+    assert_eq!(locs.cols[4], (1, 5, 1, 6));
+    assert_eq!(locs.linenos[5], 106);
+    assert_eq!(locs.cols[5], (1, 6, 1, 7));
+    assert_eq!(locs.linenos[handler], 109);
+    assert_eq!(locs.cols[handler], (1, 9, 1, 10));
 }
 
 #[test]
@@ -1208,6 +1253,7 @@ fn closed_form_constants_hold_the_exact_fold() {
     let mut descs = Vec::new();
     let result = pass_int_loop_version(
         const_range_loop(&[0, 1, 2], body),
+        &mut SourceLocs::empty(),
         &mut descs,
         &mut constants,
         &range_names(),
@@ -1414,6 +1460,7 @@ fn closed_form_traces_a_negated_literal_bound() {
     let mut descs = Vec::new();
     let result = pass_int_loop_version(
         insns,
+        &mut SourceLocs::empty(),
         &mut descs,
         &mut constants,
         &range_names(),
@@ -1472,6 +1519,7 @@ fn closed_form_declines_a_negated_literal_that_leaves_i64() {
     let mut descs = Vec::new();
     let result = pass_int_loop_version(
         insns,
+        &mut SourceLocs::empty(),
         &mut descs,
         &mut constants,
         &range_names(),
@@ -1508,6 +1556,7 @@ fn closed_form_declines_a_computed_bound_in_the_call_setup() {
     let mut descs = Vec::new();
     let result = pass_int_loop_version(
         insns,
+        &mut SourceLocs::empty(),
         &mut descs,
         &mut constants,
         &range_names(),
@@ -2061,6 +2110,7 @@ fn len_header_declines_when_the_call_base_aliases_a_fast_local() {
     let mut descs = Vec::new();
     let result = pass_int_loop_version(
         input.clone(),
+        &mut SourceLocs::empty(),
         &mut descs,
         &mut constants,
         &names,
@@ -2373,7 +2423,15 @@ fn pair_copy_declines_direct_unpack_when_scratch_is_read_after_prefix() {
     let mut descs = Vec::new();
     let mut consts = Vec::new();
     let mut num_regs = 10;
-    let res = pass_int_loop_version(input, &mut descs, &mut consts, &[], 4, &mut num_regs);
+    let res = pass_int_loop_version(
+        input,
+        &mut SourceLocs::empty(),
+        &mut descs,
+        &mut consts,
+        &[],
+        4,
+        &mut num_regs,
+    );
     let (_, enum_head) = enumerate_copy(&res.insns).expect("enumerate copy");
     assert!(
         matches!(res.insns[enum_head + 1], Insn::Unpack(8, 4, 2)),
@@ -2611,6 +2669,7 @@ fn sub_i16_min_overflow_is_rejected_without_allocating_const_temp() {
     let mut descs = Vec::new();
     let result = pass_int_loop_version(
         input.clone(),
+        &mut SourceLocs::empty(),
         &mut descs,
         &mut constants,
         &[],
@@ -2636,6 +2695,7 @@ fn sub_i16_min_overflow_is_rejected_without_allocating_const_temp() {
     let mut descs_reject = Vec::new();
     let res_reject = pass_int_loop_version(
         reject_const.clone(),
+        &mut SourceLocs::empty(),
         &mut descs_reject,
         &mut constants_reject,
         &[],
@@ -2655,6 +2715,7 @@ fn sub_i16_min_overflow_is_rejected_without_allocating_const_temp() {
     let mut descs_accept = Vec::new();
     let res_accept = pass_int_loop_version(
         accept_const,
+        &mut SourceLocs::empty(),
         &mut descs_accept,
         &mut constants_accept,
         &[],
@@ -2884,6 +2945,7 @@ fn continue_latch_respects_interior_landing_variable_and_exception_guards() {
     let mut descs = Vec::new();
     let res = pass_int_loop_version(
         overflow_continue.clone(),
+        &mut SourceLocs::empty(),
         &mut descs,
         &mut constants,
         &[],

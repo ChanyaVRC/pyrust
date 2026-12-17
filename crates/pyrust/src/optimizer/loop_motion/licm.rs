@@ -58,7 +58,12 @@ fn collect_complete_loop_intervals(insns: &[Insn]) -> Vec<(usize, usize)> {
     intervals
 }
 
-fn pass_licm(insns: Vec<Insn>, descs: &[InsnDesc], num_locals: u32) -> Vec<Insn> {
+fn pass_licm(
+    insns: Vec<Insn>,
+    locs: &mut SourceLocs,
+    descs: &[InsnDesc],
+    num_locals: u32,
+) -> Vec<Insn> {
     let n = insns.len();
     if n == 0 {
         return insns;
@@ -281,6 +286,19 @@ fn pass_licm(insns: Vec<Insn>, descs: &[InsnDesc], num_locals: u32) -> Vec<Insn>
             entry_jump_target_map[body_start] = body_start;
 
             // Scatter instructions into their new positions and fix jump offsets.
+            let header_line = locs.line_at(body_start);
+            let mut new_locs = locs.scatter_permuted(&placement_map[..n]);
+            // Hoisted pure `LoadConst`s sit immediately before the loop header
+            // and execute on loop entry (including zero-trip loops). Assign
+            // them the header's line and no caret so `sys.settrace` never fires
+            // an interior body line before entering the loop.
+            for &pc in &to_hoist {
+                let new_i = placement_map[pc];
+                new_locs.set_line(new_i, header_line);
+                new_locs.clear_col(new_i);
+            }
+            *locs = new_locs;
+
             let mut new_insns: Vec<Insn> = vec![Insn::ReturnNone; n];
             for (old_i, insn) in insns.into_iter().enumerate() {
                 let new_i = placement_map[old_i];

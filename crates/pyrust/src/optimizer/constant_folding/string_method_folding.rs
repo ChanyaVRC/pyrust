@@ -13,6 +13,7 @@
 /// across control-flow merge points.
 fn pass_str_method_const_fold(
     mut insns: Vec<Insn>,
+    locs: &mut SourceLocs,
     descs: &[InsnDesc],
     consts: &mut Vec<Value>,
     names: &[pyrust_core::Symbol],
@@ -282,6 +283,7 @@ fn pass_str_method_const_fold(
                         const_regs.remove(&dst);
                     }
                     *slot = Insn::LoadConst(dst, new_idx);
+                    locs.clear_col(i);
                 } else {
                     const_regs.remove(&dst);
                 }
