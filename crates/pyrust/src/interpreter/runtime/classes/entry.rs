@@ -115,49 +115,49 @@ impl Interpreter {
         } else {
             build_pending_annotations(proto, regs, annots_base, num_locals)?
         };
-        // #4039: CPython's `PyFunction_New` stores `globals["__name__"]`
-        // verbatim, or NULL (read back as `None`) when the key is absent, as
-        // in `exec(src, {})`. The capture is memoized on the root namespace,
-        // so this is a refcount bump rather than a globals lookup.
-        let module = self.capture_globals_module_name_for_env(&self.env);
+        // #4039 / #4208: CPython's `PyFunction_New` stores `globals["__name__"]`
+        // verbatim (or `None` when absent) and snapshots any custom
+        // `__builtins__` provider. Probe both root-namespace memos in a single
+        // `self.env.borrow()` on the hot path, falling back only on cache miss.
+        let (module_cached, builtins_cached) = {
+            let env_ref = self.env.borrow();
+            (
+                env_ref.cached_module_name_capture(),
+                env_ref.cached_builtins_capture(),
+            )
+        };
+        let module = match module_cached {
+            Some(captured) => captured,
+            None => self.capture_globals_module_name_for_env(&self.env),
+        };
         let module = if module.is_unset() {
             Value::none()
         } else {
             module
         };
-        let func = Rc::new(UserFunction {
-            id: crate::value::next_fn_id(),
-            kind: crate::value::UserFunctionKind::Regular,
-            cold_meta: proto_cold_meta,
-            name_overrides: std::cell::RefCell::new(None),
-            // #4039: the defining globals' `__name__`, shared by refcount with
-            // the namespace binding (no per-closure heap `String`, #2256).
-            module: std::cell::RefCell::new(module),
-            doc: std::cell::RefCell::new(proto_doc),
-            attrs: std::cell::RefCell::new(None),
-            annotations: std::cell::RefCell::new(annotations),
-            // #2395: no per-object `__defaults__` / `__kwdefaults__` override
-            // until user code reassigns one; the binder falls back to the
-            // compile-time `params[].default` values.
-            defaults_override: std::cell::RefCell::new(None),
+        let builtins_override = match builtins_cached {
+            pyrust_core::BuiltinsCaptureCache::Canonical => None,
+            pyrust_core::BuiltinsCaptureCache::Custom(val) => Some(val),
+            pyrust_core::BuiltinsCaptureCache::Miss => {
+                self.capture_function_builtins_for_env(&self.env)
+            }
+        };
+        let func = UserFunction::new_regular_pooled(
+            proto_cold_meta,
+            module,
+            proto_doc,
+            annotations,
             params,
-            param_binds: proto_param_binds,
+            proto_param_binds,
             memo_positional_parameter_count,
-            trampoline_arity: std::cell::Cell::new(trampoline_arity),
-            self_bind: proto_self_bind,
-            env: Rc::clone(&self.env),
+            trampoline_arity,
+            proto_self_bind,
+            Rc::clone(&self.env),
             closure_cells,
-            is_memo_pure: std::cell::Cell::new(is_memo_pure),
-            iterable_coroutine: std::cell::Cell::new(false),
-            code_rebound: std::cell::Cell::new(false),
-            gc: pyrust_core::GcLink::new(),
-            precompiled_code: Some(proto_code),
-            wrapped_func: None,
-        });
-        if let Some(builtins_val) = self.capture_function_builtins_for_env(&func.env) {
-            func.set_builtins_override(builtins_val);
-        }
-        pyrust_core::gc_track(&func);
+            is_memo_pure,
+            Some(proto_code as Rc<dyn std::any::Any>),
+            builtins_override,
+        );
         Ok(Value::user_function(func))
     }
 
