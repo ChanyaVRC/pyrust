@@ -479,6 +479,38 @@ pub(crate) trait NativeInitPlan: std::fmt::Debug {
         args: &[ExpandedCallArg],
     ) -> Result<()>;
 
+    /// Whether [`Self::run_positional`] can run directly from a caller's
+    /// positional register window without pushing `call_site_lines` (#4225):
+    /// returns `true` only when `run_positional` is guaranteed to bind all
+    /// `argc` positional arguments without invoking any Python callback
+    /// (`default_factory`, `__post_init__`, custom `__setattr__`, or a binder
+    /// `TypeError`).
+    fn can_run_positional_callback_free(
+        &self,
+        _class: &Rc<RefCell<PyClass>>,
+        _argc: usize,
+    ) -> bool {
+        false
+    }
+
+    /// Fast positional-only variant of [`Self::run`] taking `&[Value]`
+    /// directly from the caller's register window with zero
+    /// [`ExpandedCallArg`] staging (#4225).
+    ///
+    /// Returns `Ok(Some(()))` when handled, `Ok(None)` without observable side
+    /// effects when hooks or argument shape (arity mismatch, required
+    /// keyword-only parameters) require [`Self::run`], or `Err(err)` when the
+    /// constructor body itself raises.
+    fn run_positional(
+        &self,
+        _interp: &mut Interpreter,
+        _function: &Rc<UserFunction>,
+        _instance: &Value,
+        _args: &[Value],
+    ) -> Result<Option<()>> {
+        Ok(None)
+    }
+
     /// [`Self::run`] for a keyword construction `Cls(*positional, **kw)`
     /// (issue #3592), with the keyword names `kwnames` (Python `str`s, in
     /// call order) and their values `kwvalues` still apart, so a plan can
@@ -739,7 +771,7 @@ impl PlainClassPlan {
     }
 
     /// Whether this plan has a register-window positional fast path that skips
-    /// `call_arg_buf` / `ExpandedCallArg` staging (#3383, #3918, #4153).
+    /// `call_arg_buf` / `ExpandedCallArg` staging (#3383, #3918, #4153, #4225).
     #[inline]
     pub(crate) fn has_reg_window_fast_path(&self) -> bool {
         matches!(
@@ -748,8 +780,16 @@ impl PlainClassPlan {
                 | PlainClassShape::BaseLayoutException
                 | PlainClassShape::StopIterationLayout
                 | PlainClassShape::NativeNew { fast: Some(_), .. }
+                | PlainClassShape::NativeInit { .. }
                 | PlainClassShape::NativeInitFast { .. }
         )
+    }
+
+    /// Whether this plan constructs an instance and runs a Python-defined
+    /// `__init__` (`PlainClassShape::PythonInit`, NOT `NativeInit`, #4225).
+    #[inline]
+    pub(crate) fn is_python_init(&self) -> bool {
+        matches!(self.shape, PlainClassShape::PythonInit { .. })
     }
 
     /// The plan constructs a built-in exception that carries only
@@ -831,6 +871,9 @@ impl PlainClassPlan {
     /// `__init__` is native.
     #[inline]
     pub(crate) fn python_init(&self) -> Option<Rc<UserFunction>> {
+        if !self.is_python_init() {
+            return None;
+        }
         let PlainClassShape::PythonInit { function, .. } = &self.shape else {
             return None;
         };
@@ -1562,6 +1605,172 @@ mod construction_identity_tests {
         assert!(
             class.borrow().construction_cache.borrow().is_none(),
             "a saturated class version must never populate an equality cache"
+        );
+    }
+
+    #[test]
+    fn is_python_init_distinguishes_python_init_from_native_and_dataclass() {
+        let mut interp = Interpreter::default();
+        interp
+            .exec_source(
+                "import io\n\
+                 from datetime import date\n\
+                 from dataclasses import dataclass\n\
+                 class AllocOnly: pass\n\
+                 class PyInit:\n    def __init__(self, x): self.x = x\n\
+                 @dataclass\n\
+                 class DC:\n    x: int\n    y: int = 2\n\
+                 BytesIO = io.BytesIO\n\
+                 class Tell(io.BytesIO):\n    __init__ = io.BytesIO.tell\n\
+                 Exc = ValueError\n\
+                 Stop = StopIteration\n",
+                None,
+                None,
+            )
+            .unwrap();
+        let py_cls = class_named(&mut interp, "PyInit");
+        let py_plan = interp.resolve_plain_class_plan(&py_cls).unwrap();
+        assert!(py_plan.is_python_init());
+        assert!(!py_plan.has_reg_window_fast_path());
+
+        for name in ["AllocOnly", "DC", "BytesIO", "Tell", "date", "Exc", "Stop"] {
+            let cls = class_named(&mut interp, name);
+            let plan = interp.resolve_plain_class_plan(&cls).unwrap();
+            assert!(
+                !plan.is_python_init(),
+                "{name} must not report is_python_init() == true"
+            );
+        }
+        let dc_cls = class_named(&mut interp, "DC");
+        let dc_plan = interp.resolve_plain_class_plan(&dc_cls).unwrap();
+        assert!(dc_plan.has_reg_window_fast_path());
+        assert!(dc_plan.native_init().is_some());
+    }
+
+    #[test]
+    fn dataclass_run_positional_and_from_regs_cover_fast_and_fallback_paths() {
+        let mut interp = Interpreter::default();
+        interp
+            .exec_source(
+                "from dataclasses import dataclass, field\n\
+                 @dataclass\n\
+                 class DC:\n    x: int\n    y: int = 10\n\
+                 @dataclass\n\
+                 class DCFactory:\n    x: list = field(default_factory=list)\n\
+                 @dataclass(kw_only=True)\n\
+                 class DCKwOnly:\n    x: int\n\
+                 # Warm init_writes caches\n\
+                 _ = DC(1, 2)\n\
+                 _ = DCFactory()\n",
+                None,
+                None,
+            )
+            .unwrap();
+        let dc_cls = class_named(&mut interp, "DC");
+        let dc_plan = interp.resolve_plain_class_plan(&dc_cls).unwrap();
+
+        // Valid positional construction directly from register window.
+        let mut regs = [
+            super::Value::py_class(Rc::clone(&dc_cls)),
+            super::Value::int(7),
+            super::Value::int(9),
+        ];
+        // SAFETY: `regs` stays alive and exclusively borrowed via `reg_slice`
+        // for the calls below.
+        let reg_slice =
+            unsafe { crate::interpreter::RegSlice::from_raw(regs.as_mut_ptr(), regs.len()) };
+        let obj = interp
+            .construct_planned_native_init_from_regs(&reg_slice, 3, 0, 2, &dc_cls, &dc_plan)
+            .unwrap()
+            .expect("warmed plain dataclass must construct from regs");
+        assert_eq!(interp.get_attr(&obj, "x").unwrap().as_int(), Some(7));
+        assert_eq!(interp.get_attr(&obj, "y").unwrap().as_int(), Some(9));
+
+        // Default parameter omitted.
+        let obj_default = interp
+            .construct_planned_native_init_from_regs(&reg_slice, 3, 0, 1, &dc_cls, &dc_plan)
+            .unwrap()
+            .expect("defaulted positional dataclass must construct from regs");
+        assert_eq!(
+            interp.get_attr(&obj_default, "x").unwrap().as_int(),
+            Some(7)
+        );
+        assert_eq!(
+            interp.get_attr(&obj_default, "y").unwrap().as_int(),
+            Some(10)
+        );
+
+        // Wrong arity (0 args for required x) returns Ok(None) without error.
+        assert!(
+            interp
+                .construct_planned_native_init_from_regs(&reg_slice, 3, 0, 0, &dc_cls, &dc_plan)
+                .unwrap()
+                .is_none()
+        );
+
+        // Unset argument register raises UnboundLocalError.
+        let mut unset_regs = [
+            super::Value::py_class(Rc::clone(&dc_cls)),
+            super::Value::unset(),
+        ];
+        // SAFETY: `unset_regs` stays alive for the call below.
+        let unset_slice = unsafe {
+            crate::interpreter::RegSlice::from_raw(unset_regs.as_mut_ptr(), unset_regs.len())
+        };
+        assert!(
+            interp
+                .construct_planned_native_init_from_regs(&unset_slice, 2, 0, 1, &dc_cls, &dc_plan)
+                .is_err()
+        );
+
+        // Hooks armed returns Ok(None).
+        interp.vm_hooks_flags |= super::VM_HOOK_PROFILE;
+        assert!(
+            interp
+                .construct_planned_native_init_from_regs(&reg_slice, 3, 0, 2, &dc_cls, &dc_plan)
+                .unwrap()
+                .is_none()
+        );
+        interp.vm_hooks_flags &= !super::VM_HOOK_PROFILE;
+
+        // default_factory is NOT callback-free (falls back from regs so
+        // call_site_lines is pushed), while direct run_positional still works.
+        let fac_cls = class_named(&mut interp, "DCFactory");
+        let fac_plan = interp.resolve_plain_class_plan(&fac_cls).unwrap();
+        let mut fac_regs = [super::Value::py_class(Rc::clone(&fac_cls))];
+        // SAFETY: `fac_regs` stays alive for the call below.
+        let fac_slice = unsafe {
+            crate::interpreter::RegSlice::from_raw(fac_regs.as_mut_ptr(), fac_regs.len())
+        };
+        assert!(
+            interp
+                .construct_planned_native_init_from_regs(&fac_slice, 1, 0, 0, &fac_cls, &fac_plan)
+                .unwrap()
+                .is_none()
+        );
+        let (native, func) = fac_plan.native_init().unwrap();
+        let inst = interp.allocate_plain_instance(&fac_cls, &fac_plan);
+        assert_eq!(
+            native
+                .run_positional(&mut interp, &func, &inst, &[])
+                .unwrap(),
+            Some(())
+        );
+        assert!(matches!(
+            interp.get_attr(&inst, "x").unwrap().kind(),
+            ValueKind::List(items) if items.is_empty()
+        ));
+
+        // Required kw_only returns Ok(None) from run_positional.
+        let kw_cls = class_named(&mut interp, "DCKwOnly");
+        let kw_plan = interp.resolve_plain_class_plan(&kw_cls).unwrap();
+        let (kw_native, kw_func) = kw_plan.native_init().unwrap();
+        let kw_inst = interp.allocate_plain_instance(&kw_cls, &kw_plan);
+        assert_eq!(
+            kw_native
+                .run_positional(&mut interp, &kw_func, &kw_inst, &[])
+                .unwrap(),
+            None
         );
     }
 }

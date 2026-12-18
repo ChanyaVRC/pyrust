@@ -1081,6 +1081,61 @@ impl crate::interpreter::NativeInitPlan for InitPlan {
         init_body(interp, &spec, init, &this, |slot| bound.take(slot))
     }
 
+    fn can_run_positional_callback_free(&self, class: &ClassRc, argc: usize) -> bool {
+        let Some(spec) = self.spec.upgrade() else {
+            return false;
+        };
+        let Some(init) = spec.init.as_ref() else {
+            return false;
+        };
+        if init.has_post_init {
+            return false;
+        }
+        let supplied = argc + 1;
+        if supplied > init.params.len()
+            || supplied + init.defaults < init.params.len()
+            || init.kwonly_required.contains(&true)
+        {
+            return false;
+        }
+        spec.init_writes
+            .borrow()
+            .as_ref()
+            .is_some_and(|writes| writes.all_direct_no_factory && writes.holds_for(class))
+    }
+
+    fn run_positional(
+        &self,
+        interp: &mut Interpreter,
+        _function: &Rc<UserFunction>,
+        instance: &Value,
+        args: &[Value],
+    ) -> Result<Option<()>> {
+        // Bitmask matching `VM_HOOK_FRAME_EVENTS` (`VM_HOOK_TRACE |
+        // VM_HOOK_PROFILE | VM_HOOK_MONITOR` in `interpreter/runtime/vm/hooks.rs`).
+        const FRAME_EVENT_HOOKS_MASK: u8 = (1 << 0) | (1 << 1) | (1 << 7);
+        if interp.vm_hooks_flags & FRAME_EVENT_HOOKS_MASK != 0 {
+            return Ok(None);
+        }
+        let Some(spec) = self.spec.upgrade() else {
+            return Ok(None);
+        };
+        let Some(init) = spec.init.as_ref() else {
+            return Ok(None);
+        };
+        let supplied = args.len() + 1;
+        if supplied <= init.params.len()
+            && supplied + init.defaults >= init.params.len()
+            && !init.kwonly_required.contains(&true)
+        {
+            init_body(interp, &spec, init, instance, |slot| {
+                (slot >= 1 && slot < supplied).then(|| args[slot - 1].clone())
+            })?;
+            return Ok(Some(()));
+        }
+        Ok(None)
+    }
+
     /// A keyword construction `DC(x=..., y=...)` (issue #3592): each keyword
     /// binds to its parameter by name without building named arguments.
     /// Any call that is not provably complete (an unknown, duplicate or
