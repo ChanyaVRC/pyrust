@@ -239,7 +239,7 @@ fn bytesio_recycle_storage(state: InlineOpsStateRc) {
     debug_assert_eq!(Rc::weak_count(&state), 0);
     // SAFETY: `bytesio_recycle_storage` is only registered on private
     // `BYTESIO_STATE_OPS`, which is only ever paired with `BytesIoState`.
-    let (reusable, released_borrowed) =
+    let (reusable, released_owner) =
         match unsafe { state.cell_unchecked::<BytesIoState>() }.try_borrow_mut() {
             Ok(mut st) => match &mut st.backing {
                 BytesBacking::Inline(vec) if vec.capacity() <= POOL_BYTESIO_MAX_BUF_CAP => {
@@ -252,7 +252,11 @@ fn bytesio_recycle_storage(state: InlineOpsStateRc) {
                     let old = std::mem::replace(&mut st.backing, BytesBacking::Inline(Vec::new()));
                     st.pos = 0;
                     st.closed = false;
-                    (true, Some(old))
+                    let owner = match old {
+                        BytesBacking::Borrowed { owner, .. } => owner,
+                        _ => unreachable!(),
+                    };
+                    (true, Some(owner))
                 }
                 // Never retain exported `Shared` buffers (`memoryview`) or
                 // oversized buffers (`cap > 1024`).
@@ -260,7 +264,7 @@ fn bytesio_recycle_storage(state: InlineOpsStateRc) {
             },
             Err(_) => (false, None),
         };
-    drop(released_borrowed);
+    drop(released_owner);
     if !reusable {
         return;
     }
@@ -310,13 +314,24 @@ fn alloc_state_from_slice(initial: &[u8]) -> InlineOpsStateRc {
     ))
 }
 
+#[cold]
+#[inline(never)]
+fn drop_backing_cold(backing: BytesBacking) {
+    drop(backing);
+}
+
 #[inline]
 fn alloc_state_from_backing(backing: BytesBacking) -> InlineOpsStateRc {
     if let Some(cell) = pool_bytesio_state_take() {
         {
-            // SAFETY: `POOL_BYTESIO_STATE` only parks reset `BytesIoState` cells.
+            // SAFETY: `POOL_BYTESIO_STATE` only parks reset `BytesIoState` cells
+            // (`BytesBacking::Inline(empty)`, `pos == 0`, `closed == false`).
             let mut st = unsafe { cell.cell_unchecked::<BytesIoState>() }.borrow_mut();
-            st.backing = backing;
+            let old = std::mem::replace(&mut st.backing, backing);
+            match old {
+                BytesBacking::Inline(vec) if vec.capacity() == 0 => std::mem::forget(vec),
+                other => drop_backing_cold(other),
+            }
         }
         return cell;
     }
@@ -517,12 +532,40 @@ pub(super) fn attach_state(inst: &Rc<RefCell<PyInstance>>, cell: InlineOpsStateR
     replaced.recycle_or_drop();
 }
 
+#[cold]
+#[inline(never)]
+fn recycle_replaced_cold(replaced: pyrust_core::NativeStatePayload) {
+    replaced.recycle_or_drop();
+}
+
+/// Attach `cell` to a freshly allocated `PyInstance` whose `native_state` is
+/// expected to be `None`, keeping replacement cleanup off the constructor hot
+/// path.
 #[inline]
-pub(super) fn initialize_prepared_borrowed(
+pub(super) fn attach_fresh_state(inst: &Rc<RefCell<PyInstance>>, cell: InlineOpsStateRc) {
+    let replaced = inst.borrow_mut().attrs.set_native_state_inline_ops(cell);
+    debug_assert!(replaced.is_none());
+    if replaced.is_none() {
+        std::mem::forget(replaced);
+    } else {
+        recycle_replaced_cold(replaced);
+    }
+}
+
+#[inline]
+pub(super) fn attach_fresh_borrowed(
     inst: &Rc<RefCell<PyInstance>>,
     owner: Value,
     spec: BorrowedSliceSpec,
 ) {
+    attach_fresh_state(inst, alloc_prepared_borrowed_state(owner, spec));
+}
+
+#[inline]
+pub(super) fn alloc_prepared_borrowed_state(
+    owner: Value,
+    spec: BorrowedSliceSpec,
+) -> InlineOpsStateRc {
     debug_assert_eq!(
         owner.as_bytes().map(|s| (
             if s.is_empty() {
@@ -534,12 +577,20 @@ pub(super) fn initialize_prepared_borrowed(
         )),
         Some((spec.ptr, spec.len))
     );
-    let backing = BytesBacking::Borrowed {
+    alloc_state_from_backing(BytesBacking::Borrowed {
         owner,
         ptr: spec.ptr,
         len: spec.len,
-    };
-    attach_state(inst, alloc_state_from_backing(backing));
+    })
+}
+
+#[inline]
+pub(super) fn initialize_prepared_borrowed(
+    inst: &Rc<RefCell<PyInstance>>,
+    owner: Value,
+    spec: BorrowedSliceSpec,
+) {
+    attach_state(inst, alloc_prepared_borrowed_state(owner, spec));
 }
 
 #[cfg(test)]
@@ -869,15 +920,17 @@ pub(super) fn truncate(inst: &Rc<RefCell<PyInstance>>, size: i64, fn_name: &str)
     })?
 }
 
-/// Copy up to `dest_len` bytes from the cursor into
-/// `dest_data[dest_offset..dest_offset + dest_len]`.
+/// Copy up to `dest_len` bytes from an open stream cursor into
+/// `dest_data[dest_offset..dest_offset + dest_len]`, rejecting a closed stream
+/// inside the same `BytesIoState` borrow.
 ///
 /// The destination may be a view of the stream's own buffer (e.g.
 /// `b.readinto(b.getbuffer())`), so when the backing is `Shared` the two
 /// handles are compared by identity: an aliasing copy takes one `borrow_mut`
 /// and uses `copy_within` (memmove semantics), while a distinct destination
 /// takes one shared and one exclusive borrow of different cells.
-pub(super) fn read_into(
+#[inline]
+pub(super) fn read_into_open(
     inst: &Rc<RefCell<PyInstance>>,
     dest_data: &Rc<RefCell<Vec<u8>>>,
     dest_offset: usize,
@@ -885,6 +938,9 @@ pub(super) fn read_into(
     fn_name: &str,
 ) -> Result<usize> {
     with_state(inst, fn_name, |st| {
+        if st.closed {
+            return Err(closed_error_dot());
+        }
         let position = st.pos;
         let (read_len, total, end) = match &st.backing {
             BytesBacking::Shared { buf: src_data, .. } if Rc::ptr_eq(dest_data, src_data) => {
@@ -892,7 +948,9 @@ pub(super) fn read_into(
                 let total = buffer.len();
                 let start = clamp_start(position, total);
                 let read_len = (total - start).min(dest_len);
-                buffer.copy_within(start..start + read_len, dest_offset);
+                if read_len != 0 {
+                    buffer.copy_within(start..start + read_len, dest_offset);
+                }
                 (read_len, total, start + read_len)
             }
             _ => st.backing.with_slice(|buffer| {
@@ -900,14 +958,50 @@ pub(super) fn read_into(
                 let total = buffer.len();
                 let start = clamp_start(position, total);
                 let read_len = (total - start).min(dest_len);
-                dest[dest_offset..dest_offset + read_len]
-                    .copy_from_slice(&buffer[start..start + read_len]);
+                if read_len != 0 {
+                    dest[dest_offset..dest_offset + read_len]
+                        .copy_from_slice(&buffer[start..start + read_len]);
+                }
                 (read_len, total, start + read_len)
             }),
         };
         advance_cursor(st, position, total, end);
-        read_len
-    })
+        Ok(read_len)
+    })?
+}
+
+/// Copy up to `dest.len()` bytes from an open stream cursor into a distinct
+/// mutable byte slice (such as an exact `bytearray` whose backing `Vec<u8>`
+/// cannot alias `BytesBacking::Shared`), checking `st.closed` inside the same
+/// `BytesIoState` borrow.
+#[inline]
+pub(super) fn read_into_slice_open(
+    inst: &Rc<RefCell<PyInstance>>,
+    dest: &mut [u8],
+    fn_name: &str,
+) -> Result<usize> {
+    with_state(inst, fn_name, |st| {
+        if st.closed {
+            return Err(closed_error_dot());
+        }
+        let position = st.pos;
+        debug_assert!(position >= 0);
+        let (read_len, total, end) = st.backing.with_slice(|buffer| {
+            let total = buffer.len();
+            let start = clamp_start(position, total);
+            let read_len = (total - start).min(dest.len());
+            if read_len != 0 {
+                dest[..read_len].copy_from_slice(&buffer[start..start + read_len]);
+            }
+            (read_len, total, start + read_len)
+        });
+        if read_len != 0 {
+            st.pos = end as i64;
+        } else {
+            advance_cursor(st, position, total, end);
+        }
+        Ok(read_len)
+    })?
 }
 
 pub(super) fn next_line(inst: &Rc<RefCell<PyInstance>>, fn_name: &str) -> Result<Option<Value>> {
@@ -983,6 +1077,7 @@ mod loop_step_tests {
             ("readline", "io.BytesIO.readline"),
             ("write", "io.BytesIO.write"),
             ("getvalue", "io.BytesIO.getvalue"),
+            ("readinto", "io.BytesIO.readinto"),
         ] {
             let attr = crate::interpreter::lookup_class_attr(class, method).expect(method);
             assert!(
@@ -1191,5 +1286,71 @@ mod loop_step_tests {
                 assert_eq!(line0.as_bytes().unwrap(), b"");
             }
         }
+    }
+
+    #[test]
+    fn bytesio_read_into_open_and_slice_open_cover_all_backings_closed_and_aliasing() {
+        use super::{read_into_open, read_into_slice_open};
+
+        let cls = Rc::new(RefCell::new(PyClass::new(
+            "BytesIO",
+            "BytesIO",
+            None,
+            indexmap::IndexMap::new(),
+        )));
+
+        // 1. Borrowed backing: partial, zero-len, EOF, past-EOF, closed.
+        let (bio, _) = Value::py_instance_aux_tracked(Rc::clone(&cls));
+        let rc = bio.as_py_instance_rc().unwrap();
+        initialize_borrowed(rc, Value::bytes_from_slice(b"abcdef"));
+
+        let mut dst = [b'Z'; 4];
+        assert_eq!(read_into_slice_open(rc, &mut dst, "readinto").unwrap(), 4);
+        assert_eq!(&dst, b"abcd");
+        assert_eq!(seek(rc, 0, 1, "tell").unwrap(), 4);
+
+        let mut empty = [];
+        assert_eq!(read_into_slice_open(rc, &mut empty, "readinto").unwrap(), 0);
+        assert_eq!(seek(rc, 0, 1, "tell").unwrap(), 4);
+
+        assert_eq!(read_into_slice_open(rc, &mut dst, "readinto").unwrap(), 2);
+        assert_eq!(&dst, b"efcd");
+        assert_eq!(seek(rc, 0, 1, "tell").unwrap(), 6);
+
+        assert_eq!(read_into_slice_open(rc, &mut dst, "readinto").unwrap(), 0);
+        seek(rc, 20, 0, "seek").unwrap();
+        assert_eq!(read_into_slice_open(rc, &mut dst, "readinto").unwrap(), 0);
+        assert_eq!(seek(rc, 0, 1, "tell").unwrap(), 20);
+
+        // 2. Inline backing after write.
+        seek(rc, 0, 0, "seek").unwrap();
+        write(rc, b"XY").unwrap();
+        seek(rc, 0, 0, "seek").unwrap();
+        let mut dst2 = [0u8; 6];
+        assert_eq!(read_into_slice_open(rc, &mut dst2, "readinto").unwrap(), 6);
+        assert_eq!(&dst2, b"XYcdef");
+
+        // 3. Shared backing: self-aliasing via read_into_open + distinct slice.
+        let (shared_buf, _exports) = buffer_handle(rc, "getbuffer").unwrap();
+        seek(rc, 2, 0, "seek").unwrap();
+        assert_eq!(
+            read_into_open(rc, &shared_buf, 0, 6, "readinto").unwrap(),
+            4
+        );
+        assert_eq!(shared_buf.borrow().as_slice(), b"cdefef");
+        assert_eq!(seek(rc, 0, 1, "tell").unwrap(), 6);
+
+        seek(rc, 1, 0, "seek").unwrap();
+        let mut dst3 = [0u8; 3];
+        assert_eq!(read_into_slice_open(rc, &mut dst3, "readinto").unwrap(), 3);
+        assert_eq!(&dst3, b"def");
+
+        // 4. Closed stream raises ValueError inside single borrow.
+        drop(_exports);
+        close(rc).unwrap();
+        let err1 = read_into_slice_open(rc, &mut dst3, "readinto").unwrap_err();
+        assert!(err1.class_name_is("ValueError"));
+        let err2 = read_into_open(rc, &shared_buf, 0, 2, "readinto").unwrap_err();
+        assert!(err2.class_name_is("ValueError"));
     }
 }
