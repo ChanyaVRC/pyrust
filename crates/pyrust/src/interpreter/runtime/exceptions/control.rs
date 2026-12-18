@@ -517,6 +517,7 @@ impl Interpreter {
         let Some(instance) = exception.as_py_instance_rc() else {
             return;
         };
+        let mut prepended_in_place = false;
         {
             let mut borrow = instance.borrow_mut();
             let in_handler = !self.handled_exc_stack.is_empty();
@@ -529,32 +530,41 @@ impl Interpreter {
                     borrow.attrs.insert_slot("__context__", ctx.clone());
                 }
             }
-            if let Some(slot) = borrow.attrs.get_slot_mut("__traceback__")
-                && slot.is_none()
-            {
-                if in_handler {
-                    pyrust_core::reset_captured_error_frames();
-                }
-                self.cold.reraised_with_traceback = None;
-                self.cold.catch_takes_captured_frames = true;
-                self.cold.catch_parked_frames = false;
-                if let Some(tb) = self.try_rearm_fresh_catch_traceback(catch_loc) {
-                    *slot = tb;
+            if let Some(slot) = borrow.attrs.get_slot_mut("__traceback__") {
+                if slot.is_none() {
+                    if in_handler {
+                        pyrust_core::reset_captured_error_frames();
+                    }
+                    self.cold.reraised_with_traceback = None;
+                    self.cold.catch_takes_captured_frames = true;
+                    self.cold.catch_parked_frames = false;
+                    if let Some(tb) = self.try_rearm_fresh_catch_traceback(catch_loc) {
+                        *slot = tb;
+                        return;
+                    }
+                    drop(borrow);
+                    let tb = self.build_deferred_traceback_loc(catch_loc);
+                    let mut borrow = instance.borrow_mut();
+                    if let Some(slot) = borrow.attrs.get_slot_mut("__traceback__") {
+                        *slot = tb;
+                    } else {
+                        borrow.attrs.insert_slot("__traceback__", tb);
+                    }
+                    if std::mem::take(&mut self.cold.catch_takes_captured_frames) {
+                        pyrust_core::reset_captured_error_frames();
+                    }
                     return;
+                } else if self.try_prepend_same_frame_deferred_traceback(slot, catch_loc) {
+                    self.cold.reraised_with_traceback = None;
+                    self.cold.catch_takes_captured_frames = false;
+                    self.cold.catch_parked_frames = false;
+                    prepended_in_place = true;
                 }
-                drop(borrow);
-                let tb = self.build_deferred_traceback_loc(catch_loc);
-                let mut borrow = instance.borrow_mut();
-                if let Some(slot) = borrow.attrs.get_slot_mut("__traceback__") {
-                    *slot = tb;
-                } else {
-                    borrow.attrs.insert_slot("__traceback__", tb);
-                }
-                if std::mem::take(&mut self.cold.catch_takes_captured_frames) {
-                    pyrust_core::reset_captured_error_frames();
-                }
-                return;
             }
+        }
+        if prepended_in_place {
+            pyrust_core::reset_captured_error_frames();
+            return;
         }
         // Re-raise of an exception already carrying a `__traceback__` (or
         // missing a `__traceback__` slot): run full re-raise bookkeeping and
@@ -578,9 +588,15 @@ impl Interpreter {
         catch_loc: crate::interpreter::introspection::CatchLocation<'_>,
     ) -> Result<InframeRaiseOutcome> {
         if value.as_py_instance_rc().is_some() {
-            // Fast single-borrow validation + fresh-catch traceback update for
-            // `raise ValueError(...)` / `raise e`.
-            let needs_slow_reraise = {
+            // Fast single-borrow validation + fresh-catch / same-frame
+            // run-length traceback prepend for `raise ValueError(...)` /
+            // `raise e` (#4150, #4225).
+            enum FastRaiseOutcome {
+                Fresh,
+                PrependedInPlace,
+                NeedsSlowReraise,
+            }
+            let outcome = {
                 let instance = value.as_py_instance_rc().unwrap();
                 let mut borrow = instance.borrow_mut();
                 let is_exc = borrow.class.borrow().builtin_exception_name.is_some()
@@ -605,38 +621,50 @@ impl Interpreter {
                         borrow.attrs.insert_slot("__context__", ctx.clone());
                     }
                 }
-                if let Some(slot) = borrow.attrs.get_slot_mut("__traceback__")
-                    && slot.is_none()
-                {
-                    if in_handler {
-                        pyrust_core::reset_captured_error_frames();
-                    }
-                    self.cold.reraised_with_traceback = None;
-                    self.cold.catch_takes_captured_frames = true;
-                    self.cold.catch_parked_frames = false;
-                    if let Some(tb) = self.try_rearm_fresh_catch_traceback(catch_loc) {
-                        *slot = tb;
-                        false
-                    } else {
-                        drop(borrow);
-                        let tb = self.build_deferred_traceback_loc(catch_loc);
-                        let mut borrow = instance.borrow_mut();
-                        if let Some(slot) = borrow.attrs.get_slot_mut("__traceback__") {
-                            *slot = tb;
-                        } else {
-                            borrow.attrs.insert_slot("__traceback__", tb);
-                        }
-                        if std::mem::take(&mut self.cold.catch_takes_captured_frames) {
+                if let Some(slot) = borrow.attrs.get_slot_mut("__traceback__") {
+                    if slot.is_none() {
+                        if in_handler {
                             pyrust_core::reset_captured_error_frames();
                         }
-                        false
+                        self.cold.reraised_with_traceback = None;
+                        self.cold.catch_takes_captured_frames = true;
+                        self.cold.catch_parked_frames = false;
+                        if let Some(tb) = self.try_rearm_fresh_catch_traceback(catch_loc) {
+                            *slot = tb;
+                            FastRaiseOutcome::Fresh
+                        } else {
+                            drop(borrow);
+                            let tb = self.build_deferred_traceback_loc(catch_loc);
+                            let mut borrow = instance.borrow_mut();
+                            if let Some(slot) = borrow.attrs.get_slot_mut("__traceback__") {
+                                *slot = tb;
+                            } else {
+                                borrow.attrs.insert_slot("__traceback__", tb);
+                            }
+                            if std::mem::take(&mut self.cold.catch_takes_captured_frames) {
+                                pyrust_core::reset_captured_error_frames();
+                            }
+                            FastRaiseOutcome::Fresh
+                        }
+                    } else if self.try_prepend_same_frame_deferred_traceback(slot, catch_loc) {
+                        self.cold.reraised_with_traceback = None;
+                        self.cold.catch_takes_captured_frames = false;
+                        self.cold.catch_parked_frames = false;
+                        FastRaiseOutcome::PrependedInPlace
+                    } else {
+                        FastRaiseOutcome::NeedsSlowReraise
                     }
                 } else {
-                    true
+                    FastRaiseOutcome::NeedsSlowReraise
                 }
             };
-            if !needs_slow_reraise {
-                return Ok(InframeRaiseOutcome::Caught(value));
+            match outcome {
+                FastRaiseOutcome::Fresh => return Ok(InframeRaiseOutcome::Caught(value)),
+                FastRaiseOutcome::PrependedInPlace => {
+                    pyrust_core::reset_captured_error_frames();
+                    return Ok(InframeRaiseOutcome::Caught(value));
+                }
+                FastRaiseOutcome::NeedsSlowReraise => {}
             }
             self.reset_captured_frames_if_reraise(&value);
             self.cold.catch_takes_captured_frames = true;

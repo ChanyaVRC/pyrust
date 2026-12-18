@@ -143,10 +143,14 @@ impl Interpreter {
         // If the catching activation is still live on `vm_frame_views`, reuse
         // its live frame object so `e.__traceback__.tb_frame is sys._getframe()`
         // holds and `f_locals` reflects live updates inside `except` (issue #3029).
+        let frame_lineno = catch
+            .extra_same_frame_locs
+            .last()
+            .map_or(catch.lineno, |&(lineno, _, _)| lineno);
         let catch_frame = if let Some((view_index, token)) = catch.live_view
             && self.frame_cache_matches_token(*view_index, token)
         {
-            self.build_frame_object_at_view(*view_index, catch.lineno)
+            self.build_frame_object_at_view(*view_index, frame_lineno)
         } else {
             let catch_env = catch.globals.environment();
             let catch_globals = self.globals_for_environment(catch_env);
@@ -161,7 +165,7 @@ impl Interpreter {
             let catch_builtins = frame_builtins_for_globals(&catch_globals);
             frame_obj::frame(
                 catch_code,
-                catch.lineno,
+                frame_lineno,
                 Value::none(),
                 catch_globals,
                 catch_locals,
@@ -169,7 +173,38 @@ impl Interpreter {
                 0,
             )
         };
-        tb_obj::traceback_node_with_col(catch_frame, node, catch.lineno, -1, catch.col_span)
+        if catch.extra_same_frame_locs.is_empty() {
+            return tb_obj::traceback_node_with_col(
+                catch_frame,
+                node,
+                catch.lineno,
+                -1,
+                catch.col_span,
+            );
+        }
+        let mut node = tb_obj::traceback_node_with_col(
+            catch_frame.clone(),
+            node,
+            catch.lineno,
+            -1,
+            catch.col_span,
+        );
+        // Expand run-length same-frame `raise e` prepends (#4225) in
+        // chronological order so the most recent prepend sits at the head,
+        // each node is a distinct `traceback` object, and all nodes share
+        // `catch_frame`.
+        for &(lineno, col_span, count) in catch.extra_same_frame_locs {
+            for _ in 0..count {
+                node = tb_obj::traceback_node_with_col(
+                    catch_frame.clone(),
+                    node,
+                    lineno,
+                    -1,
+                    col_span,
+                );
+            }
+        }
+        node
     }
 
     /// Build a *deferred* traceback placeholder for an exception being caught.
@@ -384,6 +419,7 @@ impl Interpreter {
             catch_live_view,
             catch_col_span,
             catch_raise_pc,
+            extra_same_frame_pcs: Vec::new(),
             tail,
         };
         match catch_view_index {
@@ -583,7 +619,7 @@ impl Interpreter {
                 cache.spare_deferred_traceback_state.as_ref(),
             )?;
             let state = &mut *slot;
-            if !state.frames.is_empty() {
+            if !state.frames.is_empty() || !state.extra_same_frame_pcs.is_empty() {
                 return None;
             }
             let same_activation = state
@@ -705,6 +741,9 @@ impl Interpreter {
                 cache.spare_deferred_traceback_state.as_ref(),
             )?;
             let state = &mut *slot;
+            if !state.extra_same_frame_pcs.is_empty() {
+                return None;
+            }
             let same_activation = state
                 .catch_live_view
                 .as_ref()
@@ -783,6 +822,125 @@ impl Interpreter {
         })
     }
 
+    /// Fast in-place run-length prepend on same-frame `raise e` when
+    /// `existing` is an unmaterialized [`DeferredTracebackState`] owned only
+    /// by `e` (or by `e` plus this activation's parked spare placeholder,
+    /// #4225).
+    ///
+    /// Called while the caller holds `instance.borrow_mut()` on the raised
+    /// exception, so this helper guarantees zero drops of user objects or
+    /// `DeferredTracebackState`: when `existing` is also parked in
+    /// `cache.spare_deferred_traceback` (`refcount == 2`), it detaches the
+    /// parked handle BEFORE mutating in place, dropping only the duplicate
+    /// handle (`refcount 2 -> 1`) so unrelated later catches in the same frame
+    /// can never overwrite `e.__traceback__`.
+    pub(crate) fn try_prepend_same_frame_deferred_traceback(
+        &mut self,
+        existing: &Value,
+        catch_loc: CatchLocation<'_>,
+    ) -> bool {
+        let CatchLocation::LazyPc { code, pc: raise_pc } = catch_loc else {
+            return false;
+        };
+        if code.is_inlined_comp {
+            return false;
+        }
+        let ValueKind::BuiltinObject {
+            ops,
+            state: state_cell,
+        } = existing.kind()
+        else {
+            return false;
+        };
+        if !pyrust_core::builtin_ops_is::<DeferredTracebackOps>(ops) {
+            return false;
+        }
+        let rc = existing.refcount();
+        if rc != 1 && rc != 2 {
+            return false;
+        }
+        let Some(view_index) = self.vm_frame_views.len().checked_sub(1) else {
+            return false;
+        };
+        let Some(view) = self.vm_frame_views.get(view_index) else {
+            return false;
+        };
+        debug_assert!(!is_inlined_comprehension_view(view));
+        if view.gen_frame().is_some() || view.kind() != FrameKind::Function {
+            return false;
+        }
+        let Some(catch_function) = view.function() else {
+            return false;
+        };
+        let Some(cache) = self
+            .vm_frame_caches
+            .as_deref_mut()
+            .and_then(|caches| caches.get_mut(view_index))
+            .and_then(Option::as_deref_mut)
+        else {
+            return false;
+        };
+        let is_spare = rc == 2;
+        if is_spare
+            && !cache
+                .spare_deferred_traceback
+                .as_ref()
+                .is_some_and(|spare| spare.is_identical_to(existing))
+        {
+            return false;
+        }
+        let unparked = {
+            let Ok(mut state_borrow) = state_cell.try_borrow_mut() else {
+                return false;
+            };
+            let Some(st) = state_borrow.downcast_mut::<DeferredTracebackState>() else {
+                return false;
+            };
+            if !st.frames.is_empty() {
+                return false;
+            }
+            let same_activation = st.catch_live_view.as_ref().is_some_and(|(index, token)| {
+                *index == view_index && std::ptr::eq(token.as_ptr(), Rc::as_ptr(&cache.live_token))
+            });
+            if !same_activation {
+                return false;
+            }
+            let same_code = matches!(
+                &st.catch_code,
+                TracebackCatchCodeSnapshot::Function(parked)
+                    if Rc::ptr_eq(catch_function, parked)
+                        && parked
+                            .precompiled_code
+                            .as_deref()
+                            .is_some_and(|any| std::ptr::addr_eq(any, code))
+            );
+            if !same_code {
+                return false;
+            }
+            // Detach the activation's parked spare handle BEFORE mutating so
+            // later unrelated catches in this frame never overwrite `e`.
+            let unparked = if is_spare {
+                cache.spare_lists_frames.set(false);
+                cache.unpark_deferred_traceback()
+            } else {
+                None
+            };
+            if let Some((last_pc, count)) = st.extra_same_frame_pcs.last_mut()
+                && *last_pc == raise_pc
+                && *count < u32::MAX
+            {
+                *count += 1;
+            } else {
+                st.extra_same_frame_pcs.push((raise_pc, 1));
+            }
+            unparked
+        };
+        // `existing` retains the other reference (`rc == 2 -> 1`), so dropping
+        // `unparked` here never drops `DeferredTracebackState` or user objects.
+        drop(unparked);
+        true
+    }
+
     /// If `value` is a deferred-traceback placeholder, materialise it into a real
     /// traceback object chain; otherwise return `None`.  Used by every read site
     /// that may observe an exception's `__traceback__` slot.
@@ -801,6 +959,7 @@ impl Interpreter {
             catch_code,
             catch_lineno,
             catch_col_span,
+            extra_same_frame_locs,
             catch_globals,
             catch_locals,
             catch_live_view,
@@ -808,10 +967,15 @@ impl Interpreter {
         ) = {
             let borrow = state.borrow();
             let s = borrow.downcast_ref::<DeferredTracebackState>()?;
+            let fn_code = if let TracebackCatchCodeSnapshot::Function(func) = &s.catch_code {
+                func.precompiled_code
+                    .as_deref()
+                    .and_then(|code_any| code_any.downcast_ref::<crate::bytecode::FnCode>())
+            } else {
+                None
+            };
             let (catch_lineno, catch_col_span) = if let Some(raise_pc) = s.catch_raise_pc
-                && let TracebackCatchCodeSnapshot::Function(func) = &s.catch_code
-                && let Some(code_any) = func.precompiled_code.as_deref()
-                && let Some(fn_code) = code_any.downcast_ref::<crate::bytecode::FnCode>()
+                && let Some(fn_code) = fn_code
             {
                 (
                     i64::from(fn_code.line_at(raise_pc as usize)),
@@ -820,11 +984,32 @@ impl Interpreter {
             } else {
                 (s.catch_lineno, s.catch_col_span)
             };
+            let extra_same_frame_locs: Vec<ExtraSameFrameLoc> = if s.extra_same_frame_pcs.is_empty()
+            {
+                Vec::new()
+            } else if let Some(fn_code) = fn_code {
+                s.extra_same_frame_pcs
+                    .iter()
+                    .map(|&(pc, count)| {
+                        (
+                            i64::from(fn_code.line_at(pc as usize)),
+                            fn_code.col_at(pc as usize),
+                            count,
+                        )
+                    })
+                    .collect()
+            } else {
+                s.extra_same_frame_pcs
+                    .iter()
+                    .map(|&(_, count)| (catch_lineno, catch_col_span, count))
+                    .collect()
+            };
             (
                 s.frames.clone(),
                 s.catch_code.clone(),
                 catch_lineno,
                 catch_col_span,
+                extra_same_frame_locs,
                 s.catch_globals.clone(),
                 s.catch_locals.clone(),
                 s.catch_live_view.clone(),
@@ -841,6 +1026,7 @@ impl Interpreter {
                 code: &catch_code,
                 lineno: catch_lineno,
                 col_span: catch_col_span,
+                extra_same_frame_locs: &extra_same_frame_locs,
                 globals: &catch_globals,
                 locals: &catch_locals,
                 live_view: catch_live_view.as_ref(),
@@ -1108,6 +1294,9 @@ impl Interpreter {
     }
 }
 
+/// Resolved `(lineno, col_span, count)` run for an in-place same-frame prepend (#4225).
+type ExtraSameFrameLoc = (i64, Option<(u32, u32, u32, u32)>, u32);
+
 /// Everything needed to materialise the outermost catching-frame node.
 ///
 /// Keeping this as one semantic input prevents the traceback builder from
@@ -1117,6 +1306,9 @@ struct TracebackCatchFrame<'a> {
     lineno: i64,
     /// PEP 657 caret anchor of the catching frame's raising instruction.
     col_span: Option<(u32, u32, u32, u32)>,
+    /// Chronologically appended run-length `(lineno, col_span, count)` entries
+    /// from in-place same-frame `raise e` prepends (#4225).
+    extra_same_frame_locs: &'a [ExtraSameFrameLoc],
     globals: &'a pyrust_core::FrameGlobals,
     locals: &'a CatchFrameLocals,
     live_view: Option<&'a (usize, std::rc::Weak<()>)>,
@@ -1236,6 +1428,10 @@ pub(crate) struct DeferredTracebackState {
     /// `fn_code.col_at(pc)` on first read instead of computing them eagerly at
     /// catch time.
     catch_raise_pc: Option<u32>,
+    /// Run-length `(raise_pc, count)` entries appended in place on repeated
+    /// same-frame `raise e` catches (#4225). Empty (zero heap allocation) on
+    /// fresh catches; expanded into distinct `traceback` nodes on read.
+    extra_same_frame_pcs: Vec<(u32, u32)>,
     /// Existing traceback chain this snapshot's frames are prepended onto when
     /// materialised (issue #2367).  `None` for a fresh catch; a real or deferred
     /// traceback for a re-raised / carried exception.
@@ -1252,6 +1448,7 @@ impl DeferredTracebackState {
     /// (issue #3828).
     fn parkable(&self, may_list_frames: bool) -> bool {
         (may_list_frames || self.frames.is_empty())
+            && self.extra_same_frame_pcs.is_empty()
             && self.tail.is_none()
             && match &self.catch_locals {
                 CatchFrameLocals::Module => true,
@@ -1510,6 +1707,7 @@ impl pyrust_core::BuiltinTypeOps for DeferredTracebackOps {
                 return;
             };
             s.catch_live_view = None;
+            s.extra_same_frame_pcs.clear();
             (
                 std::mem::take(&mut s.frames),
                 std::mem::replace(
@@ -1550,6 +1748,7 @@ mod parked_traceback_handle_tests {
             catch_live_view: None,
             catch_col_span: None,
             catch_raise_pc: None,
+            extra_same_frame_pcs: Vec::new(),
             tail: Value::none(),
         }
     }
@@ -1681,5 +1880,16 @@ mod parked_traceback_handle_tests {
             std::mem::size_of::<Option<ParkedTracebackHandle>>(),
             2 * word
         );
+    }
+
+    #[test]
+    fn extra_same_frame_pcs_disables_parking() {
+        let interp = Interpreter::default();
+        let mut state = module_state(&interp, 10);
+        assert!(state.parkable(false));
+        assert!(state.parkable(true));
+        state.extra_same_frame_pcs.push((42, 3));
+        assert!(!state.parkable(false));
+        assert!(!state.parkable(true));
     }
 }

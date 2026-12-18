@@ -231,11 +231,89 @@ impl Interpreter {
         Ok(exception)
     }
 
-    /// Construct a planned `NativeNew` (with a registered [`NativeNewFastFn`])
-    /// or `NativeInitFast` (`BytesIO`, `StringIO`, `deque`) instance directly
-    /// from the caller's positional register window (#4153), skipping
-    /// `call_arg_buf` / `invoke_arg_buf` `ExpandedCallArg` staging and any
-    /// temporary `Value::py_class` `OpaqueSlot`.
+    /// Construct a planned `NativeInit` (`@dataclass`, #4225) instance directly
+    /// from the caller's positional register window without `ExpandedCallArg`
+    /// staging when the constructor is provably callback-free and frame hooks
+    /// are inactive.
+    ///
+    /// Returns `Ok(None)` without allocating or observable side effects when
+    /// hooks are armed, the function was rebound, or the class/argument shape
+    /// requires `call_site_lines` or the general binder.
+    #[inline]
+    pub(crate) fn construct_planned_native_init_from_regs(
+        &mut self,
+        registers: &RegSlice,
+        number_of_locals: crate::bytecode::Reg,
+        function_register: crate::bytecode::Reg,
+        argument_count: u8,
+        class: &Rc<RefCell<PyClass>>,
+        plan: &PlainClassPlan,
+    ) -> Result<Option<Value>> {
+        if self.vm_hooks_flags & VM_HOOK_FRAME_EVENTS != 0 {
+            return Ok(None);
+        }
+        let argument_base = (function_register + 1) as usize;
+        let argument_end = argument_base + argument_count as usize;
+        let args = &(**registers)[argument_base..argument_end];
+        if args.iter().any(Value::is_unset) {
+            for offset in 0..crate::bytecode::Reg::from(argument_count) {
+                let register = function_register + 1 + offset;
+                if registers[register as usize].is_unset() {
+                    vm_read(registers, register, number_of_locals)?;
+                }
+            }
+        }
+        self.construct_planned_native_init_positional(class, plan, args)
+    }
+
+    /// Construct a planned `NativeInit` (`@dataclass`, #4225) instance from a
+    /// validated positional `&[Value]` slice (used by both contiguous
+    /// register-window calls and non-contiguous `CallReg` sites).
+    #[inline]
+    pub(crate) fn construct_planned_native_init_positional(
+        &mut self,
+        class: &Rc<RefCell<PyClass>>,
+        plan: &PlainClassPlan,
+        args: &[Value],
+    ) -> Result<Option<Value>> {
+        if self.vm_hooks_flags & VM_HOOK_FRAME_EVENTS != 0 {
+            return Ok(None);
+        }
+        let PlainClassShape::NativeInit { function, native } = &plan.shape else {
+            return Ok(None);
+        };
+        let Some(func) = function.upgrade() else {
+            return Ok(None);
+        };
+        if func.code_rebound.get() {
+            return Ok(None);
+        }
+        if !native.can_run_positional_callback_free(class, args.len()) {
+            return Ok(None);
+        }
+        let instance = self.allocate_plain_instance(class, plan);
+        match native.run_positional(self, &func, &instance, args)? {
+            Some(()) => Ok(Some(instance)),
+            None => {
+                let expanded: smallvec::SmallVec<[ExpandedCallArg; 4]> = args
+                    .iter()
+                    .map(|value| ExpandedCallArg {
+                        name: None,
+                        value: value.clone(),
+                    })
+                    .collect();
+                native.run(self, &func, &instance, &expanded)?;
+                Ok(Some(instance))
+            }
+        }
+    }
+
+    /// Construct a planned `NativeNew` (with a registered [`NativeNewFastFn`]),
+    /// `NativeInitFast` (`BytesIO`, `StringIO`, `deque`), or callback-free
+    /// `NativeInit` (`@dataclass`) instance directly from the caller's
+    /// positional register window (#4153, #4225), skipping `call_arg_buf` /
+    /// `invoke_arg_buf` `ExpandedCallArg` staging and any temporary
+    /// `Value::py_class` `OpaqueSlot`.
     ///
     /// Returns `Ok(None)` without observable side effects when hooks are armed
     /// or the argument shape requires the generic path.
@@ -249,6 +327,16 @@ impl Interpreter {
         class: &Rc<RefCell<PyClass>>,
         plan: &PlainClassPlan,
     ) -> Result<Option<Value>> {
+        if matches!(plan.shape, PlainClassShape::NativeInit { .. }) {
+            return self.construct_planned_native_init_from_regs(
+                registers,
+                number_of_locals,
+                function_register,
+                argument_count,
+                class,
+                plan,
+            );
+        }
         if self.vm_hooks_flags & (VM_HOOK_PROFILE | super::execution::VM_HOOK_MONITOR) != 0 {
             return Ok(None);
         }
