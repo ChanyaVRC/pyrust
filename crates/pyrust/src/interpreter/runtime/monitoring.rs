@@ -80,6 +80,8 @@ enum CallShape {
     Method(Value, String, Option<Value>),
     /// Fused global `type(arg0)` call inside `TypeIsGlobal` / `TypeIsGlobalJump`.
     Global(u16, Value),
+    /// Fused global `issubclass(Cls, Base)` call inside `IsSubclassGlobal`.
+    GlobalGlobal(u16, u16, u16),
 }
 
 /// The step state a single step reads, copied out of the activation.
@@ -952,6 +954,14 @@ impl Interpreter {
                 .load_global_cached(code, name_idx)
                 .ok()
                 .map(|callable| (callable, Some(arg0))),
+            CallShape::GlobalGlobal(fn_name_idx, cls_idx, base_idx) => self
+                .load_global_cached(code, fn_name_idx)
+                .ok()
+                .and_then(|callable| {
+                    let arg0 = self.load_global_cached(code, cls_idx).ok()?;
+                    let _ = self.load_global_cached(code, base_idx).ok()?;
+                    Some((callable, Some(arg0)))
+                }),
         };
         self.monitor_leave_callback(previous);
         let Some((callable, arg0)) = target else {
@@ -985,6 +995,27 @@ impl Interpreter {
         Some(match insn {
             Insn::Call(func, argc) | Insn::CallMemo(func, argc) => {
                 CallShape::Direct(reg(*func)?, first_of(func + 1, usize::from(*argc)))
+            }
+            Insn::CallReg {
+                func,
+                arg0,
+                arg1,
+                argc,
+                ..
+            } => {
+                let first = if *argc >= 1 {
+                    let a0 = reg(u32::from(*arg0))?;
+                    if a0.is_unset() {
+                        return None;
+                    }
+                    if *argc >= 2 && reg(u32::from(*arg1)).is_none_or(|a1| a1.is_unset()) {
+                        return None;
+                    }
+                    Some(a0)
+                } else {
+                    None
+                };
+                CallShape::Direct(reg(u32::from(*func))?, first)
             }
             // Fused `with` special-method call (#4033): the callable the unfused
             // `Call` saw. A resolved load (only possible when a hook was armed
@@ -1083,6 +1114,12 @@ impl Interpreter {
                 }
                 CallShape::Global(*type_name_idx, arg_val)
             }
+            Insn::IsSubclassGlobal {
+                fn_name_idx,
+                cls_idx,
+                base_idx,
+                ..
+            } => CallShape::GlobalGlobal(*fn_name_idx, *cls_idx, *base_idx),
             _ => return None,
         })
     }

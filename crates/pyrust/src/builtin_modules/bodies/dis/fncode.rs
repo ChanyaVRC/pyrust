@@ -1496,6 +1496,43 @@ pub(super) fn decode_insn(
                 ),
             }
         }
+        Insn::IsSubclassGlobal {
+            dst,
+            fn_name_idx,
+            cls_idx,
+            base_idx,
+        } => {
+            let fn_name = lookup_name(fncode, *fn_name_idx);
+            let cls_name = lookup_name(fncode, *cls_idx);
+            let base_name = lookup_name(fncode, *base_idx);
+            DecodedInsn {
+                opname: "ISSUBCLASS_GLOBAL",
+                opcode: 125,
+                arg: Some(i64::from(*cls_idx)),
+                argval: Value::tuple(vec![Value::string(&cls_name), Value::string(&base_name)]),
+                argrepr: format!("{fn_name}({cls_name}, {base_name}) -> r{dst}"),
+            }
+        }
+        Insn::CallReg {
+            dst,
+            func,
+            arg0,
+            arg1,
+            argc,
+        } => {
+            let argrepr = match *argc {
+                0 => format!("r{func}() -> r{dst}"),
+                1 => format!("r{func}(r{arg0}) -> r{dst}"),
+                _ => format!("r{func}(r{arg0}, r{arg1}) -> r{dst}"),
+            };
+            DecodedInsn {
+                opname: "CALL_REG",
+                opcode: 126,
+                arg: Some(i64::from(*argc)),
+                argval: Value::int(i64::from(*argc)),
+                argrepr,
+            }
+        }
     }
 }
 

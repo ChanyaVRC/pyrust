@@ -101,10 +101,12 @@ impl Interpreter {
         if self.vm_hooks_flags & VM_HOOK_FRAME_EVENTS != 0 {
             return Ok(MemoCallProbe::Bypass);
         }
-        let (function_id, positional_parameter_count) = match function.kind() {
-            ValueKind::UserFunction(function) if function.is_memo_pure.get() => {
-                (function.id, function.memo_positional_parameter_count)
-            }
+        let (user_fn, function_id, positional_parameter_count) = match function.kind() {
+            ValueKind::UserFunction(function) if function.is_memo_pure.get() => (
+                function,
+                function.id,
+                function.memo_positional_parameter_count,
+            ),
             _ => return Ok(MemoCallProbe::Bypass),
         };
         // A raw CallMemo key contains only the supplied positional values.  If
@@ -115,6 +117,10 @@ impl Interpreter {
             return Ok(MemoCallProbe::Bypass);
         }
         if matches!(self.cold.memo_stats.get(&function_id), Some((_, _, false))) {
+            // Once memoization is permanently disabled for this function, clear
+            // `is_memo_pure` so subsequent `CallMemo` sites bypass
+            // `probe_memoized_call` and `memo_stats` HashMap lookups (#4221).
+            user_fn.is_memo_pure.set(false);
             return Ok(MemoCallProbe::Bypass);
         }
 
@@ -215,7 +221,13 @@ impl Interpreter {
         match call_result {
             Ok(result) => {
                 if let Some(key) = owned_key {
+                    let fn_id = key.0;
                     self.finish_memoized_call(key, &result);
+                    if matches!(self.cold.memo_stats.get(&fn_id), Some((_, _, false)))
+                        && let ValueKind::UserFunction(user_fn) = function.kind()
+                    {
+                        user_fn.is_memo_pure.set(false);
+                    }
                 }
                 Ok(result)
             }
@@ -1381,6 +1393,666 @@ impl Interpreter {
             _ => None,
         }
     }
+
+    /// Construct a planned base-layout or `StopIteration`-layout exception
+    /// from 0..=2 arbitrary registers (`Insn::CallReg`, #4221), avoiding
+    /// `PlainClassPlan::clone()`, `function.clone()`, and `ExpandedCallArg`
+    /// staging while preserving left-to-right `UnboundLocalError` and GC
+    /// tracking parity.
+    #[inline]
+    #[allow(clippy::too_many_arguments)]
+    fn construct_planned_exception_call_reg(
+        &mut self,
+        regs: &RegSlice,
+        num_locals: crate::bytecode::Reg,
+        arg0: crate::bytecode::Reg,
+        arg1: crate::bytecode::Reg,
+        argc: u8,
+        class: &Rc<std::cell::RefCell<pyrust_core::PyClass>>,
+        is_stop_iter: bool,
+    ) -> Result<Value> {
+        let (exception, pending) = match argc {
+            0 => {
+                if is_stop_iter {
+                    Value::py_instance_exc_stop_iter_pooled(
+                        Rc::clone(class),
+                        Value::empty_tuple(),
+                        Value::none(),
+                    )
+                } else {
+                    Value::py_instance_exc_base_pooled(Rc::clone(class), Value::empty_tuple(), 2)
+                }
+            }
+            1 => {
+                let a0 = &regs[arg0 as usize];
+                if a0.is_unset() {
+                    return vm_read(regs, arg0, num_locals);
+                }
+                let args_tuple = Value::tuple_from_slice(std::slice::from_ref(a0));
+                if is_stop_iter {
+                    Value::py_instance_exc_stop_iter_pooled(
+                        Rc::clone(class),
+                        args_tuple,
+                        a0.clone(),
+                    )
+                } else {
+                    Value::py_instance_exc_base_pooled(Rc::clone(class), args_tuple, 2)
+                }
+            }
+            _ => {
+                let a0 = &regs[arg0 as usize];
+                if a0.is_unset() {
+                    return vm_read(regs, arg0, num_locals);
+                }
+                let a1 = &regs[arg1 as usize];
+                if a1.is_unset() {
+                    return vm_read(regs, arg1, num_locals);
+                }
+                let args_tuple = Value::tuple_from_slice(&[a0.clone(), a1.clone()]);
+                if is_stop_iter {
+                    Value::py_instance_exc_stop_iter_pooled(
+                        Rc::clone(class),
+                        args_tuple,
+                        a0.clone(),
+                    )
+                } else {
+                    Value::py_instance_exc_base_pooled(Rc::clone(class), args_tuple, 2)
+                }
+            }
+        };
+        if pending {
+            self.arm_gc_hook();
+        }
+        Ok(exception)
+    }
+
+    /// Unified single-borrow fast path for `CallFastCallee::PyClass` across
+    /// all arities at contiguous `Insn::Call` sites (#4221).
+    ///
+    /// Handles planned exceptions (`StopIteration()`, `ValueError()`,
+    /// `ValueError(x)`, `MyErr(x)`), allocation-only classes (`C()`), native
+    /// register-window constructors (`BytesIO`, `StringIO`, `deque`, `date`),
+    /// cached primitive vectorcalls (`int`, `str`, `list`, `range`, ...), and
+    /// planned Python `__init__` classes (`PP(i, i)`) in one
+    /// `code.call_builtin_cache.borrow()` with zero `function.clone()` and
+    /// zero double `kind()` decode.
+    #[inline(never)]
+    #[allow(clippy::too_many_arguments)]
+    pub(super) fn try_exec_py_class_call_window(
+        &mut self,
+        regs: &RegSlice,
+        num_locals: crate::bytecode::Reg,
+        func_reg: crate::bytecode::Reg,
+        argc: u8,
+        code: &crate::bytecode::FnCode,
+        call_site_pc: usize,
+    ) -> Result<PyClassCallOutcome> {
+        let ValueKind::PyClass(class) = regs[func_reg as usize].kind() else {
+            return Ok(PyClassCallOutcome::Miss);
+        };
+        enum ClassCacheHit {
+            BaseExc,
+            StopIterExc,
+            AllocOnly(Rc<crate::interpreter::PlainClassPlan>),
+            NativeRegWindow(Rc<crate::interpreter::PlainClassPlan>),
+            PythonInit(Rc<crate::interpreter::PlainClassPlan>),
+            PrimitiveVector(BuiltinVectorcallDispatch),
+            Miss,
+        }
+        let hit = {
+            let cache = code.call_builtin_cache.borrow();
+            match cache.get(call_site_pc) {
+                Some(CallBuiltinCacheEntry::PlainClass(plan))
+                    if plan.is_for_class(class) && plan.is_current(class) =>
+                {
+                    if plan.is_allocation_only() {
+                        if plan.is_exception_layout() {
+                            if plan.is_base_layout_exception() {
+                                ClassCacheHit::BaseExc
+                            } else {
+                                ClassCacheHit::StopIterExc
+                            }
+                        } else if argc == 0 {
+                            ClassCacheHit::AllocOnly(Rc::clone(plan))
+                        } else {
+                            ClassCacheHit::Miss
+                        }
+                    } else if plan.has_reg_window_fast_path() {
+                        ClassCacheHit::NativeRegWindow(Rc::clone(plan))
+                    } else {
+                        ClassCacheHit::PythonInit(Rc::clone(plan))
+                    }
+                }
+                Some(CallBuiltinCacheEntry::Cached(entry))
+                    if matches!(
+                        &entry.key,
+                        super::formatting::CallBuiltinCacheKey::PrimitiveClass(cached_class)
+                            if cached_class.as_ptr() == Rc::as_ptr(class)
+                    ) =>
+                {
+                    if let Some((fast, min_a, max_a)) = entry.fast
+                        && (min_a..=max_a).contains(&argc)
+                    {
+                        ClassCacheHit::PrimitiveVector(fast)
+                    } else {
+                        ClassCacheHit::Miss
+                    }
+                }
+                _ => ClassCacheHit::Miss,
+            }
+        };
+        match hit {
+            ClassCacheHit::BaseExc | ClassCacheHit::StopIterExc => {
+                let is_stop_iter = matches!(hit, ClassCacheHit::StopIterExc);
+                if argc <= 2 {
+                    let arg0 = func_reg + 1;
+                    let arg1 = func_reg + 2;
+                    return self
+                        .construct_planned_exception_call_reg(
+                            regs,
+                            num_locals,
+                            arg0,
+                            arg1,
+                            argc,
+                            class,
+                            is_stop_iter,
+                        )
+                        .map(PyClassCallOutcome::Done);
+                }
+                // `argc >= 3`: borrow plan once via `probe_builtin_call_cache` path.
+                Ok(PyClassCallOutcome::Miss)
+            }
+            ClassCacheHit::AllocOnly(plan) => Ok(PyClassCallOutcome::Done(
+                self.allocate_plain_instance(class, &plan),
+            )),
+            ClassCacheHit::NativeRegWindow(plan) => {
+                match self.construct_planned_native_from_regs(
+                    regs, num_locals, func_reg, argc, class, &plan,
+                )? {
+                    Some(value) => Ok(PyClassCallOutcome::Done(value)),
+                    None => Ok(PyClassCallOutcome::Miss),
+                }
+            }
+            ClassCacheHit::PythonInit(plan) => Ok(PyClassCallOutcome::PythonInit(plan)),
+            ClassCacheHit::PrimitiveVector(fast) => {
+                let base = (func_reg + 1) as usize;
+                let args = &(**regs)[base..base + usize::from(argc)];
+                if args.iter().any(Value::is_unset) {
+                    return Ok(PyClassCallOutcome::Miss);
+                }
+                fast(self, args).map(PyClassCallOutcome::Done)
+            }
+            ClassCacheHit::Miss => Ok(PyClassCallOutcome::Miss),
+        }
+    }
+
+    /// Unified single-borrow fast path for `PyClass` callees at fused
+    /// `Insn::CallReg` sites (`argc <= 2`, #4221).
+    #[inline(never)]
+    #[allow(clippy::too_many_arguments)]
+    pub(super) fn try_exec_py_class_call_reg(
+        &mut self,
+        regs: &RegSlice,
+        num_locals: crate::bytecode::Reg,
+        func_reg: crate::bytecode::Reg,
+        arg0: crate::bytecode::Reg,
+        arg1: crate::bytecode::Reg,
+        argc: u8,
+        code: &crate::bytecode::FnCode,
+        call_site_pc: usize,
+    ) -> Result<PyClassCallOutcome> {
+        let ValueKind::PyClass(class) = regs[func_reg as usize].kind() else {
+            return Ok(PyClassCallOutcome::Miss);
+        };
+        enum ClassCacheHit {
+            BaseExc,
+            StopIterExc,
+            AllocOnly(Rc<crate::interpreter::PlainClassPlan>),
+            PythonInit(Rc<crate::interpreter::PlainClassPlan>),
+            PrimitiveVector(BuiltinVectorcallDispatch),
+            Miss,
+        }
+        let hit = {
+            let cache = code.call_builtin_cache.borrow();
+            match cache.get(call_site_pc) {
+                Some(CallBuiltinCacheEntry::PlainClass(plan))
+                    if plan.is_for_class(class) && plan.is_current(class) =>
+                {
+                    if plan.is_allocation_only() {
+                        if plan.is_exception_layout() {
+                            if plan.is_base_layout_exception() {
+                                ClassCacheHit::BaseExc
+                            } else {
+                                ClassCacheHit::StopIterExc
+                            }
+                        } else if argc == 0 {
+                            ClassCacheHit::AllocOnly(Rc::clone(plan))
+                        } else {
+                            ClassCacheHit::Miss
+                        }
+                    } else if !plan.has_reg_window_fast_path() {
+                        ClassCacheHit::PythonInit(Rc::clone(plan))
+                    } else {
+                        ClassCacheHit::Miss
+                    }
+                }
+                Some(CallBuiltinCacheEntry::Cached(entry))
+                    if matches!(
+                        &entry.key,
+                        super::formatting::CallBuiltinCacheKey::PrimitiveClass(cached_class)
+                            if cached_class.as_ptr() == Rc::as_ptr(class)
+                    ) =>
+                {
+                    if let Some((fast, min_a, max_a)) = entry.fast
+                        && (min_a..=max_a).contains(&argc)
+                    {
+                        ClassCacheHit::PrimitiveVector(fast)
+                    } else {
+                        ClassCacheHit::Miss
+                    }
+                }
+                _ => ClassCacheHit::Miss,
+            }
+        };
+        match hit {
+            ClassCacheHit::BaseExc | ClassCacheHit::StopIterExc => self
+                .construct_planned_exception_call_reg(
+                    regs,
+                    num_locals,
+                    arg0,
+                    arg1,
+                    argc,
+                    class,
+                    matches!(hit, ClassCacheHit::StopIterExc),
+                )
+                .map(PyClassCallOutcome::Done),
+            ClassCacheHit::AllocOnly(plan) => Ok(PyClassCallOutcome::Done(
+                self.allocate_plain_instance(class, &plan),
+            )),
+            ClassCacheHit::PythonInit(plan) => Ok(PyClassCallOutcome::PythonInit(plan)),
+            ClassCacheHit::PrimitiveVector(fast) => match argc {
+                0 => fast(self, &[]).map(PyClassCallOutcome::Done),
+                1 => {
+                    let a0 = &regs[arg0 as usize];
+                    if a0.is_unset() {
+                        return Ok(PyClassCallOutcome::Miss);
+                    }
+                    fast(self, std::slice::from_ref(a0)).map(PyClassCallOutcome::Done)
+                }
+                _ => {
+                    let a0 = &regs[arg0 as usize];
+                    let a1 = &regs[arg1 as usize];
+                    if a0.is_unset() || a1.is_unset() {
+                        return Ok(PyClassCallOutcome::Miss);
+                    }
+                    if arg1 == arg0 + 1 {
+                        fast(self, &(**regs)[arg0 as usize..=arg1 as usize])
+                            .map(PyClassCallOutcome::Done)
+                    } else {
+                        let pair = [a0.clone(), a1.clone()];
+                        fast(self, &pair).map(PyClassCallOutcome::Done)
+                    }
+                }
+            },
+            ClassCacheHit::Miss => Ok(PyClassCallOutcome::Miss),
+        }
+    }
+
+    /// Single-borrow warm hit dispatcher for `ValueKind::BuiltinFunction`
+    /// cached vectorcalls at `Insn::CallReg` sites (`argc <= 2`, #4221).
+    #[inline(never)]
+    #[allow(clippy::too_many_arguments)]
+    pub(super) fn try_exec_builtin_fn_vector_call_reg(
+        &mut self,
+        regs: &RegSlice,
+        arg0: crate::bytecode::Reg,
+        arg1: crate::bytecode::Reg,
+        argc: u8,
+        name: &'static str,
+        code: &crate::bytecode::FnCode,
+        call_site_pc: usize,
+    ) -> Result<Option<Value>> {
+        let fast = {
+            let cache = code.call_builtin_cache.borrow();
+            match cache.get(call_site_pc) {
+                Some(CallBuiltinCacheEntry::Cached(entry))
+                    if matches!(
+                        entry.key,
+                        super::formatting::CallBuiltinCacheKey::RegistryName(cached_name)
+                            if cached_name == name
+                    ) =>
+                {
+                    entry.fast.and_then(|(fast, min_a, max_a)| {
+                        (min_a..=max_a).contains(&argc).then_some(fast)
+                    })
+                }
+                _ => None,
+            }
+        };
+        let Some(fast) = fast else {
+            return Ok(None);
+        };
+        match argc {
+            0 => fast(self, &[]).map(Some),
+            1 => {
+                let a0 = &regs[arg0 as usize];
+                if a0.is_unset() {
+                    return Ok(None);
+                }
+                fast(self, std::slice::from_ref(a0)).map(Some)
+            }
+            _ => {
+                let a0 = &regs[arg0 as usize];
+                let a1 = &regs[arg1 as usize];
+                if a0.is_unset() || a1.is_unset() {
+                    return Ok(None);
+                }
+                if arg1 == arg0 + 1 {
+                    fast(self, &(**regs)[arg0 as usize..=arg1 as usize]).map(Some)
+                } else {
+                    let pair = [a0.clone(), a1.clone()];
+                    fast(self, &pair).map(Some)
+                }
+            }
+        }
+    }
+
+    /// Single-borrow warm hit dispatcher for `ValueKind::BuiltinObject` bound
+    /// methods at `Insn::CallReg` sites (`argc <= 2`, #4221).
+    ///
+    /// Eliminates `Move` refcount traffic and intermediate slice allocations
+    /// on `add(x)` (`set.add`), `ap(x)` (`list.append` / `deque.append`),
+    /// `sio.readline()`, `g.send(x)`, etc.
+    #[inline(never)]
+    #[allow(clippy::too_many_arguments)]
+    pub(super) fn try_exec_bound_object_call_reg(
+        &mut self,
+        regs: &RegSlice,
+        num_locals: crate::bytecode::Reg,
+        func_reg: crate::bytecode::Reg,
+        arg0: crate::bytecode::Reg,
+        arg1: crate::bytecode::Reg,
+        argc: u8,
+        state_ptr: *const std::cell::RefCell<Box<dyn std::any::Any>>,
+        code: &crate::bytecode::FnCode,
+        call_site_pc: usize,
+    ) -> Result<BoundObjectCallOutcome> {
+        // SAFETY: `regs[func_reg]` holds the live `Rc<BuiltinState>` for
+        // `state_ptr` and is immutable for the duration of this borrow.
+        let state_ref = unsafe { &*state_ptr };
+        #[derive(Clone, Copy)]
+        enum BoundCacheHit {
+            Direct(crate::interpreter::DirectBoundMethod),
+            Native {
+                registration: &'static crate::builtin_registry::BuiltinReg,
+                fast_method: Option<crate::interpreter::builtin_methods::DirectNativeMethodFastFn>,
+                publishes_vm_line: bool,
+            },
+            GenSend,
+            Miss,
+        }
+        let hit = {
+            let cache = code.call_builtin_cache.borrow();
+            match cache.get(call_site_pc) {
+                Some(CallBuiltinCacheEntry::BoundMethod(entry))
+                    if entry.state_ptr.as_ptr() == state_ptr
+                        || entry.handle.matches_bound_method_value(
+                            &regs[func_reg as usize],
+                            entry.native.as_deref(),
+                        ) =>
+                {
+                    match &entry.native {
+                        None => {
+                            if !entry.handle.is_gen_send() {
+                                BoundCacheHit::Direct(entry.handle)
+                            } else if argc == 1 {
+                                BoundCacheHit::GenSend
+                            } else {
+                                BoundCacheHit::Miss
+                            }
+                        }
+                        Some(route) => {
+                            // SAFETY: `entry.state_ptr == state_ptr` or
+                            // `matches_bound_method_value` proved `state_ref`
+                            // holds `BoundMethodState`.
+                            match unsafe { route.validate_no_clone_from_verified_state(state_ref) }
+                            {
+                                Some(Some((registration, fast_method, publishes_vm_line))) => {
+                                    BoundCacheHit::Native {
+                                        registration,
+                                        fast_method,
+                                        publishes_vm_line,
+                                    }
+                                }
+                                Some(None) | None => BoundCacheHit::Miss,
+                            }
+                        }
+                    }
+                }
+                _ => BoundCacheHit::Miss,
+            }
+        };
+        match hit {
+            BoundCacheHit::Direct(handle) => {
+                let fast_res = match argc {
+                    0 => unsafe {
+                        Self::try_call_direct_bound_method_fast_state_verified(
+                            handle,
+                            state_ref,
+                            &[],
+                        )
+                    }?,
+                    1 => {
+                        let a0 = &regs[arg0 as usize];
+                        if a0.is_unset() {
+                            None
+                        } else {
+                            unsafe {
+                                Self::try_call_direct_bound_method_fast_state_verified(
+                                    handle,
+                                    state_ref,
+                                    std::slice::from_ref(a0),
+                                )
+                            }?
+                        }
+                    }
+                    _ => {
+                        let a0 = &regs[arg0 as usize];
+                        let a1 = &regs[arg1 as usize];
+                        if a0.is_unset() || a1.is_unset() {
+                            None
+                        } else if arg1 == arg0 + 1 {
+                            unsafe {
+                                Self::try_call_direct_bound_method_fast_state_verified(
+                                    handle,
+                                    state_ref,
+                                    &(**regs)[arg0 as usize..=arg1 as usize],
+                                )
+                            }?
+                        } else {
+                            let pair = [a0.clone(), a1.clone()];
+                            unsafe {
+                                Self::try_call_direct_bound_method_fast_state_verified(
+                                    handle, state_ref, &pair,
+                                )
+                            }?
+                        }
+                    }
+                };
+                if let Some(result) = fast_res {
+                    return Ok(BoundObjectCallOutcome::Done(result));
+                }
+                let mut args = smallvec::SmallVec::<[Value; 4]>::new();
+                if argc >= 1 {
+                    args.push(vm_read(regs, arg0, num_locals)?);
+                }
+                if argc >= 2 {
+                    args.push(vm_read(regs, arg1, num_locals)?);
+                }
+                let result = self.exec_bound_builtin_method_slow(
+                    regs,
+                    &regs[func_reg as usize],
+                    args,
+                    handle,
+                    code,
+                    call_site_pc,
+                )?;
+                Ok(BoundObjectCallOutcome::Done(result))
+            }
+            BoundCacheHit::Native {
+                registration,
+                fast_method,
+                publishes_vm_line,
+            } => {
+                if let Some(fast_fn) = fast_method
+                    && !publishes_vm_line
+                {
+                    let fast_res = match argc {
+                        0 => unsafe {
+                            self.call_bound_native_fast_state_verified(fast_fn, state_ref, &[])
+                        }?,
+                        1 => {
+                            let a0 = &regs[arg0 as usize];
+                            if a0.is_unset() {
+                                None
+                            } else {
+                                unsafe {
+                                    self.call_bound_native_fast_state_verified(
+                                        fast_fn,
+                                        state_ref,
+                                        std::slice::from_ref(a0),
+                                    )
+                                }?
+                            }
+                        }
+                        _ => {
+                            let a0 = &regs[arg0 as usize];
+                            let a1 = &regs[arg1 as usize];
+                            if a0.is_unset() || a1.is_unset() {
+                                None
+                            } else if arg1 == arg0 + 1 {
+                                unsafe {
+                                    self.call_bound_native_fast_state_verified(
+                                        fast_fn,
+                                        state_ref,
+                                        &(**regs)[arg0 as usize..=arg1 as usize],
+                                    )
+                                }?
+                            } else {
+                                let pair = [a0.clone(), a1.clone()];
+                                unsafe {
+                                    self.call_bound_native_fast_state_verified(
+                                        fast_fn, state_ref, &pair,
+                                    )
+                                }?
+                            }
+                        }
+                    };
+                    if let Some(result) = fast_res {
+                        return Ok(BoundObjectCallOutcome::Done(result));
+                    }
+                }
+                if let Some(fast) = registration.fast
+                    && !publishes_vm_line
+                {
+                    let receiver = unsafe { Self::clone_bound_receiver_state_verified(state_ref) };
+                    let total = argc.saturating_add(1);
+                    if (registration.min_arity..=registration.max_arity).contains(&total) {
+                        let res = match argc {
+                            0 => fast(self, std::slice::from_ref(&receiver)),
+                            1 => {
+                                let a0 = vm_read(regs, arg0, num_locals)?;
+                                fast(self, &[receiver, a0])
+                            }
+                            _ => {
+                                let a0 = vm_read(regs, arg0, num_locals)?;
+                                let a1 = vm_read(regs, arg1, num_locals)?;
+                                fast(self, &[receiver, a0, a1])
+                            }
+                        };
+                        return res.map(BoundObjectCallOutcome::Done);
+                    }
+                }
+                Ok(BoundObjectCallOutcome::Miss)
+            }
+            BoundCacheHit::GenSend => Ok(BoundObjectCallOutcome::GenSend),
+            BoundCacheHit::Miss => Ok(BoundObjectCallOutcome::Miss),
+        }
+    }
+
+    /// Cold fallback for `Insn::CallReg` (`argc <= 2`, #4221): enforces exact
+    /// left-to-right `vm_read` (`func`, then `arg0`, then `arg1`), probes and
+    /// populates `code.call_builtin_cache` at `call_site`, publishes
+    /// `call_site_lines`, and runs `call_with_builtin_site_cache`.
+    #[cold]
+    #[inline(never)]
+    #[allow(clippy::too_many_arguments)]
+    pub(super) fn call_reg_cached_slow(
+        &mut self,
+        regs: &RegSlice,
+        num_locals: crate::bytecode::Reg,
+        func_reg: crate::bytecode::Reg,
+        arg0: crate::bytecode::Reg,
+        arg1: crate::bytecode::Reg,
+        argc: u8,
+        code: &crate::bytecode::FnCode,
+        call_site: usize,
+    ) -> Result<Value> {
+        let function = vm_read(regs, func_reg, num_locals)?;
+        let mut buffer = std::mem::take(&mut self.call_arg_buf);
+        buffer.clear();
+        let fill_result: Result<()> = (|| {
+            if argc >= 1 {
+                buffer.push(ExpandedCallArg {
+                    name: None,
+                    value: vm_read(regs, arg0, num_locals)?,
+                });
+            }
+            if argc >= 2 {
+                buffer.push(ExpandedCallArg {
+                    name: None,
+                    value: vm_read(regs, arg1, num_locals)?,
+                });
+            }
+            Ok(())
+        })();
+        if let Err(error) = fill_result {
+            buffer.clear();
+            self.call_arg_buf = buffer;
+            return Err(error);
+        }
+        let probe = if self.vm_hooks_flags & VM_HOOK_PROFILE == 0 {
+            Self::probe_builtin_call_cache(code, call_site, &function, None)
+        } else {
+            BuiltinCallProbe::Uncacheable
+        };
+        Self::publish_frame_line_for_builtin(&function, code, call_site);
+        let current_line = if !matches!(function.kind(), ValueKind::BuiltinFunction(_)) {
+            code.line_at(call_site)
+        } else {
+            0
+        };
+        let pushed_line = current_line != 0;
+        if pushed_line {
+            self.cold
+                .call_site_lines
+                .push((regs.non_null_ptr().as_ptr(), current_line));
+        }
+        let result = self.call_with_builtin_site_cache(code, call_site, function, &buffer, probe);
+        if pushed_line {
+            self.cold.call_site_lines.pop();
+        }
+        buffer.clear();
+        self.call_arg_buf = buffer;
+        result
+    }
+}
+
+/// Outcome of unified single-borrow `PyClass` fast-path dispatch (#4221).
+pub(super) enum PyClassCallOutcome {
+    Done(Value),
+    PythonInit(Rc<crate::interpreter::PlainClassPlan>),
+    Miss,
 }
 
 /// 1-argument vectorcall fast entry for exact `type(x)` (issue #3821).
