@@ -6,6 +6,10 @@ include!("hooks.rs");
 
 impl Interpreter {
     #[allow(clippy::too_many_arguments)]
+    #[cfg_attr(
+        all(target_os = "windows", target_env = "msvc"),
+        unsafe(link_section = ".vmtext")
+    )]
     fn run_bytecode_inner_impl(
         &mut self,
         code: &crate::bytecode::FnCode,
@@ -425,23 +429,24 @@ impl Interpreter {
                     if let Some((fget, recv)) = vm_try!(self.exec_get_attr_or_property(
                         &mut regs, code, pc, *dst, *obj, *name_idx, num_locals,
                     )) {
-                        // Cached plain `@property` getter (#3825): run on the
-                        // call trampoline like `CALL_METHOD` instead of opening
-                        // a nested native VM frame.
+                        // Cached plain `@property` getter (#3825, #4216): move
+                        // owned `fget` straight into the call trampoline (zero
+                        // extra `Rc` clone/drop) instead of opening a nested
+                        // native VM frame.
                         if fget.self_bind.is_none()
                             && vm_tramp_arity_may_fit(fget.trampoline_arity.get(), 1)
                         {
-                            tramp_finish!(self.vm_tramp_try_method(
+                            tramp_finish!(self.vm_tramp_try_method_owned(
                                 *dst,
-                                &fget,
+                                fget,
                                 recv,
                                 0,
                                 0,
                                 &mut unwind_state!(),
                             ));
-                            let recv = regs[*obj as usize].clone();
-                            regs[*dst as usize] =
-                                vm_try!(self.call_property_getter_slow(fget, recv));
+                            vm_try!(self.vm_exec_get_attr_property_fallback(
+                                &mut regs, code, pc, *dst, *obj, *name_idx, num_locals,
+                            ));
                         } else {
                             regs[*dst as usize] =
                                 vm_try!(self.call_property_getter_slow(fget, recv));
@@ -811,11 +816,13 @@ impl Interpreter {
                             cache_probe,
                         } => (function, cache_probe),
                     };
-                    // `Cls(*args)` with a planned Python `__init__` (#3567).
-                    // An allocation-only `C()` keeps its native fast path
-                    // without an out-of-line call.
+                    // `Cls(*args)` with a planned Python `__init__` (#3567,
+                    // #4216). Plans with a register-window fast path
+                    // (allocation-only, planned exceptions, `NativeNew` fast,
+                    // `NativeInitFast` like `io.BytesIO`) keep their native
+                    // fast path without an out-of-line trampoline call.
                     if let BuiltinCallProbe::PlainClass(plan) = &cache_probe
-                        && !plan.is_allocation_only()
+                        && !plan.has_reg_window_fast_path()
                         && let ValueKind::PyClass(class) = func_val.kind()
                     {
                         tramp_finish!(self.vm_tramp_try_plain_class_init(
@@ -1064,17 +1071,21 @@ impl Interpreter {
                                         class,
                                         plan,
                                     }) => {
-                                        match interp.vm_tramp_try_plain_class_init(
-                                            dst, nargs, &class, &plan, st,
-                                        )? {
-                                            TrampEnter::Entered => return Ok(TrampEnter::Entered),
-                                            TrampEnter::UnwindErr(err) => {
-                                                return Ok(TrampEnter::UnwindErr(err));
+                                        if !plan.has_reg_window_fast_path() {
+                                            match interp.vm_tramp_try_plain_class_init(
+                                                dst, nargs, &class, &plan, st,
+                                            )? {
+                                                TrampEnter::Entered => {
+                                                    return Ok(TrampEnter::Entered);
+                                                }
+                                                TrampEnter::UnwindErr(err) => {
+                                                    return Ok(TrampEnter::UnwindErr(err));
+                                                }
+                                                TrampEnter::VmErr(err) => {
+                                                    return Ok(TrampEnter::VmErr(err));
+                                                }
+                                                TrampEnter::Fallback(()) => {}
                                             }
-                                            TrampEnter::VmErr(err) => {
-                                                return Ok(TrampEnter::VmErr(err));
-                                            }
-                                            TrampEnter::Fallback(()) => {}
                                         }
                                         match interp.exec_module_plain_class_native(
                                             st.regs,
