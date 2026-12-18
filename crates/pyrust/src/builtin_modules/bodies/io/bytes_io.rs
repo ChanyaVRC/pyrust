@@ -10,8 +10,8 @@ use crate::value::{PyBigInt, PyClass, PyInstance, PyToPrimitive, Value, ValueKin
 
 use super::bytes_buffer;
 use super::open_helpers::{
-    closed_error_dot, expect_self, is_closed, open_self_dot, parse_optional_size, parse_seek_args,
-    parse_truncate_arg, require_no_args, require_one_arg, user_at_most_one,
+    expect_self, open_self_dot, parse_optional_size, parse_seek_args, parse_truncate_arg,
+    require_no_args, require_one_arg, user_at_most_one,
 };
 
 static BYTESIO_FAST_METHODS_INSTALLED: std::sync::Once = std::sync::Once::new();
@@ -23,6 +23,7 @@ pub(super) fn register_fast_init() {
         DirectNativeMethod::install_fast_method("io.BytesIO.readline", readline_fast);
         DirectNativeMethod::install_fast_method("io.BytesIO.write", write_fast);
         DirectNativeMethod::install_fast_method("io.BytesIO.getvalue", getvalue_fast);
+        DirectNativeMethod::install_fast_method("io.BytesIO.readinto", readinto_fast);
     });
 }
 
@@ -65,6 +66,23 @@ fn getvalue_fast(_interp: &mut Interpreter, this: &Value, args: &[Value]) -> Res
     bytes_buffer::contents(inst, "io.BytesIO.getvalue").map(Some)
 }
 
+fn readinto_fast(_interp: &mut Interpreter, this: &Value, args: &[Value]) -> Result<Option<Value>> {
+    let (Some(inst), [arg]) = (this.as_py_instance_rc(), args) else {
+        return Ok(None);
+    };
+    // Preserve CPython 3.12.3 error order: non-writable arguments raise
+    // `TypeError` even on a closed `BytesIO`, while exact `bytearray` checks
+    // closed state inside `read_into_slice_open` (`ValueError`).
+    let Some(ba_rc) = pyrust_builtins::bytearray::as_bytearray_rc(arg) else {
+        return Ok(None);
+    };
+    let Ok(mut dest) = ba_rc.try_borrow_mut() else {
+        return Ok(None);
+    };
+    let n = bytes_buffer::read_into_slice_open(inst, dest.as_mut_slice(), "io.BytesIO.readinto")?;
+    Ok(Some(Value::int(n as i64)))
+}
+
 fn init_fast(
     interp: &mut Interpreter,
     class: &Rc<RefCell<PyClass>>,
@@ -75,7 +93,7 @@ fn init_fast(
         [] => {
             let instance = interp.allocate_plain_aux_instance(class, plan);
             if let Some(inst) = instance.as_py_instance_rc() {
-                bytes_buffer::attach_state(inst, bytes_buffer::alloc_empty_state());
+                bytes_buffer::attach_fresh_state(inst, bytes_buffer::alloc_empty_state());
             }
             Ok(Some(instance))
         }
@@ -85,7 +103,7 @@ fn init_fast(
             };
             let instance = interp.allocate_plain_aux_instance(class, plan);
             if let Some(inst) = instance.as_py_instance_rc() {
-                bytes_buffer::initialize_prepared_borrowed(inst, arg.clone(), spec);
+                bytes_buffer::attach_fresh_borrowed(inst, arg.clone(), spec);
             }
             Ok(Some(instance))
         }
@@ -301,7 +319,21 @@ pub(super) fn readinto(
     fn_name: &str,
 ) -> Result<Value> {
     let inst = expect_self(args, fn_name)?;
-    require_one_arg(args, fn_name)?;
+    if args.iter().skip(1).any(|arg| arg.name.is_some()) {
+        return Err(PyError::named(
+            "TypeError",
+            "BytesIO.readinto() takes no keyword arguments".to_string(),
+        ));
+    }
+    if args.len() != 2 {
+        return Err(PyError::named(
+            "TypeError",
+            format!(
+                "BytesIO.readinto() takes exactly one argument ({} given)",
+                args.len() - 1
+            ),
+        ));
+    }
     readinto_buffer(interp, &inst, &args[1].value, fn_name, "readinto")
 }
 
@@ -340,6 +372,12 @@ fn readinto_buffer(
     fn_name: &str,
     method: &str,
 ) -> Result<Value> {
+    if let Some(ba_rc) = pyrust_builtins::bytearray::as_bytearray_rc(buffer)
+        && let Ok(mut dest) = ba_rc.try_borrow_mut()
+    {
+        let n = bytes_buffer::read_into_slice_open(inst, dest.as_mut_slice(), fn_name)?;
+        return Ok(Value::int(n as i64));
+    }
     let target = crate::interpreter::acquire_writable_buffer(interp, buffer).map_err(|e| {
         // A read-only or non-contiguous `memoryview` is reported like any
         // other object that is not a writable contiguous buffer.
@@ -363,11 +401,8 @@ fn readinto_buffer(
             e
         }
     })?;
-    if is_closed(inst) {
-        let _ = target.release(interp);
-        return Err(closed_error_dot());
-    }
-    let read_res = bytes_buffer::read_into(inst, &target.data, target.offset, target.len, fn_name);
+    let read_res =
+        bytes_buffer::read_into_open(inst, &target.data, target.offset, target.len, fn_name);
     let rel_res = target.release(interp);
     let n = read_res?;
     rel_res?;
