@@ -194,28 +194,65 @@ impl Interpreter {
         catch_loc: crate::interpreter::introspection::CatchLocation<'_>,
         is_bare_reraise: bool,
     ) {
+        self.record_caught_exception_traceback_loc_hinted(
+            exception,
+            catch_loc,
+            is_bare_reraise,
+            false,
+        );
+    }
+
+    /// Variant of [`Self::record_caught_exception_traceback_loc`] that skips
+    /// the empty-frames probe (`try_rearm_fresh_catch_traceback`) when the
+    /// caller already knows unwind frames were recorded into
+    /// `CAPTURED_ERROR_FRAMES` (#4217).
+    pub(crate) fn record_caught_exception_traceback_loc_hinted(
+        &mut self,
+        exception: &Value,
+        catch_loc: crate::interpreter::introspection::CatchLocation<'_>,
+        is_bare_reraise: bool,
+        has_captured_frames: bool,
+    ) {
         let reraised = self.cold.reraised_with_traceback.take();
         let Some(instance) = exception.as_py_instance_rc() else {
             return;
         };
         if !is_bare_reraise {
-            let mut borrow = instance.borrow_mut();
-            if let Some(slot) = borrow.attrs.get_slot_mut("__traceback__")
-                && slot.is_none()
-            {
-                if let Some(tb) = self.try_rearm_fresh_catch_traceback(catch_loc) {
-                    *slot = tb;
+            if has_captured_frames {
+                let is_fresh = instance
+                    .borrow()
+                    .attrs
+                    .get_slot("__traceback__")
+                    .is_some_and(Value::is_none);
+                if is_fresh {
+                    let tb = self.build_deferred_traceback_loc(catch_loc);
+                    let mut borrow = instance.borrow_mut();
+                    if let Some(slot) = borrow.attrs.get_slot_mut("__traceback__") {
+                        *slot = tb;
+                    } else {
+                        borrow.attrs.insert_slot("__traceback__", tb);
+                    }
                     return;
                 }
-                drop(borrow);
-                let tb = self.build_deferred_traceback_loc(catch_loc);
+            } else {
                 let mut borrow = instance.borrow_mut();
-                if let Some(slot) = borrow.attrs.get_slot_mut("__traceback__") {
-                    *slot = tb;
-                } else {
-                    borrow.attrs.insert_slot("__traceback__", tb);
+                if let Some(slot) = borrow.attrs.get_slot_mut("__traceback__")
+                    && slot.is_none()
+                {
+                    if let Some(tb) = self.try_rearm_fresh_catch_traceback(catch_loc) {
+                        *slot = tb;
+                        return;
+                    }
+                    drop(borrow);
+                    let tb = self.build_deferred_traceback_loc(catch_loc);
+                    let mut borrow = instance.borrow_mut();
+                    if let Some(slot) = borrow.attrs.get_slot_mut("__traceback__") {
+                        *slot = tb;
+                    } else {
+                        borrow.attrs.insert_slot("__traceback__", tb);
+                    }
+                    return;
                 }
-                return;
             }
         }
         let reraise_carries_traceback =
@@ -282,7 +319,114 @@ impl Interpreter {
     }
 
     /// Coerce and prepare an explicit `raise value`.
+    ///
+    /// Fast-paths both unmodified built-in bare exception classes (`raise
+    /// ValueError`, `raise StopIteration`, ...) and already-instantiated
+    /// exception instances (`raise ValueError(x)`, `raise e`) in a single
+    /// `Value::kind()` decode without redundant `reset_captured_frames_if_reraise`
+    /// TLS probes or second `PyInstance` borrows (#4217).
     pub(crate) fn prepare_explicit_raise(&mut self, value: Value) -> Result<Value> {
+        enum FastRaiseOutcome {
+            Ready(Value),
+            ReturnInput,
+            Fallback,
+        }
+        let outcome = match value.kind() {
+            ValueKind::PyClass(class) => {
+                if let Some(exception) = self.try_construct_fast_builtin_base_exception(class) {
+                    self.reraise_is_bare = false;
+                    self.cold.reraised_with_traceback = None;
+                    let depth = self.handled_exc_stack.len();
+                    if depth == 0 {
+                        self.cold.raise_context_attached = None;
+                    } else if let Some(ctx) = self.handled_exc_stack.last()
+                        && let Some(inst) = exception.as_py_instance_rc()
+                    {
+                        inst.borrow_mut()
+                            .attrs
+                            .insert_slot("__context__", ctx.clone());
+                        self.cold.raise_context_attached = Some((Rc::downgrade(inst), depth));
+                        pyrust_core::reset_captured_error_frames();
+                    }
+                    FastRaiseOutcome::Ready(exception)
+                } else {
+                    FastRaiseOutcome::Fallback
+                }
+            }
+            ValueKind::PyInstance(instance) => {
+                let depth = self.handled_exc_stack.len();
+                if depth == 0 {
+                    let (is_exc, has_tb) = {
+                        let borrowed = instance.borrow();
+                        let is_exc = borrowed.class.borrow().builtin_exception_name.is_some()
+                            || is_exception_class(&borrowed.class);
+                        if !is_exc {
+                            (false, false)
+                        } else {
+                            let has_tb = borrowed
+                                .attrs
+                                .get_slot("__traceback__")
+                                .is_some_and(|tb| !tb.is_none());
+                            (true, has_tb)
+                        }
+                    };
+                    if !is_exc {
+                        return Err(pyrust_core::type_err!(
+                            "exceptions must derive from BaseException"
+                        ));
+                    }
+                    self.reraise_is_bare = false;
+                    self.cold.raise_context_attached = None;
+                    if has_tb {
+                        pyrust_core::reset_captured_error_frames();
+                        self.cold.reraised_with_traceback = Some(Rc::downgrade(instance));
+                    } else {
+                        self.cold.reraised_with_traceback = None;
+                    }
+                    FastRaiseOutcome::ReturnInput
+                } else {
+                    let (is_exc, has_tb) = {
+                        let mut borrowed = instance.borrow_mut();
+                        let is_exc = borrowed.class.borrow().builtin_exception_name.is_some()
+                            || is_exception_class(&borrowed.class);
+                        if !is_exc {
+                            (false, false)
+                        } else {
+                            if let Some(ctx) = self.handled_exc_stack.last() {
+                                let is_self = matches!(
+                                    ctx.kind(),
+                                    ValueKind::PyInstance(ctx_inst) if Rc::ptr_eq(instance, ctx_inst)
+                                );
+                                if !is_self && borrowed.attrs.get_slot("__context__").is_none() {
+                                    borrowed.attrs.insert_slot("__context__", ctx.clone());
+                                }
+                            }
+                            let has_tb = borrowed
+                                .attrs
+                                .get_slot("__traceback__")
+                                .is_some_and(|tb| !tb.is_none());
+                            (true, has_tb)
+                        }
+                    };
+                    if !is_exc {
+                        return Err(pyrust_core::type_err!(
+                            "exceptions must derive from BaseException"
+                        ));
+                    }
+                    self.reraise_is_bare = false;
+                    self.cold.raise_context_attached = Some((Rc::downgrade(instance), depth));
+                    pyrust_core::reset_captured_error_frames();
+                    self.cold.reraised_with_traceback = has_tb.then(|| Rc::downgrade(instance));
+                    FastRaiseOutcome::ReturnInput
+                }
+            }
+            _ => FastRaiseOutcome::Fallback,
+        };
+        match outcome {
+            FastRaiseOutcome::Ready(exception) => return Ok(exception),
+            FastRaiseOutcome::ReturnInput => return Ok(value),
+            FastRaiseOutcome::Fallback => {}
+        }
         let exception = self.coerce_to_exception(value)?;
         self.attach_raise_site_context(&exception);
         self.reraise_is_bare = false;
@@ -301,20 +445,30 @@ impl Interpreter {
         )
     }
 
-    /// Fast bare construction of an unmodified plain base-layout built-in
-    /// exception class (`raise ValueError`, `raise KeyError`, ...), skipping
-    /// `classify_exception_class` and its TLS class-epoch check (#4150).
+    /// Fast bare construction of an unmodified plain base-layout or
+    /// `StopIteration` built-in exception class (`raise ValueError`,
+    /// `raise StopIteration`, `raise KeyError`, ...), skipping
+    /// `classify_exception_class` and its TLS class-epoch check (#4150, #4217).
     #[inline]
     pub(crate) fn try_construct_fast_builtin_base_exception(
         &mut self,
         class: &Rc<RefCell<PyClass>>,
     ) -> Option<Value> {
-        let needs_finalizer_check = {
+        #[derive(Clone, Copy)]
+        enum FastBuiltinExcLayout {
+            Base,
+            StopIteration,
+        }
+        let (layout, needs_finalizer_check) = {
             let borrowed = class.borrow();
-            if !borrowed
-                .builtin_exception_name
-                .is_some_and(crate::interpreter::is_builtin_base_layout_exception_name)
-                || borrowed.mutation_version.get() != 0
+            let layout = match borrowed.builtin_exception_name {
+                Some("StopIteration") => FastBuiltinExcLayout::StopIteration,
+                Some(name) if crate::interpreter::is_builtin_base_layout_exception_name(name) => {
+                    FastBuiltinExcLayout::Base
+                }
+                _ => return None,
+            };
+            if borrowed.mutation_version.get() != 0
                 || borrowed.metatype.is_some()
                 || !borrowed.extra_bases.is_empty()
                 || borrowed.base.as_ref().is_some_and(|parent| {
@@ -323,14 +477,24 @@ impl Interpreter {
             {
                 return None;
             }
-            self.vm_hooks_flags & crate::interpreter::execution::VM_HOOK_FINALIZER_ARMED != 0
-                && !crate::interpreter::class_cached_no_finalizer(&borrowed)
+            let needs_fin =
+                self.vm_hooks_flags & crate::interpreter::execution::VM_HOOK_FINALIZER_ARMED != 0
+                    && !crate::interpreter::class_cached_no_finalizer(&borrowed);
+            (layout, needs_fin)
         };
         if needs_finalizer_check {
             self.note_possible_finalizable_instance(class);
         }
-        let (exception, pending) =
-            instantiate_base_layout_exception_returning_pending(Rc::clone(class), &[]);
+        let (exception, pending) = match layout {
+            FastBuiltinExcLayout::Base => {
+                Value::py_instance_exc_base_pooled(Rc::clone(class), Value::empty_tuple(), 2)
+            }
+            FastBuiltinExcLayout::StopIteration => Value::py_instance_exc_stop_iter_pooled(
+                Rc::clone(class),
+                Value::empty_tuple(),
+                Value::none(),
+            ),
+        };
         if pending {
             self.arm_gc_hook();
         }
@@ -513,12 +677,14 @@ impl Interpreter {
     /// exception at the same handled-exception depth would repeat the very
     /// attach done here, which is idempotent.
     fn attach_raise_site_context(&mut self, exc: &Value) {
-        self.attach_implicit_context(exc);
         let depth = self.handled_exc_stack.len();
+        if depth == 0 {
+            self.cold.raise_context_attached = None;
+            return;
+        }
+        self.attach_implicit_context(exc);
         self.cold.raise_context_attached = match exc.kind() {
-            // An empty stack attaches nothing; the catch site's own check of
-            // the stack is as cheap as the note.
-            ValueKind::PyInstance(instance) if depth != 0 => Some((Rc::downgrade(instance), depth)),
+            ValueKind::PyInstance(instance) => Some((Rc::downgrade(instance), depth)),
             _ => None,
         };
     }

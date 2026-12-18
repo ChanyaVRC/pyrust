@@ -648,6 +648,41 @@ impl Interpreter {
         source: Value,
         instance: Rc<RefCell<PyInstance>>,
     ) -> Result<IterState> {
+        // Fast path for self-returning custom iterators (`def __iter__(self):
+        // return self`, e.g. `ShortIter`) when no frame-level hook is active
+        // and we are strictly below the recursion limit (#4217): skips the
+        // native `call_user_function_expanded` VM frame, throwaway receiver
+        // `OpaqueSlot`, and redundant `validate_iterator_result` MRO lookup.
+        if self.vm_hooks_flags & crate::interpreter::execution::VM_HOOK_FRAME_EVENTS == 0
+            && unsafe { &*super::call_depth_cell() }.get() < super::max_call_depth(self)
+        {
+            let inst = instance.borrow();
+            let has_native_state = inst.attrs.native_state_inline_ops().is_some()
+                || inst.attrs.native_state().is_some();
+            let fast_ok = {
+                let cls = inst.class.borrow();
+                if let Some(iter_val) = cls.attrs.get("__iter__") {
+                    is_plain_identity_iter_fn(iter_val)
+                        && (cls.attrs.contains_key("__next__") || {
+                            drop(cls);
+                            lookup_class_attr(&inst.class, "__next__").is_some()
+                        })
+                } else {
+                    drop(cls);
+                    lookup_class_attr(&inst.class, "__iter__")
+                        .is_some_and(|v| is_plain_identity_iter_fn(&v))
+                        && lookup_class_attr(&inst.class, "__next__").is_some()
+                }
+            };
+            if fast_ok {
+                drop(inst);
+                return Ok(if has_native_state {
+                    classify_generator_loop_cursor(source)
+                } else {
+                    IterState::UserDefined(source)
+                });
+            }
+        }
         let class = Rc::clone(&instance.borrow().class);
         let iter_method = effective_user_iter(&class, &instance);
         let lookup_failed_backing = match resolve_instance_iter_slot(self, &instance, iter_method)?
@@ -835,6 +870,36 @@ impl Interpreter {
             ordered_watch,
         }))
     }
+}
+
+/// `true` when `val` is a plain regular Python function (`def __iter__(self):
+/// return self`) with exact arity 1, no defaults/closures/varargs/kwonly/code
+/// rebinding, and compiled bytecode literally `[Insn::Return(0)]` (#4217).
+#[inline]
+fn is_plain_identity_iter_fn(val: &Value) -> bool {
+    let ValueKind::UserFunction(func) = val.kind() else {
+        return false;
+    };
+    if func.kind != pyrust_core::UserFunctionKind::Regular
+        || func.trampoline_arity.get() != 1
+        || func.code_rebound.get()
+        || func.iterable_coroutine.get()
+        || !func.closure_cells.is_empty()
+        || func.params.has_default_at(0)
+        || func.defaults_override.borrow().is_some()
+        || func.param_binds.as_slice() != [pyrust_core::ParamBind::Reg(0)]
+    {
+        return false;
+    }
+    let Some(code_any) = func.precompiled_code.as_deref() else {
+        return false;
+    };
+    let Some(code) = code_any.downcast_ref::<crate::bytecode::FnCode>() else {
+        return false;
+    };
+    !code.is_generator
+        && !code.is_coroutine
+        && matches!(code.insns.as_slice(), [crate::bytecode::Insn::Return(0)])
 }
 
 /// Classify a `ValueKind::Generator` iterator for `ForIter` loop specialization
@@ -1610,5 +1675,80 @@ mod native_step_tests {
         // Restoring the native method re-admits the lane on revalidation.
         assert_eq!(step_int(&mut cursor), Some(3));
         assert_eq!(step_int(&mut cursor), None);
+    }
+
+    #[test]
+    fn short_iter_identity_dunder_iter_fast_path_and_guards() {
+        let mut interp = Interpreter::default();
+        let globals = Value::dict(PyDict::default());
+        run(
+            &mut interp,
+            &globals,
+            concat!(
+                "class ShortIter:\n",
+                "    def __init__(self, n):\n",
+                "        self.i = 0\n",
+                "        self.n = n\n",
+                "    def __iter__(self):\n",
+                "        return self\n",
+                "    def __next__(self):\n",
+                "        if self.i >= self.n:\n",
+                "            raise StopIteration\n",
+                "        v = self.i\n",
+                "        self.i += 1\n",
+                "        return v\n",
+                "class NonIter:\n",
+                "    def __iter__(self):\n",
+                "        return self\n",
+                "class CustomIter:\n",
+                "    def __iter__(self):\n",
+                "        return iter([1, 2])\n",
+                "    def __next__(self):\n",
+                "        raise StopIteration\n",
+                "s = ShortIter(2)\n",
+                "ni = NonIter()\n",
+                "ci = CustomIter()\n",
+            ),
+        );
+        let short_cls = global(&globals, "ShortIter");
+        let iter_fn = match short_cls.kind() {
+            pyrust_core::ValueKind::PyClass(cls) => cls
+                .borrow()
+                .attrs
+                .get("__iter__")
+                .cloned()
+                .expect("ShortIter.__iter__"),
+            _ => panic!("ShortIter must be a class"),
+        };
+        assert!(super::is_plain_identity_iter_fn(&iter_fn));
+
+        let custom_cls = global(&globals, "CustomIter");
+        let custom_iter_fn = match custom_cls.kind() {
+            pyrust_core::ValueKind::PyClass(cls) => cls
+                .borrow()
+                .attrs
+                .get("__iter__")
+                .cloned()
+                .expect("CustomIter.__iter__"),
+            _ => panic!("CustomIter must be a class"),
+        };
+        assert!(!super::is_plain_identity_iter_fn(&custom_iter_fn));
+
+        // Fast path produces IterState::UserDefined directly for ShortIter.
+        assert!(matches!(
+            interp
+                .make_loop_iter_state(global(&globals, "s"))
+                .expect("ShortIter loop state"),
+            IterState::UserDefined(_)
+        ));
+        // Missing __next__ must NOT take fast path and must raise TypeError.
+        assert!(interp.make_loop_iter_state(global(&globals, "ni")).is_err());
+        // Custom __iter__ returning list_iterator must still execute and classify.
+        assert!(matches!(
+            interp
+                .make_loop_iter_state(global(&globals, "ci"))
+                .expect("CustomIter loop state"),
+            IterState::NativeElementFrame(_)
+        ));
     }
 }
