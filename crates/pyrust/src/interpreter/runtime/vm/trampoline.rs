@@ -3223,7 +3223,7 @@ impl Interpreter {
         } else {
             Value::unset()
         };
-        match self.vm_try_enter_gen_drive(
+        match self.vm_try_enter_gen_drive_impl(
             state_rc,
             None,
             call_default,
@@ -3265,7 +3265,7 @@ impl Interpreter {
             }
             _ => return Ok(false),
         };
-        match self.vm_try_enter_gen_drive(
+        match self.vm_try_enter_gen_drive_impl(
             state_rc,
             Some(sent),
             Value::unset(),
@@ -3317,33 +3317,64 @@ impl Interpreter {
         }
     }
 
-    /// Cold helper for [`Self::vm_gen_drive_yield`] when `fast_resumable == 0`
-    /// (first yield from `pc == 0`, materialized `gi_frame`, or `YieldFrom`):
-    /// updates `fast_resumable` and syncs any materialized `frame_cache` out of
-    /// line so `run_bytecode_inner_impl`'s `Insn::Yield` arm stays compact.
+    /// Cold helper for [`Self::vm_gen_drive_yield`] when `fast_resumable != 2`
+    /// (first yield from `pc == 0`, materialized `gi_frame`, or a `YieldFrom`-
+    /// bearing generator with `fast_resumable == 1`): updates `fast_resumable`
+    /// (`2` when `code.insns` has zero `YieldFrom` instructions, `1` when
+    /// `YieldFrom` exists elsewhere in `code`, `0` when suspending at
+    /// `YieldFrom` or with materialized `frame_cache`) and syncs any
+    /// materialized `frame_cache` out of line so `run_bytecode_inner_impl`'s
+    /// `Insn::Yield` arm stays compact.
     #[cold]
     #[inline(never)]
     fn vm_gen_drive_yield_sync_cold(&mut self, len: usize, resume_pc: usize) {
-        let has_fc = {
-            // SAFETY: `len` is the initialized top element of `gen_drive_stack`.
-            let top = unsafe { &mut *self.gen_drive_stack.as_mut_ptr().add(len) };
-            let has_fc = top
-                .gframe
-                .cold
-                .get_mut()
-                .as_ref()
-                .is_some_and(|c| c.frame_cache.is_some());
-            if !has_fc
-                && resume_pc != 0
-                && !matches!(
-                    top.gframe.code.insns.get(resume_pc),
-                    Some(crate::bytecode::Insn::YieldFrom { .. })
-                )
+        let has_fc =
             {
-                top.gframe.fast_resumable.set(1);
-            }
-            has_fc
-        };
+                // SAFETY: `len` is the initialized top element of `gen_drive_stack`.
+                let top = unsafe { &mut *self.gen_drive_stack.as_mut_ptr().add(len) };
+                if top.gframe.fast_resumable.get() == 1 {
+                    debug_assert!(
+                        !top.gframe
+                            .cold
+                            .get_mut()
+                            .as_ref()
+                            .is_some_and(|c| c.frame_cache.is_some()),
+                        "fast_resumable must be cleared whenever frame_cache is materialized"
+                    );
+                    if resume_pc == 0
+                        || matches!(
+                            top.gframe.code.insns.get(resume_pc),
+                            Some(crate::bytecode::Insn::YieldFrom { .. })
+                        )
+                    {
+                        top.gframe.fast_resumable.set(0);
+                    }
+                    false
+                } else {
+                    let has_fc = top
+                        .gframe
+                        .cold
+                        .get_mut()
+                        .as_ref()
+                        .is_some_and(|c| c.frame_cache.is_some());
+                    if !has_fc
+                        && resume_pc != 0
+                        && !matches!(
+                            top.gframe.code.insns.get(resume_pc),
+                            Some(crate::bytecode::Insn::YieldFrom { .. })
+                        )
+                    {
+                        let has_yield_from =
+                            top.gframe.code.insns.iter().any(|insn| {
+                                matches!(insn, crate::bytecode::Insn::YieldFrom { .. })
+                            });
+                        top.gframe
+                            .fast_resumable
+                            .set(if has_yield_from { 1 } else { 2 });
+                    }
+                    has_fc
+                }
+            };
         if has_fc {
             self.sync_top_generator_frame_cache_if_present();
         }
@@ -3351,9 +3382,10 @@ impl Interpreter {
 
     /// Driven generator suspended (`Yield` / `YieldFrom`, #2253 / #2338 / #4133):
     /// read fields directly from the top `GenDriveFrame` slot (no full-struct
-    /// pop copy), skip `cold` entirely when `fast_resumable` is still 1, swap
-    /// `iters` in place only when `num_iters != 0`, and deliver `yielded` to
-    /// the consumer's destination register.
+    /// pop copy), skip `cold` and `code.insns.get(resume_pc)` entirely when
+    /// `fast_resumable == 2` (`YieldFrom`-free generator with no materialized
+    /// `gi_frame`), swap `iters` in place only when `num_iters != 0`, and
+    /// deliver `yielded` to the consumer's destination register.
     #[inline(always)]
     fn vm_gen_drive_yield(
         &mut self,
@@ -3368,16 +3400,18 @@ impl Interpreter {
             .len()
             .checked_sub(1)
             .expect("vm_gen_drive_yield on an empty gen_drive_stack");
-        // Persist resume metadata and update `fast_resumable` (#4167). When
-        // `fast_resumable` is still 1 (no `gi_frame`/`sys._getframe()`
-        // materialized `frame_cache` during this step), skip touching `cold`.
+        // Persist resume metadata and check `fast_resumable == 2` (#4167, #4232).
+        // `2` proves no `frame_cache` was materialized during this step AND
+        // `code.insns` contains zero `YieldFrom` instructions, skipping both
+        // `cold` and `code.insns.get(resume_pc)` on the hot yield path.
         let need_cold_sync = {
             // SAFETY: `len` is the initialized top element of `gen_drive_stack`.
             let top = unsafe { &mut *self.gen_drive_stack.as_mut_ptr().add(len) };
             top.gframe.pc = resume_pc;
             top.gframe.yield_dst = yield_dst;
             top.gframe.suspended_pc = suspended_pc;
-            if top.gframe.fast_resumable.get() != 0 {
+            if top.gframe.fast_resumable.get() == 2 {
+                debug_assert!(resume_pc != 0);
                 debug_assert!(
                     !top.gframe
                         .cold
@@ -3386,14 +3420,14 @@ impl Interpreter {
                         .is_some_and(|c| c.frame_cache.is_some()),
                     "fast_resumable must be cleared whenever frame_cache is materialized"
                 );
-                if resume_pc == 0
-                    || matches!(
-                        top.gframe.code.insns.get(resume_pc),
-                        Some(crate::bytecode::Insn::YieldFrom { .. })
-                    )
-                {
-                    top.gframe.fast_resumable.set(0);
-                }
+                debug_assert!(
+                    !top.gframe
+                        .code
+                        .insns
+                        .iter()
+                        .any(|insn| matches!(insn, crate::bytecode::Insn::YieldFrom { .. })),
+                    "fast_resumable == 2 requires zero YieldFrom instructions"
+                );
                 false
             } else {
                 true
@@ -3427,10 +3461,8 @@ impl Interpreter {
             // `exit_pc` and `tramp_floor` are `Copy` and unused on yield.
             if gframe.code.num_iters != 0 {
                 std::mem::swap(st.iters, &mut gframe.iters);
-                if parked_iter_cache != NO_PARKED_ITER_CACHE {
-                    Self::vm_gen_drive_unpark_iter_cache(parked_iter_cache, st.iter_next_cache);
-                } else if !st.iter_next_cache.is_empty() {
-                    st.iter_next_cache.clear();
+                if parked_iter_cache != NO_PARKED_ITER_CACHE || !st.iter_next_cache.is_empty() {
+                    Self::vm_gen_drive_restore_iter_cache(parked_iter_cache, st.iter_next_cache);
                 }
             }
             (
@@ -3447,7 +3479,25 @@ impl Interpreter {
             self.env = saved_env;
         }
         let boxed: Box<dyn std::any::Any> = gframe;
-        *state_rc.borrow_mut() = boxed;
+        let prev = {
+            let mut slot = state_rc.borrow_mut();
+            std::mem::replace(&mut *slot, boxed)
+        };
+        debug_assert!(prev.is::<GenDriving>());
+        // SAFETY: `vm_try_enter_gen_drive_impl` placed ZST `Box<GenDriving>`
+        // (zero allocation, no `Drop`) into `state_rc`. Checking its dangling
+        // ZST data pointer lets us forget it without an indirect `<dyn Any>`
+        // `drop_in_place` vtable call + dealloc check on every yield.
+        if std::ptr::eq(
+            (&*prev as *const dyn std::any::Any).cast::<()>(),
+            std::ptr::NonNull::<GenDriving>::dangling()
+                .as_ptr()
+                .cast::<()>(),
+        ) {
+            std::mem::forget(prev);
+        } else {
+            drop(prev);
+        }
         unsafe { depth_guard.leave_with(st.call_depth_cell) };
         drop(call_default);
         st.regs[dst_reg] = yielded;

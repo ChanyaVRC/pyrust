@@ -59,8 +59,29 @@ impl Interpreter {
         obj: crate::bytecode::Reg,
         idx: crate::bytecode::Reg,
     ) -> Result<Value> {
-        if let Some(raw_i) = regs[idx as usize].as_int()
-            && let Some(ov) = regs[obj as usize].as_some()
+        let obj_ref = &regs[obj as usize];
+        let idx_ref = &regs[idx as usize];
+        // Exact built-in `dict` (strictly not `dict` subclasses, which are
+        // `PyInstance` and may define `__missing__` or override `__getitem__`):
+        // probe pure hashable keys directly in place without cloning `obj`/`idx`
+        // or falling through to `eval_index`, preserving exact `TypeError` for
+        // unhashable keys and exact `KeyError(key)` formatting (#4232).
+        if obj_ref.is_dict() && !idx_ref.is_unset() {
+            if let Some(hit) =
+                crate::interpreter::exact_dict_pure_key_probe(obj_ref, idx_ref, |v| v.cloned())
+            {
+                return hit.ok_or_else(|| PyError::key_error(idx_ref.clone()));
+            }
+            let idx_val = idx_ref.clone();
+            let dict_val = obj_ref.clone();
+            return self
+                .dict_lookup_value(&dict_val, &idx_val)?
+                .map(|(_, v)| v)
+                .ok_or_else(|| PyError::key_error(idx_val));
+        }
+
+        if let Some(raw_i) = idx_ref.as_int()
+            && let Some(ov) = obj_ref.as_some()
         {
             match ov.kind() {
                 ValueKind::List(items) => {
@@ -107,11 +128,6 @@ impl Interpreter {
             let obj_val = vm_read(regs, obj, num_locals)?;
             return self.eval_slice(&obj_val, lo, hi, st);
         }
-        enum FastResult {
-            Value(Value),
-            DictLookup(Value),
-            Miss,
-        }
         let fast = if let Some(ov) = regs[obj as usize].as_some() {
             match ov.kind() {
                 ValueKind::List(items) => {
@@ -119,10 +135,10 @@ impl Interpreter {
                         idx_val.kind(),
                         ValueKind::Int(_) | ValueKind::Bool(_) | ValueKind::BigInt(_)
                     ) {
-                        FastResult::Miss
+                        None
                     } else {
                         let i = normalize_index(&idx_val, items.len(), "list")?;
-                        FastResult::Value(items[i].clone())
+                        Some(items[i].clone())
                     }
                 }
                 ValueKind::Tuple(items) => {
@@ -130,44 +146,37 @@ impl Interpreter {
                         idx_val.kind(),
                         ValueKind::Int(_) | ValueKind::Bool(_) | ValueKind::BigInt(_)
                     ) {
-                        FastResult::Miss
+                        None
                     } else {
                         let i = normalize_index(&idx_val, items.len(), "tuple")?;
-                        FastResult::Value(items[i].clone())
+                        Some(items[i].clone())
                     }
                 }
-                ValueKind::Dict(_) => FastResult::DictLookup(ov.clone()),
-                _ => FastResult::Miss,
+                _ => None,
             }
         } else {
-            FastResult::Miss
+            None
         };
-        match fast {
-            FastResult::Value(r) => Ok(r),
-            FastResult::DictLookup(dict_val) => self
-                .dict_lookup_value(&dict_val, &idx_val)?
-                .map(|(_, v)| v)
-                .ok_or_else(|| PyError::key_error(idx_val.clone())),
-            FastResult::Miss => {
-                let obj_val = vm_read(regs, obj, num_locals)?;
-                // bytearray honors __index__ on a non-int subscript like bytes
-                // (#1908).  Resolve only for a PyInstance index — this check is
-                // reached only after the int/list/tuple fast paths miss, so the
-                // hot `ba[i]` path never runs it.
-                if matches!(idx_val.kind(), ValueKind::PyInstance(_))
-                    && matches!(
-                        obj_val.kind(),
-                        ValueKind::BuiltinObject { ops, .. }
-                            if ops.canonical_class_tag()
-                                == Some(pyrust_core::CanonicalClassTag::Bytearray)
-                    )
-                {
-                    let resolved = self.call_index_protocol(&idx_val, "bytearray")?;
-                    return self.eval_index(&obj_val, resolved);
-                }
-                self.eval_index(&obj_val, idx_val)
-            }
+        if let Some(r) = fast {
+            return Ok(r);
         }
+        let obj_val = vm_read(regs, obj, num_locals)?;
+        // bytearray honors __index__ on a non-int subscript like bytes
+        // (#1908).  Resolve only for a PyInstance index — this check is
+        // reached only after the int/list/tuple fast paths miss, so the
+        // hot `ba[i]` path never runs it.
+        if matches!(idx_val.kind(), ValueKind::PyInstance(_))
+            && matches!(
+                obj_val.kind(),
+                ValueKind::BuiltinObject { ops, .. }
+                    if ops.canonical_class_tag()
+                        == Some(pyrust_core::CanonicalClassTag::Bytearray)
+            )
+        {
+            let resolved = self.call_index_protocol(&idx_val, "bytearray")?;
+            return self.eval_index(&obj_val, resolved);
+        }
+        self.eval_index(&obj_val, idx_val)
     }
 
     /// Execute an rvalue slice read `obj[lo:hi:step]` (the `GetSlice` opcode,

@@ -55,6 +55,26 @@ impl Interpreter {
         exc_saved_active_frame_base: usize,
     ) -> Result<ColdInsnOutcome> {
         use crate::bytecode::Insn;
+        // Fast lane for PEP 3110 `except E as e:` cleanup (`DeleteLocal(..., false)`)
+        // in a hook-free function frame (#4232): skip `exec_cold_control_insn`,
+        // `exec_cold_match_insn`, `code.names` lookup, and `delete_local_binding`.
+        if let Insn::DeleteLocal(reg, name_idx, raise_if_missing) = insn {
+            if !*raise_if_missing
+                && self.vm_hooks_flags & VM_DELETE_LINE_HOOK_MASK == 0
+                && self
+                    .vm_frame_views
+                    .last()
+                    .is_some_and(|view| view.kind() == crate::interpreter::FrameKind::Function)
+            {
+                regs[*reg as usize] = Value::unset();
+                return Ok(ColdInsnOutcome::Continue);
+            }
+            if self.vm_hooks_flags & VM_DELETE_LINE_HOOK_MASK != 0 {
+                vm_mark_deleting_line(code, pc);
+            }
+            self.delete_local_binding(code, regs, *reg, *name_idx, *raise_if_missing)?;
+            return Ok(ColdInsnOutcome::Continue);
+        }
         if let Some(outcome) = self.exec_cold_control_insn(
             insn,
             code,
@@ -103,12 +123,7 @@ impl Interpreter {
             }
             Insn::PushTypeParamEnv => self.push_type_parameter_scope(),
             Insn::PopTypeParamEnv => self.pop_type_parameter_scope(),
-            Insn::DeleteLocal(reg, name_idx, raise_if_missing) => {
-                if self.vm_hooks_flags & VM_DELETE_LINE_HOOK_MASK != 0 {
-                    vm_mark_deleting_line(code, pc);
-                }
-                self.delete_local_binding(code, regs, *reg, *name_idx, *raise_if_missing)?;
-            }
+            Insn::DeleteLocal(..) => unreachable!("DeleteLocal handled on early fast lane"),
             Insn::SyncModuleGlobal(reg, name_idx) => {
                 self.sync_module_global_binding(code, regs, *reg, *name_idx)?;
             }

@@ -388,6 +388,7 @@ impl Interpreter {
     /// Dispatch exception-handling, awaitable, and `yield from` cold opcodes.
     /// Returns `Ok(None)` when `insn` belongs to another cold opcode group.
     #[allow(clippy::too_many_arguments)]
+    #[inline(always)]
     fn exec_cold_control_insn(
         &mut self,
         insn: &crate::bytecode::Insn,
@@ -402,8 +403,12 @@ impl Interpreter {
         use crate::bytecode::Insn;
         match insn {
             Insn::LoadExc(dst) => {
-                regs[*dst as usize] = self.exec_load_exc()?;
-                Ok(Some(ColdInsnOutcome::Continue))
+                if let Some(exc) = self.active_exception.as_ref() {
+                    regs[*dst as usize] = exc.clone();
+                    Ok(Some(ColdInsnOutcome::Continue))
+                } else {
+                    Err(Self::no_active_exception_err())
+                }
             }
             Insn::LoadExcTraceback(dst, exc) => {
                 regs[*dst as usize] = self.exec_load_exc_traceback(regs, *exc, num_locals)?;
@@ -512,10 +517,10 @@ impl Interpreter {
         }
     }
 
-    fn exec_load_exc(&self) -> Result<Value> {
-        self.active_exception
-            .clone()
-            .ok_or_else(|| PyError::runtime("no active exception".to_string()))
+    #[cold]
+    #[inline(never)]
+    fn no_active_exception_err() -> PyError {
+        PyError::runtime("no active exception".to_string())
     }
 
     fn exec_load_exc_traceback(
@@ -528,6 +533,7 @@ impl Interpreter {
         Ok(self.exception_traceback_value(&exc_val))
     }
 
+    #[inline]
     fn exec_match_except(
         &mut self,
         regs: &RegSlice,
@@ -587,8 +593,21 @@ impl Interpreter {
     /// Normal exit from an `except` handler body: pops this handler's context
     /// entry, restores the prior `active_exception`, and clears the captured
     /// error-frame snapshot.
+    #[inline(always)]
     fn exec_end_except(&mut self, exc_ctx_frame_base: usize, exc_saved_active_frame_base: usize) {
-        if !self.vm_pop_exc_state(exc_ctx_frame_base, exc_saved_active_frame_base) {
+        if self.handled_exc_stack.len() > exc_ctx_frame_base {
+            self.handled_exc_stack.pop();
+        }
+        if self.exc_saved_active.len() > exc_saved_active_frame_base
+            && let Some(state) = self.exc_saved_active.pop()
+        {
+            self.active_exception = state.prev_active;
+            if state.parked_catch_frames {
+                // The handler is done with its exception: release any unwound
+                // frames parked in this frame's reusable placeholder (#3828).
+                self.release_parked_catch_frames();
+            }
+        } else {
             self.active_exception = None;
         }
         pyrust_core::reset_captured_error_frames();
@@ -976,13 +995,17 @@ impl Interpreter {
     ) -> UnwindOutcome {
         let raise_pc = (*st.pc).wrapping_sub(1);
         if self.vm_hooks_flags & (VM_HOOK_TRACE | VM_HOOK_MONITOR) == 0 {
-            let has_local_handler = if code.exc_table.is_empty() {
-                !st.exc_handlers.is_empty()
+            let table_handler = if code.exc_table.is_empty() {
+                None
             } else {
                 code.exc_table
                     .get(raise_pc)
-                    .is_some_and(|&t| t != crate::bytecode::EXC_NO_HANDLER)
+                    .copied()
+                    .filter(|&t| t != crate::bytecode::EXC_NO_HANDLER)
+                    .map(|t| t as usize)
             };
+            let has_local_handler = table_handler.is_some()
+                || (code.exc_table.is_empty() && !st.exc_handlers.is_empty());
             if !has_local_handler {
                 // A `for` loop's trampolined `__next__` raised `StopIteration`
                 // (#3682, #3828): the error is immediately discarded, so skip
@@ -1027,6 +1050,52 @@ impl Interpreter {
                 // Hook-free local catch: defer `line_at`, `col_at`, and TLS
                 // `CURRENT_VM_COL_SPAN` into the parked placeholder until
                 // `e.__traceback__` is actually materialized (#4150).
+                let catch_loc = crate::interpreter::introspection::CatchLocation::LazyPc {
+                    code,
+                    pc: raise_pc as u32,
+                };
+                if let Some(h) = table_handler {
+                    if matches!(err.kind(), pyrust_core::PyErrorKind::KeyError(_)) {
+                        let pyrust_core::PyErrorKind::KeyError(key) = err.into_kind() else {
+                            unreachable!()
+                        };
+                        let h = self.handle_vm_key_error_inframe(
+                            key,
+                            h,
+                            &code.exc_table,
+                            st.exc_ctx_frame_base,
+                            st.exc_saved_active_frame_base,
+                            catch_loc,
+                        );
+                        self.vm_resume_frame_base_env(frame_base_env);
+                        return UnwindOutcome::Resume(h);
+                    }
+                    return match self.handle_vm_error_known_table_handler(
+                        err,
+                        h,
+                        st.exc_ctx_frame_base,
+                        st.exc_saved_active_frame_base,
+                        &code.exc_table,
+                        catch_loc,
+                        false,
+                    ) {
+                        Ok(h) => {
+                            self.vm_resume_frame_base_env(frame_base_env);
+                            UnwindOutcome::Resume(h)
+                        }
+                        Err(escaped) => {
+                            let col_span = code.col_at(raise_pc);
+                            let raise_line = code.line_at(raise_pc);
+                            match self.vm_unwind_error_at(escaped, st, raise_line, col_span) {
+                                UnwindOutcome::Resume(h) => {
+                                    self.vm_resume_frame_base_env(frame_base_env);
+                                    UnwindOutcome::Resume(h)
+                                }
+                                escape => escape,
+                            }
+                        }
+                    };
+                }
                 return match self.handle_vm_error(
                     err,
                     st.exc_handlers,
@@ -1034,10 +1103,7 @@ impl Interpreter {
                     st.exc_saved_active_frame_base,
                     &code.exc_table,
                     raise_pc,
-                    crate::interpreter::introspection::CatchLocation::LazyPc {
-                        code,
-                        pc: raise_pc as u32,
-                    },
+                    catch_loc,
                 ) {
                     Ok(h) => {
                         self.vm_resume_frame_base_env(frame_base_env);
