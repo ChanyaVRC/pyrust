@@ -100,7 +100,12 @@ impl Interpreter {
     /// straight from the caller's positional register window (issue #3918),
     /// validating unset registers, preserving U14d GC tracking, and arming the
     /// U14e GC hook when the allocation makes an automatic collection due.
-    #[inline(never)]
+    ///
+    /// Kept `#[inline]` so the hot 0-arg and 1-arg paths (`ValueError()`,
+    /// `StopIteration()`, `ValueError(x)`, `MyErr(x)`) inline directly into
+    /// `call_positional_cached` without a second out-of-line call (#4217),
+    /// while multi-arg and unset-register error paths stay out of line.
+    #[inline]
     pub(crate) fn construct_planned_exception_from_regs(
         &mut self,
         registers: &RegSlice,
@@ -110,8 +115,8 @@ impl Interpreter {
         class: &Rc<RefCell<PyClass>>,
         plan: &PlainClassPlan,
     ) -> Result<Value> {
-        let (exception, pending) = if argument_count == 0 {
-            match &plan.shape {
+        let (exception, pending) = match argument_count {
+            0 => match &plan.shape {
                 PlainClassShape::BaseLayoutException => {
                     Value::py_instance_exc_base_pooled(Rc::clone(class), Value::empty_tuple(), 2)
                 }
@@ -127,33 +132,97 @@ impl Interpreter {
                 | PlainClassShape::NativeNew { .. } => {
                     unreachable!("construct_planned_exception_from_regs requires an exception plan")
                 }
-            }
-        } else {
-            let argument_base = (function_register + 1) as usize;
-            let argument_end = argument_base + argument_count as usize;
-            let args = &(**registers)[argument_base..argument_end];
-            if args.iter().any(Value::is_unset) {
-                for offset in 0..crate::bytecode::Reg::from(argument_count) {
-                    let register = function_register + 1 + offset;
-                    if registers[register as usize].is_unset() {
-                        vm_read(registers, register, number_of_locals)?;
+            },
+            1 => {
+                let arg_reg = function_register + 1;
+                let arg = &registers[arg_reg as usize];
+                if arg.is_unset() {
+                    return Self::report_unset_exception_arg(registers, arg_reg, number_of_locals);
+                }
+                let args_tuple = Value::tuple_from_slice(std::slice::from_ref(arg));
+                match &plan.shape {
+                    PlainClassShape::BaseLayoutException => {
+                        Value::py_instance_exc_base_pooled(Rc::clone(class), args_tuple, 2)
+                    }
+                    PlainClassShape::StopIterationLayout => {
+                        Value::py_instance_exc_stop_iter_pooled(
+                            Rc::clone(class),
+                            args_tuple,
+                            arg.clone(),
+                        )
+                    }
+                    PlainClassShape::AllocationOnly
+                    | PlainClassShape::PythonInit { .. }
+                    | PlainClassShape::NativeInit { .. }
+                    | PlainClassShape::NativeInitFast { .. }
+                    | PlainClassShape::NativeNew { .. } => {
+                        unreachable!(
+                            "construct_planned_exception_from_regs requires an exception plan"
+                        )
                     }
                 }
             }
-            match &plan.shape {
-                PlainClassShape::BaseLayoutException => {
-                    instantiate_base_layout_exception_returning_pending(Rc::clone(class), args)
+            _ => {
+                return self.construct_planned_exception_multi_from_regs(
+                    registers,
+                    number_of_locals,
+                    function_register,
+                    argument_count,
+                    class,
+                    plan,
+                );
+            }
+        };
+        if pending {
+            self.arm_gc_hook();
+        }
+        Ok(exception)
+    }
+
+    #[cold]
+    #[inline(never)]
+    fn report_unset_exception_arg(
+        registers: &RegSlice,
+        register: crate::bytecode::Reg,
+        number_of_locals: crate::bytecode::Reg,
+    ) -> Result<Value> {
+        vm_read(registers, register, number_of_locals)
+    }
+
+    #[inline(never)]
+    fn construct_planned_exception_multi_from_regs(
+        &mut self,
+        registers: &RegSlice,
+        number_of_locals: crate::bytecode::Reg,
+        function_register: crate::bytecode::Reg,
+        argument_count: u8,
+        class: &Rc<RefCell<PyClass>>,
+        plan: &PlainClassPlan,
+    ) -> Result<Value> {
+        let argument_base = (function_register + 1) as usize;
+        let argument_end = argument_base + argument_count as usize;
+        let args = &(**registers)[argument_base..argument_end];
+        if args.iter().any(Value::is_unset) {
+            for offset in 0..crate::bytecode::Reg::from(argument_count) {
+                let register = function_register + 1 + offset;
+                if registers[register as usize].is_unset() {
+                    vm_read(registers, register, number_of_locals)?;
                 }
-                PlainClassShape::StopIterationLayout => {
-                    instantiate_stop_iteration_exception_returning_pending(Rc::clone(class), args)
-                }
-                PlainClassShape::AllocationOnly
-                | PlainClassShape::PythonInit { .. }
-                | PlainClassShape::NativeInit { .. }
-                | PlainClassShape::NativeInitFast { .. }
-                | PlainClassShape::NativeNew { .. } => {
-                    unreachable!("construct_planned_exception_from_regs requires an exception plan")
-                }
+            }
+        }
+        let (exception, pending) = match &plan.shape {
+            PlainClassShape::BaseLayoutException => {
+                instantiate_base_layout_exception_returning_pending(Rc::clone(class), args)
+            }
+            PlainClassShape::StopIterationLayout => {
+                instantiate_stop_iteration_exception_returning_pending(Rc::clone(class), args)
+            }
+            PlainClassShape::AllocationOnly
+            | PlainClassShape::PythonInit { .. }
+            | PlainClassShape::NativeInit { .. }
+            | PlainClassShape::NativeInitFast { .. }
+            | PlainClassShape::NativeNew { .. } => {
+                unreachable!("construct_planned_exception_from_regs requires an exception plan")
             }
         };
         if pending {

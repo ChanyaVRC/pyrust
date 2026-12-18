@@ -989,8 +989,38 @@ impl Interpreter {
                 {
                     return UnwindOutcome::Continue(self.vm_for_iter_next_exhausted(err, st));
                 }
-                let saved = self.tramp_stack.pop().unwrap();
-                if let Some(key) = saved.memo_key.as_deref() {
+                // Pop the top `TrampFrame` field by field (avoiding an 88 B
+                // stack move, mirroring `vm_tramp_return`, #4217).
+                let (
+                    depth_guard,
+                    saved_regs,
+                    saved_cells,
+                    saved_pc,
+                    saved_base,
+                    saved_code_ptr,
+                    saved_num_locals,
+                    saved_env,
+                    memo_key,
+                    parked_iter_slots,
+                ) = unsafe {
+                    use std::ptr::{addr_of, read};
+                    let new_len = self.tramp_stack.len() - 1;
+                    self.tramp_stack.set_len(new_len);
+                    let top = self.tramp_stack.as_ptr().add(new_len);
+                    (
+                        read(addr_of!((*top)._depth_guard)),
+                        read(addr_of!((*top).saved_regs)),
+                        read(addr_of!((*top).saved_cells)),
+                        read(addr_of!((*top).saved_pc)),
+                        read(addr_of!((*top).saved_base)),
+                        read(addr_of!((*top).saved_code_ptr)),
+                        read(addr_of!((*top).saved_num_locals)),
+                        read(addr_of!((*top).saved_env)),
+                        read(addr_of!((*top).memo_key)),
+                        read(addr_of!((*top).parked_iter_slots)),
+                    )
+                };
+                if let Some(key) = memo_key.as_deref() {
                     self.cancel_memoized_call(key);
                 }
                 // `*st.code_ptr` is already the popped callee's live `FnCode`,
@@ -998,65 +1028,95 @@ impl Interpreter {
                 // until `view` is dropped below (#3828).
                 let callee_code_ptr: *const crate::bytecode::FnCode = *st.code_ptr;
                 let callee_is_inlined_comp = unsafe { &*callee_code_ptr }.is_inlined_comp;
+                let tb_lineno = if line == 0 { None } else { Some(line) };
+                let view_index = self.vm_frame_views.len().checked_sub(1);
+                let has_frame_cache = view_index.is_some_and(|idx| {
+                    self.vm_frame_caches
+                        .as_deref()
+                        .and_then(|caches| caches.get(idx))
+                        .is_some_and(Option::is_some)
+                });
                 let (tb_locals, tb_frame, env_is_root) = if callee_is_inlined_comp {
                     (None, None, false)
-                } else if let Some(view_index) = self.vm_frame_views.len().checked_sub(1)
-                    && !self
-                        .vm_frame_caches
-                        .as_deref()
-                        .and_then(|caches| caches.get(view_index))
-                        .is_some_and(Option::is_some)
-                    && let Some(view) = self.vm_frame_views.get(view_index)
+                } else if !has_frame_cache
+                    && let Some(idx) = view_index
+                    && let Some(view) = self.vm_frame_views.get(idx)
                     && view.cells.is_empty()
                     && let Some(func) = view.function()
-                    && func.local_index.is_empty()
                     && func.env.borrow().parent.is_none()
                 {
-                    // Plain uncached callee with no cells, no named locals, and
-                    // a root defining env: `capture_unwinding_traceback_frame`
-                    // would return `(None, None)` and `FrameGlobals` can wrap
-                    // `func.env` without borrowing it a second time (#3828).
-                    (None, None, true)
+                    if func.local_index.is_empty() {
+                        // Plain uncached callee with no cells, no named locals,
+                        // and a root defining env (#3828).
+                        (None, None, true)
+                    } else {
+                        // Plain uncached callee with named locals (e.g.
+                        // `def raiser(x): raise ValueError(x)`): capture lazy
+                        // fast locals directly without the cold
+                        // `capture_unwinding_traceback_frame` hop and preserve
+                        // `env_is_root = true` (#4217).
+                        match crate::interpreter::capture_unwound_function_locals(view) {
+                            crate::interpreter::UnwoundLocalsCapture::Lazy(locals) => {
+                                (Some(locals), None, true)
+                            }
+                            crate::interpreter::UnwoundLocalsCapture::Empty => (None, None, true),
+                            crate::interpreter::UnwoundLocalsCapture::Snapshot => {
+                                let (locals, frame) =
+                                    self.capture_unwinding_traceback_frame(tb_lineno);
+                                (locals, frame, false)
+                            }
+                        }
+                    }
                 } else {
-                    let tb_lineno = if line == 0 { None } else { Some(line) };
                     let (locals, frame) = self.capture_unwinding_traceback_frame(tb_lineno);
                     (locals, frame, false)
                 };
-                let tb_lineno = if line == 0 { None } else { Some(line) };
-                let view = self.detach_vm_frame_view();
+                let view = if !has_frame_cache {
+                    let v = self.vm_frame_views.pop();
+                    debug_assert!(
+                        v.as_ref().is_none_or(|view| view.gen_frame().is_none()),
+                        "generator frame views must use the direct hot-path pop"
+                    );
+                    v
+                } else {
+                    self.detach_vm_frame_view()
+                };
                 // A loop-bearing callee ran on its own iterator slots (#3377):
                 // drop them and hand the caller's back, so the live slots
                 // always belong to the frame the unwind has reached (a
                 // gen-drive boundary below may resume in it). A loop-free
                 // constructor frame (#3567) parked nothing.
-                if saved.parked_iter_slots < SPECIAL_RETURN_NO_PARKED_ITER_SLOTS {
+                if parked_iter_slots < SPECIAL_RETURN_NO_PARKED_ITER_SLOTS {
                     self.vm_tramp_unpark_iter_slots(
-                        saved.parked_iter_slots,
+                        parked_iter_slots,
                         st.iters,
                         st.iter_next_cache,
                     );
                 }
                 Value::truncate_values(&mut self.tramp_arena, *st.tramp_active_base);
-                *st.tramp_active_base = saved.saved_base;
-                *st.cells = saved.saved_cells;
-                if let Some(saved_env) = saved.saved_env {
+                *st.tramp_active_base = saved_base;
+                *st.cells = saved_cells;
+                if let Some(saved_env) = saved_env {
                     self.env = saved_env;
                 }
                 // The rest of the caller's dispatch state, so that a handler
                 // covering its call instruction can resume right here (#3571).
-                *st.regs = saved.saved_regs;
-                *st.code_ptr = saved.saved_code_ptr;
-                *st.num_locals = saved.saved_num_locals;
-                *st.pc = saved.saved_pc;
-                let call_pc = saved.saved_pc.wrapping_sub(1);
+                *st.regs = saved_regs;
+                *st.code_ptr = saved_code_ptr;
+                *st.num_locals = saved_num_locals;
+                *st.pc = saved_pc;
+                let call_pc = saved_pc.wrapping_sub(1);
                 // Release the callee's recursion-depth slot before that handler
                 // materializes the exception, as a native return would have.
-                unsafe { saved._depth_guard.leave_with(st.call_depth_cell) };
-                self.finish_pop_vm_frame_view();
+                unsafe { depth_guard.leave_with(st.call_depth_cell) };
+                if self.vm_frame_caches.is_some() {
+                    self.finish_pop_vm_frame_view();
+                }
                 // PEP 709 (#2993): list/set/dict comprehensions are inlined
                 // into the enclosing frame — do not emit a
                 // `<listcomp>`/`<setcomp>`/`<dictcomp>` traceback frame and
                 // keep the inner PEP 657 caret anchor.
+                let mut recorded_frame = false;
                 if !callee_is_inlined_comp
                     && let Some(func) = view.as_ref().and_then(|v| v.function())
                 {
@@ -1081,29 +1141,41 @@ impl Interpreter {
                         locals: tb_locals,
                         frame: tb_frame,
                     });
+                    recorded_frame = true;
                 }
                 drop(view);
                 // A call made from inside a `try:` (#3571): the restored
                 // caller's handler catches the error at its call instruction.
-                // When `!callee_is_inlined_comp`, pass `LazyPc` so a catching
-                // caller skips eager `line_at`, `col_at`, and TLS col-span
-                // writes (#4150); resolve them only if the error keeps
-                // unwinding.
+                // When `!callee_is_inlined_comp`, resolve the exception-table
+                // handler once and pass `LazyPc` + `recorded_frame` so a
+                // catching caller skips eager `line_at`, `col_at`, redundant
+                // table lookups, and the empty-frames traceback probe (#4150,
+                // #4217).
                 // SAFETY: `code_ptr` was just restored to the caller's live
                 // `FnCode`.
                 let caller_code: &crate::bytecode::FnCode = unsafe { &**st.code_ptr };
-                if !callee_is_inlined_comp && vm_exc_table_covers(caller_code, call_pc) {
-                    match self.handle_vm_error(
+                let caller_table_handler = if caller_code.has_exc_handlers {
+                    caller_code
+                        .exc_table
+                        .get(call_pc)
+                        .copied()
+                        .filter(|&t| t != crate::bytecode::EXC_NO_HANDLER)
+                        .map(|t| t as usize)
+                } else {
+                    None
+                };
+                if !callee_is_inlined_comp && let Some(h) = caller_table_handler {
+                    match self.handle_vm_error_known_table_handler(
                         err,
-                        st.exc_handlers,
+                        h,
                         st.exc_ctx_frame_base,
                         st.exc_saved_active_frame_base,
                         &caller_code.exc_table,
-                        call_pc,
                         crate::interpreter::introspection::CatchLocation::LazyPc {
                             code: caller_code,
                             pc: call_pc as u32,
                         },
+                        recorded_frame,
                     ) {
                         Ok(h) => return UnwindOutcome::Resume(h),
                         Err(e2) => {
@@ -1124,18 +1196,18 @@ impl Interpreter {
                         innermost_col = caller_call_col;
                         line = caller_call_line;
                     }
-                    if vm_exc_table_covers(caller_code, call_pc) {
+                    if let Some(h) = caller_table_handler {
                         pyrust_core::set_current_vm_col_span(innermost_col);
-                        match self.handle_vm_error(
+                        match self.handle_vm_error_known_table_handler(
                             err,
-                            st.exc_handlers,
+                            h,
                             st.exc_ctx_frame_base,
                             st.exc_saved_active_frame_base,
                             &caller_code.exc_table,
-                            call_pc,
                             crate::interpreter::introspection::CatchLocation::Resolved {
                                 lineno: line,
                             },
+                            recorded_frame,
                         ) {
                             Ok(h) => return UnwindOutcome::Resume(h),
                             Err(e2) => err = e2,
@@ -1284,10 +1356,19 @@ impl Interpreter {
                 _ => return Err(self.escape_with_implicit_context(e)),
             }
         };
-        let exc_val = self.materialize_pyerror(e)?;
+        let exc_val = if matches!(e.kind(), pyrust_core::PyErrorKind::Raised(_)) {
+            let pyrust_core::PyErrorKind::Raised(value) = e.into_kind() else {
+                unreachable!()
+            };
+            value
+        } else {
+            self.materialize_pyerror(e)?
+        };
         // An explicit `raise` caught right here already attached the context
         // at this depth; an error raised natively gets it now.
-        self.attach_catch_site_context(&exc_val, raise_site_context);
+        if !self.handled_exc_stack.is_empty() {
+            self.attach_catch_site_context(&exc_val, raise_site_context);
+        }
         let is_bare_reraise = std::mem::take(&mut self.reraise_is_bare);
         // The captured unwind frames are reset just below, so the deferred
         // traceback built here takes them rather than cloning them (#3590).
@@ -1325,6 +1406,63 @@ impl Interpreter {
                 .copied()
                 .unwrap_or(crate::bytecode::EXC_NO_HANDLER)
         };
+        self.install_caught_exception_state(
+            exc_val,
+            h,
+            covering_handler,
+            exc_ctx_frame_base,
+            exc_saved_active_frame_base,
+            parked_catch_frames,
+        );
+        Ok(h)
+    }
+
+    /// Streamlined [`Self::handle_vm_error`] for trampolined unwinds whose
+    /// caller exception-table handler `h` was already resolved (#4217): skips
+    /// redundant `exc_table` lookup, unwraps `PyErrorKind::Raised` inline, and
+    /// forwards `has_captured_frames` to skip the empty-frames probe when an
+    /// unwound frame was just recorded.
+    #[allow(clippy::too_many_arguments)]
+    #[inline]
+    fn handle_vm_error_known_table_handler(
+        &mut self,
+        e: PyError,
+        h: usize,
+        exc_ctx_frame_base: usize,
+        exc_saved_active_frame_base: usize,
+        exc_table: &[u32],
+        catch_loc: crate::interpreter::introspection::CatchLocation<'_>,
+        has_captured_frames: bool,
+    ) -> std::result::Result<usize, PyError> {
+        let raise_site_context = self.cold.raise_context_attached.take();
+        let exc_val = if matches!(e.kind(), pyrust_core::PyErrorKind::Raised(_)) {
+            let pyrust_core::PyErrorKind::Raised(value) = e.into_kind() else {
+                unreachable!()
+            };
+            value
+        } else {
+            self.materialize_pyerror(e)?
+        };
+        if !self.handled_exc_stack.is_empty() {
+            self.attach_catch_site_context(&exc_val, raise_site_context);
+        }
+        let is_bare_reraise = std::mem::take(&mut self.reraise_is_bare);
+        self.cold.catch_takes_captured_frames = true;
+        self.cold.catch_parked_frames = false;
+        self.record_caught_exception_traceback_loc_hinted(
+            &exc_val,
+            catch_loc,
+            is_bare_reraise,
+            has_captured_frames,
+        );
+        let parked_catch_frames = std::mem::take(&mut self.cold.catch_parked_frames);
+        if std::mem::take(&mut self.cold.catch_takes_captured_frames) {
+            pyrust_core::reset_captured_error_frames();
+        }
+        let covering_handler = exc_table
+            .get(h)
+            .copied()
+            .unwrap_or(crate::bytecode::EXC_NO_HANDLER);
         self.install_caught_exception_state(
             exc_val,
             h,
