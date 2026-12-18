@@ -281,13 +281,21 @@ pub fn reinit_property(
     fdel: Value,
     doc: Option<Value>,
 ) -> bool {
-    with_property_mut(value, |s| {
+    let updated = with_property_mut(value, |s| {
         s.fget = Rc::new(fget);
         s.fset = Rc::new(fset);
         s.fdel = Rc::new(fdel);
         s.doc = doc;
     })
-    .is_some()
+    .is_some();
+    if updated {
+        // In-place `property.__init__` replaces `fget` without touching any
+        // `PyClass::mutation_version`, so bump the global class epoch to
+        // invalidate cached `PropertyGet` / `NativePropertyGet` entries even
+        // when the previous `fget` stays alive elsewhere (#4228).
+        pyrust_core::bump_class_epoch();
+    }
+    updated
 }
 
 /// Record the `__set_name__` name object on a full property (issue #3816).

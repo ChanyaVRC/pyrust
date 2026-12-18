@@ -153,6 +153,22 @@ impl NativeSlotRead {
     }
 }
 
+/// Compact, cycle-free inline fast-path shape for a plain Python `@property`
+/// getter (#4228).
+///
+/// Stores only scalar indices/discriminants (never strong `Value` or
+/// `Rc<FnCode>`) so [`PropertyGetCacheEntry`] preserves zero reference cycles.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum InlinePropGetter {
+    /// General getter: dispatch via the call trampoline / slow path.
+    None,
+    /// `[Insn::GetAttr(dst, 0, inner_name_idx), Insn::Return(dst)]` on a plain
+    /// 1-arg function whose parameter `0` binds to register `0`.
+    SelfAttr { inner_name_idx: u16 },
+    /// `[Insn::ReturnNone]` on a plain 1-arg function.
+    ReturnNone,
+}
+
 /// Boxed payload for [`AttrCacheEntry::PropertyGet`].
 ///
 /// `fget` is a [`pyrust_core::WeakValueCache`] rather than an owning `Rc`: the
@@ -166,6 +182,7 @@ pub struct PropertyGetCacheEntry {
     pub class_version: u64,
     pub epoch: u64,
     pub fget: pyrust_core::WeakValueCache,
+    pub inline_getter: InlinePropGetter,
 }
 
 /// Boxed payload for [`AttrCacheEntry::NativePropertyGet`] (#4015).
@@ -236,6 +253,11 @@ pub struct ClassObjAttrCacheEntry {
     /// The value `Cls.name` resolves to (a plain value or a `Regular`
     /// `UserFunction`), cache-safe weak handle.
     pub value: pyrust_core::WeakValueCache,
+    /// Direct weak handle when `value` is a trampolinable `Regular`
+    /// `UserFunction` with `self_bind.is_none()` (#4228), avoiding the
+    /// `WeakValueCache -> WeakOpaqueSlot -> Opaque` indirection and per-call
+    /// kind/`self_bind` checks on `Base.f(o, x)` calls.
+    pub tramp_func: Option<std::rc::Weak<pyrust_core::UserFunction>>,
 }
 
 /// Pre-classified call dispatch target for a cached module attribute
@@ -711,15 +733,25 @@ impl AttrCacheEntry {
         epoch: u64,
         value: &Value,
     ) -> Self {
-        let Some(value) = pyrust_core::WeakValueCache::new(value) else {
+        let Some(cached_value) = pyrust_core::WeakValueCache::new(value) else {
             return Self::Uncacheable;
+        };
+        let tramp_func = match value.kind() {
+            pyrust_core::ValueKind::UserFunction(function)
+                if matches!(function.kind, pyrust_core::UserFunctionKind::Regular)
+                    && function.self_bind.is_none() =>
+            {
+                Some(std::rc::Rc::downgrade(function))
+            }
+            _ => None,
         };
         Self::ClassObjAttr(Box::new(ClassObjAttrCacheEntry {
             class_ptr: std::rc::Rc::downgrade(class),
             class_version,
             epoch,
             metaclass_ptr: class_metaclass_ptr(&class.borrow()),
-            value,
+            value: cached_value,
+            tramp_func,
         }))
     }
 

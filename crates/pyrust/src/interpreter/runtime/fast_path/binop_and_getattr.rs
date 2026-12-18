@@ -36,34 +36,156 @@ fn set_binop_cache(
     }
 }
 
-/// Validate a cached plain `@property` read (#3382 / #3825) against `regs[obj]`.
+/// Outcome of probing a cached plain `@property` read (#3382 / #3825 / #4228).
+enum PropertyGetHit {
+    /// Zero-frame inline getter hit (`self._x` / slot / `return None`).
+    Inline(Value),
+    /// General getter hit: invoke `fget(receiver)` on the call trampoline.
+    Call(Rc<pyrust_core::UserFunction>, Value),
+}
+
+/// Borrow `&FnCode` directly out of `UserFunction::precompiled_code` without
+/// invoking `<dyn Any>::type_id()` (same invariant as `vm_precompiled_fn_code`
+/// in `vm/trampoline.rs`).
+#[inline(always)]
+fn property_precompiled_fn_code(f: &pyrust_core::UserFunction) -> Option<&crate::bytecode::FnCode> {
+    let any = f.precompiled_code.as_deref()?;
+    debug_assert!(
+        any.is::<crate::bytecode::FnCode>(),
+        "UserFunction::precompiled_code must store crate::bytecode::FnCode"
+    );
+    // SAFETY: Every `Some` value installed into `UserFunction::precompiled_code`
+    // is an `Rc<crate::bytecode::FnCode>`, and the returned reference borrows
+    // from `f` for its lifetime.
+    Some(unsafe { &*(any as *const dyn std::any::Any as *const crate::bytecode::FnCode) })
+}
+
+/// Probe `fget`'s own `attr_cache[0]` for a validated `InstanceAttr` /
+/// `SlotAttr` / `PolyAttr` read against the already-borrowed receiver `inst`
+/// (#4228).
+///
+/// `inst_class_version` and `current_epoch` have already been validated against
+/// `class_epoch()` and `!= u64::MAX` by the outer `PropertyGet` stamp check, so
+/// exact equality against the inner cache entry's `(class_version, epoch)` is
+/// equivalent to a full `class_cache_stamp_matches` check without a second
+/// `inst.class.borrow()` or TLS epoch load.
+#[inline(always)]
+fn try_inline_property_self_attr(
+    inst: &pyrust_core::PyInstance,
+    inst_class_ptr: *const std::cell::RefCell<pyrust_core::PyClass>,
+    inst_class_version: u64,
+    current_epoch: u64,
+    fget: &pyrust_core::UserFunction,
+    inner_name_idx: u16,
+) -> Option<Value> {
+    use crate::bytecode::{AttrCacheEntry, PolyAttrStorage, SlotAttrStorage};
+    let fget_code = property_precompiled_fn_code(fget)?;
+    let inner_cache = fget_code.attr_cache.try_borrow().ok()?;
+    let value = match inner_cache.get(0)? {
+        AttrCacheEntry::InstanceAttr {
+            class_ptr,
+            class_version,
+            epoch,
+            index_hint,
+        } => {
+            if inst_class_ptr != class_ptr.as_ptr()
+                || inst_class_version != *class_version
+                || current_epoch != *epoch
+            {
+                return None;
+            }
+            let name = fget_code.names.get(inner_name_idx as usize)?;
+            inst.attrs.get_hinted(name.as_str(), index_hint).cloned()?
+        }
+        AttrCacheEntry::SlotAttr(slot_entry) => {
+            if inst_class_ptr != slot_entry.class_ptr.as_ptr()
+                || inst_class_version != slot_entry.class_version
+                || current_epoch != slot_entry.epoch
+            {
+                return None;
+            }
+            match &slot_entry.storage {
+                SlotAttrStorage::Member(slot_id) => {
+                    inst.attrs.get_member_slot(*slot_id).cloned()?
+                }
+                SlotAttrStorage::Native(slot) => native_slot_cache_read(&inst.attrs, slot)?,
+            }
+        }
+        AttrCacheEntry::PolyAttr(poly) => {
+            let shape = poly.shape_for(inst_class_ptr)?;
+            if inst_class_version != shape.class_version || current_epoch != shape.epoch {
+                return None;
+            }
+            match &shape.storage {
+                PolyAttrStorage::Dict(index_hint) => {
+                    let name = fget_code.names.get(inner_name_idx as usize)?;
+                    inst.attrs.get_hinted(name.as_str(), index_hint).cloned()?
+                }
+                PolyAttrStorage::Slot(slot_id) => inst.attrs.get_member_slot(*slot_id).cloned()?,
+                PolyAttrStorage::Native(slot) => native_slot_cache_read(&inst.attrs, slot)?,
+            }
+        }
+        _ => return None,
+    };
+    (!value.is_unset()).then_some(value)
+}
+
+/// Validate a cached plain `@property` read (#3382 / #3825 / #4228) against
+/// `regs[obj]`, serving trivial `SelfAttr` / `ReturnNone` getters inline
+/// without opening a call frame when all safety guards hold.
 ///
 /// `property` is a data descriptor, so it wins over the instance `__dict__` and
-/// the hit does not probe `inst.attrs`. The class guards below are the only
-/// validation needed; the fill policy already excluded `__getattribute__` /
-/// `__getattr__` / `property` subclasses / non-function getters.
+/// the hit does not probe `inst.attrs` for the property name itself. The class
+/// guards below validate the descriptor; the fill policy already excluded
+/// `__getattribute__` / `__getattr__` / `property` subclasses / non-function
+/// getters.
 #[inline(always)]
 fn try_property_get_hit(
+    interp: &Interpreter,
     regs: &RegSlice,
     entry: &crate::bytecode::PropertyGetCacheEntry,
     obj: crate::bytecode::Reg,
-) -> Option<(Rc<pyrust_core::UserFunction>, Value)> {
+) -> Option<PropertyGetHit> {
+    use crate::bytecode::InlinePropGetter;
     let obj_val = &regs[obj as usize];
     let inst_rc = obj_val.as_py_instance_rc()?;
-    let hit = {
-        let inst = inst_rc.borrow();
-        Rc::as_ptr(&inst.class) == entry.class_ptr.as_ptr()
-            && pyrust_core::class_cache_stamp_matches(
-                inst.class.borrow().mutation_version.get(),
-                entry.class_version,
-                entry.epoch,
-            )
-    };
-    if !hit {
+    let inst = inst_rc.borrow();
+    let inst_class_ptr = Rc::as_ptr(&inst.class);
+    if inst_class_ptr != entry.class_ptr.as_ptr() {
+        return None;
+    }
+    let inst_class_version = inst.class.borrow().mutation_version.get();
+    if !pyrust_core::class_cache_stamp_matches(inst_class_version, entry.class_version, entry.epoch)
+    {
         return None;
     }
     let fget = entry.fget.upgrade_user_function()?;
-    Some((fget, obj_val.clone()))
+    if entry.inline_getter != InlinePropGetter::None
+        && interp.vm_hooks_flags & VM_HOOK_FRAME_EVENTS == 0
+        && !fget.code_rebound.get()
+        && super::call_depth() < super::max_call_depth(interp)
+    {
+        match entry.inline_getter {
+            InlinePropGetter::SelfAttr { inner_name_idx } => {
+                if let Some(val) = try_inline_property_self_attr(
+                    &inst,
+                    inst_class_ptr,
+                    inst_class_version,
+                    entry.epoch,
+                    &fget,
+                    inner_name_idx,
+                ) {
+                    return Some(PropertyGetHit::Inline(val));
+                }
+            }
+            InlinePropGetter::ReturnNone => {
+                return Some(PropertyGetHit::Inline(Value::none()));
+            }
+            InlinePropGetter::None => {}
+        }
+    }
+    drop(inst);
+    Some(PropertyGetHit::Call(fget, obj_val.clone()))
 }
 
 /// Result of probing/dispatching the `PyInstance` user-dunder / native-cmp
@@ -678,13 +800,19 @@ impl Interpreter {
                         AttrFastResult::Miss
                     }
                 }
-                // Plain `@property` read (#3382 / #3825): validated by
-                // `try_property_get_hit` and handed back to the dispatch loop
-                // so the getter runs on the call trampoline.
-                Some(AttrCacheEntry::PropertyGet(entry)) => try_property_get_hit(regs, entry, obj)
-                    .map_or(AttrFastResult::Miss, |(fget, receiver)| {
-                        AttrFastResult::Property(fget, receiver)
-                    }),
+                // Plain `@property` read (#3382 / #3825 / #4228): validated by
+                // `try_property_get_hit`, serving trivial `SelfAttr` /
+                // `ReturnNone` getters inline and handing general getters back
+                // to the dispatch loop so `fget` runs on the call trampoline.
+                Some(AttrCacheEntry::PropertyGet(entry)) => {
+                    match try_property_get_hit(self, regs, entry, obj) {
+                        Some(PropertyGetHit::Inline(val)) => AttrFastResult::Hit(val),
+                        Some(PropertyGetHit::Call(fget, receiver)) => {
+                            AttrFastResult::Property(fget, receiver)
+                        }
+                        None => AttrFastResult::Miss,
+                    }
+                }
                 // Native `#[getter]` property read (#4015): the `PropertyGet`
                 // class guards plus the property still holding the `fget`
                 // observed at fill.  The slow path brackets the getter with
