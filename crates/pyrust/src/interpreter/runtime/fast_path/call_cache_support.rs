@@ -1519,8 +1519,10 @@ impl Interpreter {
                         }
                     } else if plan.has_reg_window_fast_path() {
                         ClassCacheHit::NativeRegWindow(Rc::clone(plan))
-                    } else {
+                    } else if plan.is_python_init() {
                         ClassCacheHit::PythonInit(Rc::clone(plan))
+                    } else {
+                        ClassCacheHit::Miss
                     }
                 }
                 Some(CallBuiltinCacheEntry::Cached(entry))
@@ -1608,6 +1610,7 @@ impl Interpreter {
             BaseExc,
             StopIterExc,
             AllocOnly(Rc<crate::interpreter::PlainClassPlan>),
+            NativeInit(Rc<crate::interpreter::PlainClassPlan>),
             PythonInit(Rc<crate::interpreter::PlainClassPlan>),
             PrimitiveVector(BuiltinVectorcallDispatch),
             Miss,
@@ -1630,8 +1633,10 @@ impl Interpreter {
                         } else {
                             ClassCacheHit::Miss
                         }
-                    } else if !plan.has_reg_window_fast_path() {
+                    } else if plan.is_python_init() {
                         ClassCacheHit::PythonInit(Rc::clone(plan))
+                    } else if plan.has_reg_window_fast_path() {
+                        ClassCacheHit::NativeInit(Rc::clone(plan))
                     } else {
                         ClassCacheHit::Miss
                     }
@@ -1669,6 +1674,47 @@ impl Interpreter {
             ClassCacheHit::AllocOnly(plan) => Ok(PyClassCallOutcome::Done(
                 self.allocate_plain_instance(class, &plan),
             )),
+            ClassCacheHit::NativeInit(plan) => match argc {
+                0 => match self.construct_planned_native_init_positional(class, &plan, &[])? {
+                    Some(value) => Ok(PyClassCallOutcome::Done(value)),
+                    None => Ok(PyClassCallOutcome::Miss),
+                },
+                1 => {
+                    let a0 = &regs[arg0 as usize];
+                    if a0.is_unset() {
+                        return Ok(PyClassCallOutcome::Miss);
+                    }
+                    match self.construct_planned_native_init_positional(
+                        class,
+                        &plan,
+                        std::slice::from_ref(a0),
+                    )? {
+                        Some(value) => Ok(PyClassCallOutcome::Done(value)),
+                        None => Ok(PyClassCallOutcome::Miss),
+                    }
+                }
+                _ => {
+                    let a0 = &regs[arg0 as usize];
+                    let a1 = &regs[arg1 as usize];
+                    if a0.is_unset() || a1.is_unset() {
+                        return Ok(PyClassCallOutcome::Miss);
+                    }
+                    let result = if arg1 == arg0 + 1 {
+                        self.construct_planned_native_init_positional(
+                            class,
+                            &plan,
+                            &(**regs)[arg0 as usize..=arg1 as usize],
+                        )?
+                    } else {
+                        let pair = [a0.clone(), a1.clone()];
+                        self.construct_planned_native_init_positional(class, &plan, &pair)?
+                    };
+                    match result {
+                        Some(value) => Ok(PyClassCallOutcome::Done(value)),
+                        None => Ok(PyClassCallOutcome::Miss),
+                    }
+                }
+            },
             ClassCacheHit::PythonInit(plan) => Ok(PyClassCallOutcome::PythonInit(plan)),
             ClassCacheHit::PrimitiveVector(fast) => match argc {
                 0 => fast(self, &[]).map(PyClassCallOutcome::Done),
@@ -1952,10 +1998,13 @@ impl Interpreter {
                         return Ok(BoundObjectCallOutcome::Done(result));
                     }
                 }
+                // SAFETY: `state_ref` holds `BoundMethodState`. Release the
+                // borrow before running generic native dispatch that may
+                // re-enter Python.
+                let receiver = unsafe { Self::clone_bound_receiver_state_verified(state_ref) };
                 if let Some(fast) = registration.fast
                     && !publishes_vm_line
                 {
-                    let receiver = unsafe { Self::clone_bound_receiver_state_verified(state_ref) };
                     let total = argc.saturating_add(1);
                     if (registration.min_arity..=registration.max_arity).contains(&total) {
                         let res = match argc {
@@ -1973,7 +2022,48 @@ impl Interpreter {
                         return res.map(BoundObjectCallOutcome::Done);
                     }
                 }
-                Ok(BoundObjectCallOutcome::Miss)
+                // Stack-staged `[ExpandedCallArg; 1..=3]` lane for
+                // `reg.dispatch`-only bound native methods (`bio.seek`,
+                // `bio.tell`, `sio.seek`, `bio.read`, `bio.readinto`, etc.,
+                // #4229), matching `exec_bound_native_validated_hit` without
+                // bouncing through `#[cold] call_reg_cached_slow`.
+                debug_assert!(argc <= 2);
+                let mut stack_args = [
+                    ExpandedCallArg {
+                        name: None,
+                        value: receiver,
+                    },
+                    ExpandedCallArg {
+                        name: None,
+                        value: Value::unset(),
+                    },
+                    ExpandedCallArg {
+                        name: None,
+                        value: Value::unset(),
+                    },
+                ];
+                if argc >= 1 {
+                    stack_args[1].value = vm_read(regs, arg0, num_locals)?;
+                    if argc >= 2 {
+                        stack_args[2].value = vm_read(regs, arg1, num_locals)?;
+                    }
+                }
+                let arg_count = 1 + usize::from(argc);
+                let cur_line = code.line_at(call_site_pc);
+                if publishes_vm_line {
+                    pyrust_core::set_current_vm_line(cur_line);
+                    pyrust_core::set_current_vm_pc(call_site_pc as u32);
+                }
+                if cur_line != 0 {
+                    self.cold
+                        .call_site_lines
+                        .push((regs.non_null_ptr().as_ptr(), cur_line));
+                }
+                let result = (registration.dispatch)(self, &stack_args[..arg_count]);
+                if cur_line != 0 {
+                    self.cold.call_site_lines.pop();
+                }
+                Ok(BoundObjectCallOutcome::Done(result?))
             }
             BoundCacheHit::GenSend => Ok(BoundObjectCallOutcome::GenSend),
             BoundCacheHit::Miss => Ok(BoundObjectCallOutcome::Miss),

@@ -1213,6 +1213,224 @@ impl Interpreter {
         Ok(TrampEnter::Entered)
     }
 
+    /// Fast positional variadic lane for fused `Insn::CallReg` (`argc <= 2`,
+    /// contiguous OR non-contiguous `(arg0, arg1)`, #4229).
+    ///
+    /// Mirrors [`Self::vm_tramp_enter_varargs_fast`], accepting owned
+    /// `Rc<UserFunction>` so `vm_exec_call_reg` performs a single `Rc::clone`
+    /// and zero `SmallVec` / `extend_unset` / `variadic_trampoline_shape` /
+    /// `defaults_override` overhead on `fva(i, i)` and `fvk(i, i)`.
+    #[allow(clippy::too_many_arguments)]
+    #[inline(never)]
+    fn vm_tramp_enter_varargs_fast_reg(
+        &mut self,
+        dst: u32,
+        f: Rc<pyrust_core::UserFunction>,
+        recv: Option<Value>,
+        arg0: u32,
+        arg1: u32,
+        argc: u8,
+        raw_arity: u16,
+        st: &mut UnwindState,
+    ) -> Result<TrampEnter<(Rc<pyrust_core::UserFunction>, Option<Value>)>> {
+        debug_assert!(argc <= 2);
+        if self.vm_hooks_flags & VM_HOOK_FRAME_EVENTS != 0 {
+            return Ok(TrampEnter::Fallback((f, recv)));
+        }
+        let has_varargs = raw_arity & pyrust_core::UserFunction::TRAMPOLINE_VARARGS_FLAG != 0;
+        let has_varkw = raw_arity & pyrust_core::UserFunction::TRAMPOLINE_VARKW_FLAG != 0;
+        let nfixed = (raw_arity & pyrust_core::UserFunction::TRAMPOLINE_ARITY_MASK) as usize;
+        let has_recv = recv.is_some();
+        let nsupplied = (argc as usize) + usize::from(has_recv);
+        if !has_varargs && nsupplied > nfixed {
+            return Ok(TrampEnter::Fallback((f, recv)));
+        }
+        if nsupplied < nfixed
+            && (f.defaults_override.borrow().is_some()
+                || (nsupplied..nfixed).any(|i| !f.params.has_default_at(i)))
+        {
+            return Ok(TrampEnter::Fallback((f, recv)));
+        }
+        if !st.exc_handlers.is_empty() {
+            return Ok(TrampEnter::Fallback((f, recv)));
+        }
+        let Some(callee_code) = vm_precompiled_fn_code(&f) else {
+            return Ok(TrampEnter::Fallback((f, recv)));
+        };
+        let next_slot = nfixed + usize::from(has_varargs) + usize::from(has_varkw);
+        debug_assert!(matches!(f.kind, pyrust_core::UserFunctionKind::Regular));
+        debug_assert_eq!(f.params.len(), next_slot);
+        debug_assert!(!has_varargs || f.params[nfixed].is_args);
+        debug_assert!(!has_varkw || f.params[nfixed + usize::from(has_varargs)].is_kwargs);
+        debug_assert!(
+            f.param_binds
+                .iter()
+                .enumerate()
+                .all(|(i, b)| *b == pyrust_core::ParamBind::Reg(i as u32))
+        );
+        debug_assert!(next_slot <= callee_code.num_regs as usize);
+        let num_regs = callee_code.num_regs as usize;
+        let Some(base) = vm_tramp_arena_reserve(num_regs, &mut self.tramp_arena) else {
+            return Ok(TrampEnter::Fallback((f, recv)));
+        };
+        let callee_num_locals = callee_code.num_locals;
+        let callee_num_iters = callee_code.num_iters;
+        let callee_is_class_method = callee_code.is_class_method;
+        let callee_code_ptr: *const crate::bytecode::FnCode = callee_code;
+        if argc >= 1 {
+            if st.regs[arg0 as usize].is_unset() {
+                let Err(err) = vm_read(st.regs, arg0, *st.num_locals) else {
+                    unreachable!();
+                };
+                return Ok(TrampEnter::VmErr(err));
+            }
+            if argc >= 2 && st.regs[arg1 as usize].is_unset() {
+                let Err(err) = vm_read(st.regs, arg1, *st.num_locals) else {
+                    unreachable!();
+                };
+                return Ok(TrampEnter::VmErr(err));
+            }
+        }
+        // SAFETY: `st.call_depth_cell` was obtained from `call_depth_cell()` on
+        // the current OS thread at `run_bytecode_inner_impl` entry.
+        let Some(depth_guard) =
+            (unsafe { CallDepthGuard::try_enter_with(st.call_depth_cell, max_call_depth(self)) })
+        else {
+            return Ok(TrampEnter::UnwindErr(self.recursion_limit_error()?));
+        };
+        debug_assert_eq!(self.tramp_arena.len(), base);
+        let kwargs_dict = has_varkw.then(vm_tramp_empty_kwargs);
+        if let Some(recv) = recv {
+            if nfixed > 0 {
+                let star_tuple = has_varargs.then(|| match (nfixed, argc) {
+                    (1, 1) => {
+                        Value::tuple_from_slice(std::slice::from_ref(&st.regs[arg0 as usize]))
+                    }
+                    (1, 2) => Value::tuple_pair(
+                        st.regs[arg0 as usize].clone(),
+                        st.regs[arg1 as usize].clone(),
+                    ),
+                    (2, 2) => {
+                        Value::tuple_from_slice(std::slice::from_ref(&st.regs[arg1 as usize]))
+                    }
+                    _ => Value::tuple_from_slice(&[]),
+                });
+                // SAFETY: `base + num_regs <= capacity`, `next_slot <= num_regs`,
+                // and `param_binds[0..next_slot] == Reg(0..next_slot)`.
+                unsafe {
+                    let dst_ptr = self.tramp_arena.as_mut_ptr().add(base);
+                    dst_ptr.write(recv);
+                    if nfixed >= 2 && argc >= 1 {
+                        dst_ptr.add(1).write(st.regs[arg0 as usize].clone());
+                        if nfixed >= 3 && argc >= 2 {
+                            dst_ptr.add(2).write(st.regs[arg1 as usize].clone());
+                        }
+                    }
+                    if nsupplied < nfixed {
+                        vm_tramp_write_omitted_defaults_uninit(dst_ptr, &f, nsupplied, nfixed);
+                    }
+                    let mut tail = nfixed;
+                    if let Some(star) = star_tuple {
+                        dst_ptr.add(tail).write(star);
+                        tail += 1;
+                    }
+                    if let Some(kw) = kwargs_dict {
+                        dst_ptr.add(tail).write(kw);
+                        tail += 1;
+                    }
+                    debug_assert_eq!(tail, next_slot);
+                    for i in tail..num_regs {
+                        dst_ptr.add(i).write(Value::unset());
+                    }
+                    self.tramp_arena.set_len(base + num_regs);
+                }
+            } else {
+                // `recv.is_some()` and `nfixed == 0` implies `has_varargs`
+                // because `!has_varargs && nsupplied > nfixed` returned above.
+                debug_assert!(has_varargs);
+                let star_tuple = match argc {
+                    0 => Value::tuple_from_slice(std::slice::from_ref(&recv)),
+                    1 => Value::tuple_pair(recv, st.regs[arg0 as usize].clone()),
+                    _ => Value::tuple_triple(
+                        recv,
+                        st.regs[arg0 as usize].clone(),
+                        st.regs[arg1 as usize].clone(),
+                    ),
+                };
+                // SAFETY: `next_slot <= num_regs` and `param_binds[0..next_slot] == Reg(0..next_slot)`.
+                unsafe {
+                    let dst_ptr = self.tramp_arena.as_mut_ptr().add(base);
+                    dst_ptr.write(star_tuple);
+                    let mut tail = 1usize;
+                    if let Some(kw) = kwargs_dict {
+                        dst_ptr.add(tail).write(kw);
+                        tail += 1;
+                    }
+                    debug_assert_eq!(tail, next_slot);
+                    for i in tail..num_regs {
+                        dst_ptr.add(i).write(Value::unset());
+                    }
+                    self.tramp_arena.set_len(base + num_regs);
+                }
+            }
+        } else {
+            let star_tuple = has_varargs.then(|| match (nfixed, argc) {
+                (0, 1) => Value::tuple_from_slice(std::slice::from_ref(&st.regs[arg0 as usize])),
+                (0, 2) => Value::tuple_pair(
+                    st.regs[arg0 as usize].clone(),
+                    st.regs[arg1 as usize].clone(),
+                ),
+                (1, 2) => Value::tuple_from_slice(std::slice::from_ref(&st.regs[arg1 as usize])),
+                _ => Value::tuple_from_slice(&[]),
+            });
+            // SAFETY: `base + num_regs <= capacity`, `next_slot <= num_regs`,
+            // and `param_binds[0..next_slot] == Reg(0..next_slot)`.
+            unsafe {
+                let dst_ptr = self.tramp_arena.as_mut_ptr().add(base);
+                if nfixed >= 1 && argc >= 1 {
+                    dst_ptr.write(st.regs[arg0 as usize].clone());
+                    if nfixed >= 2 && argc >= 2 {
+                        dst_ptr.add(1).write(st.regs[arg1 as usize].clone());
+                    }
+                }
+                if nsupplied < nfixed {
+                    vm_tramp_write_omitted_defaults_uninit(dst_ptr, &f, nsupplied, nfixed);
+                }
+                let mut tail = nfixed;
+                if let Some(star) = star_tuple {
+                    dst_ptr.add(tail).write(star);
+                    tail += 1;
+                }
+                if let Some(kw) = kwargs_dict {
+                    dst_ptr.add(tail).write(kw);
+                    tail += 1;
+                }
+                debug_assert_eq!(tail, next_slot);
+                for i in tail..num_regs {
+                    dst_ptr.add(i).write(Value::unset());
+                }
+                self.tramp_arena.set_len(base + num_regs);
+            }
+        }
+        if let Some(slot) = f.self_bind {
+            self.tramp_arena[base + slot as usize] = Value::user_function(Rc::clone(&f));
+        }
+        self.vm_tramp_commit_frame(
+            dst,
+            base,
+            num_regs,
+            callee_code_ptr,
+            callee_num_locals,
+            callee_num_iters,
+            callee_is_class_method,
+            f,
+            depth_guard,
+            None,
+            st,
+        );
+        Ok(TrampEnter::Entered)
+    }
+
     /// Plain-class construction trampoline entry (#3567): `Cls(*args)` on a
     /// call site whose current [`PlainClassPlan`] resolves `__init__` to an
     /// ordinary Python function runs that `__init__` as a trampolined frame
