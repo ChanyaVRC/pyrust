@@ -255,14 +255,14 @@ impl Interpreter {
                 Some(AttrCacheEntry::ClassAttr(entry)) => {
                     if let Some(inst_rc) = regs[obj as usize].as_py_instance_rc() {
                         let inst = inst_rc.borrow();
-                        let same_class = Rc::as_ptr(&inst.class) == entry.class_ptr.as_ptr();
-                        let no_shadow = !inst.attrs.contains_key(method);
-                        let stamp_ok = pyrust_core::class_cache_stamp_matches(
-                            inst.class.borrow().mutation_version.get(),
-                            entry.class_version,
-                            entry.epoch,
-                        );
-                        if same_class && no_shadow && stamp_ok {
+                        let hit = Rc::as_ptr(&inst.class) == entry.class_ptr.as_ptr()
+                            && (inst.attrs.is_empty() || !inst.attrs.contains_key(method))
+                            && pyrust_core::class_cache_stamp_matches(
+                                inst.class.borrow().mutation_version.get(),
+                                entry.class_version,
+                                entry.epoch,
+                            );
+                        if hit {
                             match entry.value.upgrade() {
                                 Some(unbound) => {
                                     let inst_rc_clone = Rc::clone(inst_rc);
@@ -279,21 +279,19 @@ impl Interpreter {
                     }
                 }
                 Some(AttrCacheEntry::NativeClassMethod(entry)) => {
-                    if let ValueKind::PyClass(class) = regs[obj as usize].kind() {
-                        let same_class = Rc::as_ptr(class) == entry.class_ptr.as_ptr();
-                        let stamp_ok = pyrust_core::class_cache_stamp_matches(
+                    if let Some(pyrust_core::Opaque::PyClass(class)) =
+                        regs[obj as usize].as_some().and_then(Value::as_opaque)
+                        && Rc::as_ptr(class) == entry.class_ptr.as_ptr()
+                        && pyrust_core::class_cache_stamp_matches(
                             class.borrow().mutation_version.get(),
                             entry.class_version,
                             entry.epoch,
-                        );
-                        if same_class && stamp_ok {
-                            CachedMethodResolution::NativeClassMethod(
-                                entry.plan.clone(),
-                                Rc::clone(class),
-                            )
-                        } else {
-                            CachedMethodResolution::Miss
-                        }
+                        )
+                    {
+                        CachedMethodResolution::NativeClassMethod(
+                            entry.plan.clone(),
+                            Rc::clone(class),
+                        )
                     } else {
                         CachedMethodResolution::Miss
                     }
@@ -366,15 +364,18 @@ impl Interpreter {
         let Some(AttrCacheEntry::ClassObjAttr(entry)) = cache.get(call_site_pc) else {
             return None;
         };
-        let borrowed = class.borrow();
-        let hit = Rc::as_ptr(class) == entry.class_ptr.as_ptr()
-            && pyrust_core::class_cache_stamp_matches(
+        if Rc::as_ptr(class) != entry.class_ptr.as_ptr() {
+            return None;
+        }
+        let valid = {
+            let borrowed = class.borrow();
+            pyrust_core::class_cache_stamp_matches(
                 borrowed.mutation_version.get(),
                 entry.class_version,
                 entry.epoch,
-            )
-            && crate::bytecode::class_metaclass_ptr(&borrowed) == entry.metaclass_ptr;
-        if !hit {
+            ) && crate::bytecode::class_metaclass_ptr(&borrowed) == entry.metaclass_ptr
+        };
+        if !valid {
             return None;
         }
         let f = entry.value.upgrade_user_function()?;
@@ -526,24 +527,24 @@ impl Interpreter {
         let Some(AttrCacheEntry::ClassAttr(entry)) = cache.get(call_site_pc) else {
             return None;
         };
-        let inst = inst_rc.borrow();
-        let same_class = Rc::as_ptr(&inst.class) == entry.class_ptr.as_ptr();
-        let no_shadow = inst.attrs.is_empty() || !inst.attrs.contains_key(method);
-        let stamp_ok = pyrust_core::class_cache_stamp_matches(
-            inst.class.borrow().mutation_version.get(),
-            entry.class_version,
-            entry.epoch,
-        );
-        if !(same_class && no_shadow && stamp_ok) {
+        let hit = {
+            let inst = inst_rc.borrow();
+            Rc::as_ptr(&inst.class) == entry.class_ptr.as_ptr()
+                && (inst.attrs.is_empty() || !inst.attrs.contains_key(method))
+                && pyrust_core::class_cache_stamp_matches(
+                    inst.class.borrow().mutation_version.get(),
+                    entry.class_version,
+                    entry.epoch,
+                )
+        };
+        if !hit {
             return None;
         }
         let f = entry.value.upgrade_user_function()?;
         if !matches!(f.kind, pyrust_core::UserFunctionKind::Regular) {
             return None;
         }
-        let recv = Rc::clone(inst_rc);
-        drop(inst);
-        Some((f, recv))
+        Some((f, Rc::clone(inst_rc)))
     }
 
     /// Resolved form of `Insn::LoadSpecialForWith` (#4033): the plain Python
@@ -570,23 +571,28 @@ impl Interpreter {
         let Some(AttrCacheEntry::ClassAttr(entry)) = cache.get(site_pc) else {
             return None;
         };
-        let name = code.names.get(name_idx as usize)?;
-        let inst = inst_rc.borrow();
-        let hit = Rc::as_ptr(&inst.class) == entry.class_ptr.as_ptr()
-            && !inst.attrs.contains_key(name.as_str())
-            && pyrust_core::class_cache_stamp_matches(
-                inst.class.borrow().mutation_version.get(),
-                entry.class_version,
-                entry.epoch,
-            );
-        drop(inst);
+        let hit = {
+            let inst = inst_rc.borrow();
+            Rc::as_ptr(&inst.class) == entry.class_ptr.as_ptr()
+                && (inst.attrs.is_empty()
+                    || code
+                        .names
+                        .get(name_idx as usize)
+                        .is_some_and(|name| !inst.attrs.contains_key(name.as_str())))
+                && pyrust_core::class_cache_stamp_matches(
+                    inst.class.borrow().mutation_version.get(),
+                    entry.class_version,
+                    entry.epoch,
+                )
+        };
         if !hit {
             return None;
         }
         let function = entry.value.upgrade()?;
         let regular = matches!(
-            function.kind(),
-            ValueKind::UserFunction(f) if matches!(f.kind, pyrust_core::UserFunctionKind::Regular)
+            function.as_opaque(),
+            Some(pyrust_core::Opaque::UserFunction(f))
+                if matches!(f.kind, pyrust_core::UserFunctionKind::Regular)
         );
         regular.then_some(function)
     }
@@ -599,8 +605,12 @@ impl Interpreter {
         regs: &RegSlice,
         method: crate::bytecode::Reg,
     ) -> Option<Rc<UserFunction>> {
-        match regs[method as usize].as_some()?.kind() {
-            ValueKind::UserFunction(function) => Some(Rc::clone(function)),
+        match regs[method as usize].as_some()?.as_opaque()? {
+            pyrust_core::Opaque::UserFunction(function)
+                if !matches!(function.kind, pyrust_core::UserFunctionKind::Builtin(_)) =>
+            {
+                Some(Rc::clone(function))
+            }
             _ => None,
         }
     }

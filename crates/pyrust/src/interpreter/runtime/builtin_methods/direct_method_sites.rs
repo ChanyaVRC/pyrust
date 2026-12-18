@@ -509,7 +509,7 @@ impl DirectBoundNativeRoute {
     /// pointer match identifies the same live class.
     #[inline(always)]
     fn is_class_of(&self, receiver: &Value) -> bool {
-        let ValueKind::PyInstance(instance) = receiver.kind() else {
+        let Some(instance) = receiver.as_py_instance_rc() else {
             return false;
         };
         instance.try_borrow().is_ok_and(|instance| {
@@ -521,7 +521,7 @@ impl DirectBoundNativeRoute {
     /// the receiver.
     #[inline(always)]
     fn guard_no_clone(&self, receiver: &Value) -> NativeRouteGuardStatus {
-        let ValueKind::PyInstance(instance) = receiver.kind() else {
+        let Some(instance) = receiver.as_py_instance_rc() else {
             return NativeRouteGuardStatus::OtherClass;
         };
         let Ok(borrowed) = instance.try_borrow() else {
@@ -669,20 +669,26 @@ impl DirectLenKind {
 
     #[inline]
     fn try_len(self, receiver: &Value) -> Option<Value> {
-        let len = match (self, receiver.kind()) {
-            (Self::List, ValueKind::List(items)) => items.len() as i64,
-            (Self::Tuple, ValueKind::Tuple(items)) => items.len() as i64,
-            (Self::Dict, ValueKind::Dict(items)) => items.len() as i64,
-            (Self::Set, ValueKind::Set(items)) => items.len() as i64,
-            (Self::Str, ValueKind::Str(_)) => receiver.str_codepoint_len() as i64,
-            (Self::Bytes, ValueKind::Bytes(rc)) => rc.len() as i64,
-            (Self::Range, ValueKind::Range { start, stop, step }) => {
+        let len = match self {
+            Self::List => receiver.list_len()? as i64,
+            Self::Tuple => receiver.as_tuple()?.len() as i64,
+            Self::Dict => receiver.dict_len()? as i64,
+            Self::Set => receiver.set_len()? as i64,
+            Self::Str => {
+                if !receiver.is_str() {
+                    return None;
+                }
+                receiver.str_codepoint_len() as i64
+            }
+            Self::Bytes => receiver.as_bytes()?.len() as i64,
+            Self::Range => {
+                let (start, stop, step) = receiver.as_range()?;
                 i64::try_from(crate::value::range_len(start, stop, step)).ok()?
             }
-            (Self::Deque, ValueKind::PyInstance(inst)) => {
+            Self::Deque => {
+                let inst = receiver.as_py_instance_rc()?;
                 pyrust_builtins::deque_storage::try_instance_len(&inst.borrow())? as i64
             }
-            _ => return None,
         };
         Some(Value::int(len))
     }
@@ -978,16 +984,13 @@ impl DirectBoundMethod {
                 let method = bound.name.as_str();
                 let receiver = &bound.receiver;
                 match self {
-                    Self::ListAppend => {
-                        method == "append" && matches!(receiver.kind(), ValueKind::List(_))
+                    Self::ListAppend => method == "append" && receiver.is_list(),
+                    Self::ListPop => method == "pop" && receiver.is_list(),
+                    Self::DictGet => method == "get" && receiver.get_dict_rc().is_some(),
+                    Self::SetAdd => {
+                        method == "add"
+                            && matches!(receiver.as_opaque(), Some(pyrust_core::Opaque::Set(_)))
                     }
-                    Self::ListPop => {
-                        method == "pop" && matches!(receiver.kind(), ValueKind::List(_))
-                    }
-                    Self::DictGet => {
-                        method == "get" && matches!(receiver.kind(), ValueKind::Dict(_))
-                    }
-                    Self::SetAdd => method == "add" && matches!(receiver.kind(), ValueKind::Set(_)),
                     Self::DequeAppend => {
                         method == "append" && crate::interpreter::is_exact_deque_value(receiver)
                     }
@@ -1000,25 +1003,16 @@ impl DirectBoundMethod {
                     Self::DequePopLeft => {
                         method == "popleft" && crate::interpreter::is_exact_deque_value(receiver)
                     }
-                    Self::LenList => {
-                        method == "__len__" && matches!(receiver.kind(), ValueKind::List(_))
-                    }
-                    Self::LenTuple => {
-                        method == "__len__" && matches!(receiver.kind(), ValueKind::Tuple(_))
-                    }
-                    Self::LenDict => {
-                        method == "__len__" && matches!(receiver.kind(), ValueKind::Dict(_))
-                    }
+                    Self::LenList => method == "__len__" && receiver.is_list(),
+                    Self::LenTuple => method == "__len__" && receiver.as_tuple().is_some(),
+                    Self::LenDict => method == "__len__" && receiver.get_dict_rc().is_some(),
                     Self::LenSet => {
-                        method == "__len__" && matches!(receiver.kind(), ValueKind::Set(_))
+                        method == "__len__"
+                            && matches!(receiver.as_opaque(), Some(pyrust_core::Opaque::Set(_)))
                     }
                     Self::LenStr => method == "__len__" && receiver.is_str(),
-                    Self::LenBytes => {
-                        method == "__len__" && matches!(receiver.kind(), ValueKind::Bytes(_))
-                    }
-                    Self::LenRange => {
-                        method == "__len__" && matches!(receiver.kind(), ValueKind::Range { .. })
-                    }
+                    Self::LenBytes => method == "__len__" && receiver.as_bytes().is_some(),
+                    Self::LenRange => method == "__len__" && receiver.as_range().is_some(),
                     Self::LenDeque => {
                         method == "__len__" && crate::interpreter::is_exact_deque_value(receiver)
                     }
@@ -1060,8 +1054,18 @@ impl DirectBoundNativeRoute {
 /// the key cannot trigger user `__hash__` or `__eq__`.
 #[inline]
 fn try_pure_dict_get(receiver: &Value, key: &Value, default: Option<&Value>) -> Option<Value> {
-    let probe = pyrust_core::ValueKeyRef::try_new(key)?;
     let dict = receiver.as_dict()?;
+    if key.as_inline_int().is_some() || key.is_str() {
+        if dict.may_have_object_key() {
+            return None;
+        }
+        let probe = pyrust_core::ValueKeyRef::try_new(key)?;
+        return Some(match dict.get(&probe) {
+            Some(v) => v.clone(),
+            None => default.cloned().unwrap_or_else(Value::none),
+        });
+    }
+    let probe = pyrust_core::ValueKeyRef::try_new(key)?;
     if !dict.may_have_dynamic_key()
         || (!matches!(
             key.kind(),
@@ -1074,6 +1078,12 @@ fn try_pure_dict_get(receiver: &Value, key: &Value, default: Option<&Value>) -> 
         });
     }
     None
+}
+
+#[cold]
+#[inline(never)]
+fn empty_deque_pop_error() -> PyError {
+    PyError::named("IndexError", "pop from an empty deque".to_string())
 }
 
 /// Bit-test for `Py_UNICODE_ISSPACE` on an ASCII byte (`\t\n\x0b\x0c\r`,
@@ -1436,8 +1446,9 @@ impl Interpreter {
             DirectContainerRoute::List(spec)
                 if matches!(spec.method(), pyrust_builtins::list::Method::Append) =>
             {
-                receiver.list_push(arg.clone())?;
-                Ok(Some(Value::none()))
+                Ok(receiver
+                    .list_with_mut(|items| items.push(arg.clone()))
+                    .map(|()| Value::none()))
             }
             DirectContainerRoute::Dict(spec)
                 if matches!(spec.method(), pyrust_builtins::dict::Method::Get) =>
@@ -1447,10 +1458,11 @@ impl Interpreter {
             DirectContainerRoute::Set(spec)
                 if matches!(spec.method(), pyrust_builtins::set::Method::Add) =>
             {
-                // A set holding an Object key (`Decimal(1)`, user `__eq__`)
-                // may already contain a Python-equal entry; such sets take the
-                // general deduplicating path (#3714).
-                let key = if let Some(i) = arg.as_int() {
+                // Check inline `int` and `str` fast lanes first before falling
+                // back to full `as_int()` / generic `PyKey` conversion. A set
+                // holding an Object key (`Decimal(1)`, user `__eq__`) takes
+                // the general deduplicating path (#3714).
+                let key = if let Some(i) = arg.as_inline_int() {
                     PyKey::Int(i)
                 } else if arg.is_str() {
                     PyKey::Str(arg.clone())
@@ -1554,10 +1566,7 @@ impl Interpreter {
                             deferred_drop: None,
                         },
                         Some(Err(())) => DirectBorrowedNativeOutcome::Done {
-                            result: Err(PyError::named(
-                                "IndexError",
-                                "pop from an empty deque".to_string(),
-                            )),
+                            result: Err(empty_deque_pop_error()),
                             deferred_drop: None,
                         },
                         None => DirectBorrowedNativeOutcome::NotHandled {
@@ -1572,10 +1581,7 @@ impl Interpreter {
                             deferred_drop: None,
                         },
                         Some(Err(())) => DirectBorrowedNativeOutcome::Done {
-                            result: Err(PyError::named(
-                                "IndexError",
-                                "pop from an empty deque".to_string(),
-                            )),
+                            result: Err(empty_deque_pop_error()),
                             deferred_drop: None,
                         },
                         None => DirectBorrowedNativeOutcome::NotHandled {
@@ -1777,8 +1783,10 @@ impl Interpreter {
             DirectBoundMethod::ListAppend => {
                 if let [arg] = args
                     && !arg.is_unset()
+                    && receiver
+                        .list_with_mut(|items| items.push(arg.clone()))
+                        .is_some()
                 {
-                    receiver.list_push(arg.clone())?;
                     return Ok(Some(Value::none()));
                 }
                 Ok(None)
@@ -1794,10 +1802,12 @@ impl Interpreter {
                 if let [arg] = args
                     && !arg.is_unset()
                 {
-                    // A set holding an Object key (`Decimal(1)`, user `__eq__`)
-                    // may already contain a Python-equal entry; such sets take
-                    // the general deduplicating path (#3714).
-                    let key = if let Some(i) = arg.as_int() {
+                    // Check inline `int` and `str` fast lanes first before
+                    // falling back to full `as_int()` / generic `PyKey`
+                    // conversion. A set holding an Object key (`Decimal(1)`,
+                    // user `__eq__`) takes the general deduplicating path
+                    // (#3714).
+                    let key = if let Some(i) = arg.as_inline_int() {
                         PyKey::Int(i)
                     } else if arg.is_str() {
                         PyKey::Str(arg.clone())
@@ -1847,15 +1857,15 @@ impl Interpreter {
             }
             DirectBoundMethod::LenList => {
                 if args.is_empty()
-                    && let ValueKind::List(items) = receiver.kind()
+                    && let Some(len) = receiver.list_len()
                 {
-                    return Ok(Some(Value::int(items.len() as i64)));
+                    return Ok(Some(Value::int(len as i64)));
                 }
                 Ok(None)
             }
             DirectBoundMethod::LenTuple => {
                 if args.is_empty()
-                    && let ValueKind::Tuple(items) = receiver.kind()
+                    && let Some(items) = receiver.as_tuple()
                 {
                     return Ok(Some(Value::int(items.len() as i64)));
                 }
@@ -1863,17 +1873,17 @@ impl Interpreter {
             }
             DirectBoundMethod::LenDict => {
                 if args.is_empty()
-                    && let ValueKind::Dict(items) = receiver.kind()
+                    && let Some(len) = receiver.dict_len()
                 {
-                    return Ok(Some(Value::int(items.len() as i64)));
+                    return Ok(Some(Value::int(len as i64)));
                 }
                 Ok(None)
             }
             DirectBoundMethod::LenSet => {
                 if args.is_empty()
-                    && let ValueKind::Set(items) = receiver.kind()
+                    && let Some(len) = receiver.set_len()
                 {
-                    return Ok(Some(Value::int(items.len() as i64)));
+                    return Ok(Some(Value::int(len as i64)));
                 }
                 Ok(None)
             }
@@ -1885,15 +1895,15 @@ impl Interpreter {
             }
             DirectBoundMethod::LenBytes => {
                 if args.is_empty()
-                    && let ValueKind::Bytes(rc) = receiver.kind()
+                    && let Some(bytes) = receiver.as_bytes()
                 {
-                    return Ok(Some(Value::int(rc.len() as i64)));
+                    return Ok(Some(Value::int(bytes.len() as i64)));
                 }
                 Ok(None)
             }
             DirectBoundMethod::LenRange => {
                 if args.is_empty()
-                    && let ValueKind::Range { start, stop, step } = receiver.kind()
+                    && let Some((start, stop, step)) = receiver.as_range()
                 {
                     return Ok(i64::try_from(crate::value::range_len(start, stop, step))
                         .ok()
@@ -1903,7 +1913,7 @@ impl Interpreter {
             }
             DirectBoundMethod::LenDeque => {
                 if args.is_empty()
-                    && let ValueKind::PyInstance(inst) = receiver.kind()
+                    && let Some(inst) = receiver.as_py_instance_rc()
                 {
                     return Ok(
                         pyrust_builtins::deque_storage::try_instance_len(&inst.borrow())
@@ -2029,10 +2039,7 @@ impl Interpreter {
         };
         match popped {
             Some(Ok(value)) => Ok(Some(value)),
-            Some(Err(())) => Err(PyError::named(
-                "IndexError",
-                "pop from an empty deque".to_string(),
-            )),
+            Some(Err(())) => Err(empty_deque_pop_error()),
             None => Ok(None),
         }
     }

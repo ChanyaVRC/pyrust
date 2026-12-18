@@ -48,20 +48,22 @@ fn try_property_get_hit(
     entry: &crate::bytecode::PropertyGetCacheEntry,
     obj: crate::bytecode::Reg,
 ) -> Option<(Rc<pyrust_core::UserFunction>, Value)> {
-    let inst_rc = regs[obj as usize].as_py_instance_rc()?;
-    let inst = inst_rc.borrow();
-    let same_class = Rc::as_ptr(&inst.class) == entry.class_ptr.as_ptr();
-    let stamp_ok = pyrust_core::class_cache_stamp_matches(
-        inst.class.borrow().mutation_version.get(),
-        entry.class_version,
-        entry.epoch,
-    );
-    if !(same_class && stamp_ok) {
+    let obj_val = &regs[obj as usize];
+    let inst_rc = obj_val.as_py_instance_rc()?;
+    let hit = {
+        let inst = inst_rc.borrow();
+        Rc::as_ptr(&inst.class) == entry.class_ptr.as_ptr()
+            && pyrust_core::class_cache_stamp_matches(
+                inst.class.borrow().mutation_version.get(),
+                entry.class_version,
+                entry.epoch,
+            )
+    };
+    if !hit {
         return None;
     }
-    drop(inst);
     let fget = entry.fget.upgrade_user_function()?;
-    Some((fget, regs[obj as usize].clone()))
+    Some((fget, obj_val.clone()))
 }
 
 /// Result of probing/dispatching the `PyInstance` user-dunder / native-cmp
@@ -558,13 +560,13 @@ impl Interpreter {
                 }) => {
                     if let Some(inst_rc) = regs[obj as usize].as_py_instance_rc() {
                         let inst = inst_rc.borrow();
-                        let same_class = Rc::as_ptr(&inst.class) == class_ptr.as_ptr();
-                        let stamp_ok = pyrust_core::class_cache_stamp_matches(
-                            inst.class.borrow().mutation_version.get(),
-                            *class_version,
-                            *epoch,
-                        );
-                        if same_class && stamp_ok {
+                        if Rc::as_ptr(&inst.class) == class_ptr.as_ptr()
+                            && pyrust_core::class_cache_stamp_matches(
+                                inst.class.borrow().mutation_version.get(),
+                                *class_version,
+                                *epoch,
+                            )
+                        {
                             let name = code.names.get(name_idx as usize).map(|s| s.as_str());
                             match name.and_then(|n| inst.attrs.get_hinted(n, index_hint)) {
                                 Some(v) => AttrFastResult::Hit(v.clone()),
@@ -587,13 +589,13 @@ impl Interpreter {
                 Some(AttrCacheEntry::SlotAttr(entry)) => {
                     if let Some(inst_rc) = regs[obj as usize].as_py_instance_rc() {
                         let inst = inst_rc.borrow();
-                        let same_class = Rc::as_ptr(&inst.class) == entry.class_ptr.as_ptr();
-                        let stamp_ok = pyrust_core::class_cache_stamp_matches(
-                            inst.class.borrow().mutation_version.get(),
-                            entry.class_version,
-                            entry.epoch,
-                        );
-                        if same_class && stamp_ok {
+                        if Rc::as_ptr(&inst.class) == entry.class_ptr.as_ptr()
+                            && pyrust_core::class_cache_stamp_matches(
+                                inst.class.borrow().mutation_version.get(),
+                                entry.class_version,
+                                entry.epoch,
+                            )
+                        {
                             let value = match &entry.storage {
                                 crate::bytecode::SlotAttrStorage::Member(slot_id) => {
                                     // Unset slot — slow path raises AttributeError.
@@ -692,18 +694,16 @@ impl Interpreter {
                 Some(AttrCacheEntry::NativePropertyGet(entry)) => {
                     match regs[obj as usize].as_py_instance_rc() {
                         Some(inst_rc) if self.vm_hooks_flags & VM_HOOK_FRAME_EVENTS == 0 => {
-                            let inst = inst_rc.borrow();
-                            let same_class = Rc::as_ptr(&inst.class) == entry.class_ptr.as_ptr();
-                            let stamp_ok = pyrust_core::class_cache_stamp_matches(
-                                inst.class.borrow().mutation_version.get(),
-                                entry.class_version,
-                                entry.epoch,
-                            );
-                            drop(inst);
-                            match (same_class && stamp_ok)
-                                .then(|| entry.current_dispatch())
-                                .flatten()
-                            {
+                            let hit = {
+                                let inst = inst_rc.borrow();
+                                Rc::as_ptr(&inst.class) == entry.class_ptr.as_ptr()
+                                    && pyrust_core::class_cache_stamp_matches(
+                                        inst.class.borrow().mutation_version.get(),
+                                        entry.class_version,
+                                        entry.epoch,
+                                    )
+                            };
+                            match hit.then(|| entry.current_dispatch()).flatten() {
                                 Some(dispatch) => AttrFastResult::NativeProperty(
                                     dispatch,
                                     regs[obj as usize].clone(),
@@ -721,17 +721,19 @@ impl Interpreter {
                 Some(AttrCacheEntry::TupleItem(entry)) => {
                     if let Some(inst_rc) = regs[obj as usize].as_py_instance_rc() {
                         let inst = inst_rc.borrow();
-                        let same_class = Rc::as_ptr(&inst.class) == entry.class_ptr.as_ptr();
-                        let stamp_ok = pyrust_core::class_cache_stamp_matches(
-                            inst.class.borrow().mutation_version.get(),
-                            entry.class_version,
-                            entry.epoch,
-                        );
-                        let item = match inst.attrs.builtin_data().map(Value::kind) {
-                            Some(ValueKind::Tuple(items)) if same_class && stamp_ok => {
-                                items.get(entry.index).cloned()
-                            }
-                            _ => None,
+                        let item = if Rc::as_ptr(&inst.class) == entry.class_ptr.as_ptr()
+                            && pyrust_core::class_cache_stamp_matches(
+                                inst.class.borrow().mutation_version.get(),
+                                entry.class_version,
+                                entry.epoch,
+                            ) {
+                            inst.attrs
+                                .builtin_data()
+                                .and_then(Value::as_tuple)
+                                .and_then(|items| items.get(entry.index))
+                                .cloned()
+                        } else {
+                            None
                         };
                         item.map_or(AttrFastResult::Miss, AttrFastResult::Hit)
                     } else {
@@ -763,69 +765,66 @@ impl Interpreter {
                     // shadow, class not mutated, and the global class-mutation
                     // epoch unchanged (catches base-class mutations that don't
                     // bump the leaf class version).
-                    if let Some(inst_rc) = regs[obj as usize].as_py_instance_rc() {
+                    let obj_val = &regs[obj as usize];
+                    if let Some(inst_rc) = obj_val.as_py_instance_rc() {
                         let inst = inst_rc.borrow();
-                        let name_opt = code.names.get(name_idx as usize).map(|s| s.as_str());
-                        let same_class = Rc::as_ptr(&inst.class) == entry.class_ptr.as_ptr();
                         // If name_idx is somehow out of range (bytecode
                         // invariant violation), treat as a shadow present —
                         // forces slow path.
-                        let no_shadow = name_opt.is_some_and(|n| !inst.attrs.contains_key(n));
-                        let stamp_ok = pyrust_core::class_cache_stamp_matches(
-                            inst.class.borrow().mutation_version.get(),
-                            entry.class_version,
-                            entry.epoch,
-                        );
-                        if same_class && no_shadow && stamp_ok {
+                        let hit = Rc::as_ptr(&inst.class) == entry.class_ptr.as_ptr()
+                            && (inst.attrs.is_empty()
+                                || code
+                                    .names
+                                    .get(name_idx as usize)
+                                    .is_some_and(|n| !inst.attrs.contains_key(n.as_str())))
+                            && pyrust_core::class_cache_stamp_matches(
+                                inst.class.borrow().mutation_version.get(),
+                                entry.class_version,
+                                entry.epoch,
+                            );
+                        if hit {
                             // Rebind the unbound class attr to this instance —
                             // same logic as get_attr's regular path, but avoids
-                            // the MRO walk.
-                            let inst_rc_clone = Rc::clone(inst_rc);
-                            let class_rc = Rc::clone(&inst.class);
-                            drop(inst);
-                            enum Tag {
-                                Regular(std::rc::Rc<pyrust_core::UserFunction>),
-                                ClassMethod(std::rc::Rc<pyrust_core::UserFunction>),
-                                StaticMethod(std::rc::Rc<pyrust_core::UserFunction>),
-                                Builtin(Value),
-                                Other(Value),
-                                Dead,
-                            }
-                            // Upgrade regular Python functions directly to
-                            // their Rc backing. Reconstructing a temporary
-                            // opaque Value here would allocate once per
-                            // successful attribute-cache hit, only to unwrap it
-                            // immediately while binding.
+                            // the MRO walk. Upgrade regular Python functions
+                            // directly to their Rc backing and reuse the live
+                            // `obj_val` receiver handle via
+                            // `Value::bound_method_from_value` (zero extra
+                            // `POOL_OPAQUE` allocation, zero unused `Rc::clone`).
                             let unbound = &entry.value;
-                            let tag = match unbound.upgrade_user_function() {
-                                Some(function) => match function.kind {
-                                    UserFunctionKind::Regular => Tag::Regular(function),
-                                    UserFunctionKind::ClassMethod => Tag::ClassMethod(function),
-                                    UserFunctionKind::StaticMethod => Tag::StaticMethod(function),
+                            let bound = match unbound.upgrade_user_function() {
+                                Some(f) => match f.kind {
+                                    UserFunctionKind::Regular => {
+                                        drop(inst);
+                                        Some(Value::bound_method_from_value(f, obj_val.clone()))
+                                    }
+                                    UserFunctionKind::ClassMethod => {
+                                        let class_rc = Rc::clone(&inst.class);
+                                        drop(inst);
+                                        Some(Value::class_bound_method(f, class_rc))
+                                    }
+                                    UserFunctionKind::StaticMethod => {
+                                        drop(inst);
+                                        Some(if let Some(inner) = f.wrapped_func.as_ref() {
+                                            Value::user_function(Rc::clone(inner))
+                                        } else {
+                                            Value::with_function_kind(
+                                                f,
+                                                pyrust_core::UserFunctionKind::Regular,
+                                            )
+                                        })
+                                    }
                                     UserFunctionKind::Builtin(_) => {
-                                        unbound.upgrade().map(Tag::Builtin).unwrap_or(Tag::Dead)
+                                        let inst_rc_clone = Rc::clone(inst_rc);
+                                        drop(inst);
+                                        unbound
+                                            .upgrade()
+                                            .and_then(|u| bind_builtin_attribute(u, inst_rc_clone))
                                     }
                                 },
-                                None => unbound.upgrade().map(Tag::Other).unwrap_or(Tag::Dead),
-                            };
-                            let bound = match tag {
-                                Tag::Regular(f) => Some(Value::bound_method(f, inst_rc_clone)),
-                                Tag::ClassMethod(f) => Some(Value::class_bound_method(f, class_rc)),
-                                Tag::StaticMethod(f) => Some({
-                                    if let Some(inner) = f.wrapped_func.as_ref() {
-                                        Value::user_function(Rc::clone(inner))
-                                    } else {
-                                        Value::with_function_kind(
-                                            f,
-                                            pyrust_core::UserFunctionKind::Regular,
-                                        )
-                                    }
-                                }),
-                                Tag::Builtin(unbound) => {
-                                    bind_builtin_attribute(unbound, inst_rc_clone)
+                                None => {
+                                    drop(inst);
+                                    unbound.upgrade()
                                 }
-                                Tag::Other(unbound) => Some(unbound),
-                                Tag::Dead => None,
                             };
                             bound.map_or(AttrFastResult::Miss, AttrFastResult::Hit)
                         } else {
