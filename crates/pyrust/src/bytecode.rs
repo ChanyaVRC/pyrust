@@ -16,10 +16,10 @@ mod instruction;
 pub(crate) mod validate;
 
 pub use cache::{
-    AttrCacheEntry, KW_SLOT_VARKW, KwCallCacheEntry, KwCallExArgsCache, KwCallExSimpleCache,
-    KwCallSimpleCache, KwCallVariadicCache, NativeClassMethodCacheEntry, NativeSlotRead,
-    NativeSlotUnset, PolyAttrStorage, PropertyGetCacheEntry, SetInstanceAttrCacheEntry,
-    SlotAttrCacheEntry, SlotAttrStorage, TupleItemCacheEntry,
+    AttrCacheEntry, InlinePropGetter, KW_SLOT_VARKW, KwCallCacheEntry, KwCallExArgsCache,
+    KwCallExSimpleCache, KwCallSimpleCache, KwCallVariadicCache, NativeClassMethodCacheEntry,
+    NativeSlotRead, NativeSlotUnset, PolyAttrStorage, PropertyGetCacheEntry,
+    SetInstanceAttrCacheEntry, SlotAttrCacheEntry, SlotAttrStorage, TupleItemCacheEntry,
 };
 pub(crate) use cache::{
     AttrCacheReceiver, BINOP_SPEC_THRESHOLD, BinOpCacheEntry, BinopTypeTag,

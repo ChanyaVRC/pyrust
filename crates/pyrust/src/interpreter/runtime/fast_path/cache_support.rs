@@ -177,6 +177,60 @@ fn attr_site_transition(
     Some(AttrCacheEntry::megamorphic())
 }
 
+/// Classify a plain `@property` getter for the zero-frame inline fast path
+/// (#4228).
+///
+/// Only plain 1-arg `Regular` functions (`trampoline_arity == 1`, no
+/// `self_bind`, no closure captures, no exception handlers, non-generator,
+/// non-coroutine, not `__code__`-rebound, parameter `0` bound directly to
+/// register `0`) whose bytecode is literally `[GetAttr(dst, 0, idx), Return(dst)]`
+/// or `[ReturnNone]` qualify. Stores only scalar indices/discriminants (zero
+/// strong `Value` or `Rc<FnCode>` references).
+#[inline]
+fn classify_inline_prop_getter(fget: &Value) -> crate::bytecode::InlinePropGetter {
+    use crate::bytecode::{InlinePropGetter, Insn};
+    let ValueKind::UserFunction(f) = fget.kind() else {
+        return InlinePropGetter::None;
+    };
+    if !matches!(f.kind, pyrust_core::UserFunctionKind::Regular)
+        || f.trampoline_arity.get() != 1
+        || f.self_bind.is_some()
+        || !f.closure_cells.is_empty()
+        || f.code_rebound.get()
+    {
+        return InlinePropGetter::None;
+    }
+    let Some(fget_code) = f
+        .precompiled_code
+        .as_deref()
+        .and_then(|code| code.downcast_ref::<crate::bytecode::FnCode>())
+    else {
+        return InlinePropGetter::None;
+    };
+    if fget_code.has_exc_handlers || fget_code.is_generator || fget_code.is_coroutine {
+        return InlinePropGetter::None;
+    }
+    match fget_code.insns.as_slice() {
+        [Insn::GetAttr(dst, 0, inner_name_idx), Insn::Return(ret_reg)]
+            if dst == ret_reg
+                && matches!(f.param_binds.as_slice(), [pyrust_core::ParamBind::Reg(0)]) =>
+        {
+            InlinePropGetter::SelfAttr {
+                inner_name_idx: *inner_name_idx,
+            }
+        }
+        [Insn::ReturnNone]
+            if matches!(
+                f.param_binds.as_slice(),
+                [pyrust_core::ParamBind::Reg(_) | pyrust_core::ParamBind::None]
+            ) =>
+        {
+            InlinePropGetter::ReturnNone
+        }
+        _ => InlinePropGetter::None,
+    }
+}
+
 /// Cache-fill for the `GetAttr` inline cache, called from `exec_get_attr`'s
 /// slow-path Miss arm. `#[inline(always)]` keeps cache maintenance adjacent to
 /// the hot opcode path (a `#[cold]` out-of-line split was measured to regress
@@ -297,12 +351,14 @@ fn fill_get_attr_cache(code: &crate::bytecode::FnCode, pc: usize, name: &str, ob
                     AttrCacheEntry::class_attr(&inst.class, class_version, epoch, &value)
                 }
                 ReadAttributeCachePlan::Property(fget) => {
+                    let inline_getter = classify_inline_prop_getter(&fget);
                     let fget = pyrust_core::WeakValueCache::new(&fget)?;
                     AttrCacheEntry::PropertyGet(Box::new(PropertyGetCacheEntry {
                         class_ptr,
                         class_version,
                         epoch,
                         fget,
+                        inline_getter,
                     }))
                 }
                 ReadAttributeCachePlan::NativeProperty {

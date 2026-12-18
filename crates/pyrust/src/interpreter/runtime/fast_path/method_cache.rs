@@ -349,10 +349,11 @@ impl Interpreter {
         Ok(Some(r?))
     }
 
-    /// Trampoline-resolution fast path for `Base.f(o, x)` (#3568, #4200): a
-    /// pre-matched class-object receiver whose call site holds a valid
-    /// `ClassObjAttr` entry resolving to a `Regular` Python function.
-    #[inline]
+    /// Trampoline-resolution fast path for `Base.f(o, x)` (#3568, #4200, #4228):
+    /// a pre-matched class-object receiver whose call site holds a valid
+    /// `ClassObjAttr` entry resolving to a `Regular` Python function with no
+    /// `self_bind`.
+    #[inline(always)]
     pub(super) fn resolve_class_function_cached_class(
         &self,
         class: &Rc<std::cell::RefCell<pyrust_core::PyClass>>,
@@ -364,25 +365,23 @@ impl Interpreter {
         let Some(AttrCacheEntry::ClassObjAttr(entry)) = cache.get(call_site_pc) else {
             return None;
         };
-        if Rc::as_ptr(class) != entry.class_ptr.as_ptr() {
+        if Rc::as_ptr(class) != entry.class_ptr.as_ptr()
+            || entry.epoch == u64::MAX
+            || pyrust_core::class_epoch() != entry.epoch
+        {
             return None;
         }
+        let tramp_func = entry.tramp_func.as_ref()?;
         let valid = {
             let borrowed = class.borrow();
-            pyrust_core::class_cache_stamp_matches(
-                borrowed.mutation_version.get(),
-                entry.class_version,
-                entry.epoch,
-            ) && crate::bytecode::class_metaclass_ptr(&borrowed) == entry.metaclass_ptr
+            entry.class_version != u64::MAX
+                && borrowed.mutation_version.get() == entry.class_version
+                && crate::bytecode::class_metaclass_ptr(&borrowed) == entry.metaclass_ptr
         };
         if !valid {
             return None;
         }
-        let f = entry.value.upgrade_user_function()?;
-        // Names the function itself in a register (`self_bind`) need the
-        // plain-call binder; the tramp method entry does not model it.
-        (matches!(f.kind, pyrust_core::UserFunctionKind::Regular) && f.self_bind.is_none())
-            .then_some(f)
+        tramp_func.upgrade()
     }
 
     /// Borrowed-instance core for `resolve_method_cached` /

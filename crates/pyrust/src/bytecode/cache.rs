@@ -12,9 +12,9 @@ mod user_dunder;
 pub use attr::AttrCacheEntry;
 pub(crate) use attr::{AttrCacheReceiver, ModuleCallTarget, class_metaclass_ptr};
 pub use attr::{
-    NativeClassMethodCacheEntry, NativeSlotRead, NativeSlotUnset, PolyAttrStorage,
-    PropertyGetCacheEntry, SetInstanceAttrCacheEntry, SlotAttrCacheEntry, SlotAttrStorage,
-    TupleItemCacheEntry,
+    InlinePropGetter, NativeClassMethodCacheEntry, NativeSlotRead, NativeSlotUnset,
+    PolyAttrStorage, PropertyGetCacheEntry, SetInstanceAttrCacheEntry, SlotAttrCacheEntry,
+    SlotAttrStorage, TupleItemCacheEntry,
 };
 pub(crate) use binop::{BINOP_SPEC_THRESHOLD, BinOpCacheEntry, BinopTypeTag};
 pub(crate) use builtin_method::{

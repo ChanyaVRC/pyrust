@@ -645,6 +645,7 @@ fn property_get_entry_holds_getter_weakly_and_stays_compact() {
         class_version: 2,
         epoch: 5,
         fget: pyrust_core::WeakValueCache::new(&fget).expect("function getter is cacheable"),
+        inline_getter: super::InlinePropGetter::None,
     }));
     assert!(format!("{entry:?}").starts_with("PropertyGet("));
     let AttrCacheEntry::PropertyGet(payload) = &entry else {
@@ -2645,4 +2646,121 @@ assert read_fs_const() == 777
     ));
 
     let _ = std::fs::remove_dir_all(&temp_dir);
+}
+
+#[test]
+fn inline_property_getter_and_class_obj_tramp_func_cache_4228() {
+    use super::InlinePropGetter;
+    use crate::bytecode::Insn;
+    use crate::interpreter::Interpreter;
+
+    let mut interp = Interpreter::default();
+    interp
+        .exec_source(
+            r#"
+class Boxed:
+    def __init__(self, v):
+        self._x = v
+    @property
+    def x(self):
+        return self._x
+    @property
+    def nothing(self):
+        return None
+    @property
+    def implicit_none(self):
+        pass
+    @property
+    def computed(self):
+        return self._x + 1
+
+class Slotted:
+    __slots__ = ("_x",)
+    def __init__(self, v):
+        self._x = v
+    @property
+    def x(self):
+        return self._x
+
+class Base:
+    def f(self, v):
+        return self._x + v
+
+def read_boxed_x(o):
+    return o.x
+def read_boxed_none(o):
+    return o.nothing
+def read_boxed_pass(o):
+    return o.implicit_none
+def read_boxed_computed(o):
+    return o.computed
+def read_slotted_x(o):
+    return o.x
+def call_base_f(o, v):
+    return Base.f(o, v)
+
+b = Boxed(10)
+s = Slotted(20)
+for _ in range(3):
+    assert read_boxed_x(b) == 10
+    assert read_boxed_none(b) is None
+    assert read_boxed_pass(b) is None
+    assert read_boxed_computed(b) == 11
+    assert read_slotted_x(s) == 20
+    assert call_base_f(b, 5) == 15
+"#,
+            None,
+            None,
+        )
+        .unwrap();
+
+    let mut first_attr_entry = |fn_name: &str| -> Option<AttrCacheEntry> {
+        let f = interp.eval_source(fn_name, None, None).unwrap();
+        let pyrust_core::ValueKind::UserFunction(uf) = f.kind() else {
+            panic!("{fn_name} should be a UserFunction");
+        };
+        let code = uf
+            .precompiled_code
+            .as_deref()
+            .and_then(|c| c.downcast_ref::<crate::bytecode::FnCode>())
+            .expect("precompiled FnCode");
+        let pc = code
+            .insns
+            .iter()
+            .position(|i| matches!(i, Insn::GetAttr(..) | Insn::CallMethod { .. }))
+            .expect("expected GetAttr or CallMethod site");
+        code.attr_cache.borrow().get(pc).cloned()
+    };
+
+    assert!(matches!(
+        first_attr_entry("read_boxed_x"),
+        Some(AttrCacheEntry::PropertyGet(ref e))
+            if matches!(e.inline_getter, InlinePropGetter::SelfAttr { .. })
+    ));
+    assert!(matches!(
+        first_attr_entry("read_slotted_x"),
+        Some(AttrCacheEntry::PropertyGet(ref e))
+            if matches!(e.inline_getter, InlinePropGetter::SelfAttr { .. })
+    ));
+    assert!(matches!(
+        first_attr_entry("read_boxed_none"),
+        Some(AttrCacheEntry::PropertyGet(ref e))
+            if matches!(e.inline_getter, InlinePropGetter::ReturnNone)
+    ));
+    assert!(matches!(
+        first_attr_entry("read_boxed_pass"),
+        Some(AttrCacheEntry::PropertyGet(ref e))
+            if matches!(e.inline_getter, InlinePropGetter::ReturnNone)
+    ));
+    assert!(matches!(
+        first_attr_entry("read_boxed_computed"),
+        Some(AttrCacheEntry::PropertyGet(ref e))
+            if matches!(e.inline_getter, InlinePropGetter::None)
+    ));
+    assert!(matches!(
+        first_attr_entry("call_base_f"),
+        Some(AttrCacheEntry::ClassObjAttr(ref e))
+            if e.tramp_func.as_ref().and_then(|w| w.upgrade()).is_some()
+    ));
+    assert!(std::mem::size_of::<AttrCacheEntry>() <= 32);
 }
