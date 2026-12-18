@@ -85,7 +85,10 @@ impl Value {
                 Opaque::PyModule(m) => ValueKind::PyModule(m),
                 Opaque::BoundMethod {
                     function, receiver, ..
-                } => ValueKind::BoundMethod { function, receiver },
+                } => ValueKind::BoundMethod {
+                    function,
+                    receiver: unsafe { receiver.py_instance_rc_unchecked() },
+                },
                 Opaque::ClassBoundMethod {
                     function, class, ..
                 } => ValueKind::ClassBoundMethod { function, class },

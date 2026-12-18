@@ -359,7 +359,8 @@ impl PyDict {
                 PyKeyHasher::hash_str(key.as_str().unwrap_or("")),
                 "precomputed const-key hash mismatch"
             );
-            if !needs_gc_track && value_gc_may_be_tracked(value) {
+            if !needs_gc_track && value.may_hold_references() && value_gc_may_be_tracked_heap(value)
+            {
                 needs_gc_track = true;
             }
             match self.entries.raw_entry_mut_v1().from_hash(*hash, |_| false) {
@@ -418,7 +419,8 @@ impl PyDict {
                 PyKeyHasher::hash_str(key.as_str().unwrap_or("")),
                 "precomputed const-key hash mismatch"
             );
-            if !needs_gc_track && value_gc_may_be_tracked(value) {
+            if !needs_gc_track && value.may_hold_references() && value_gc_may_be_tracked_heap(value)
+            {
                 needs_gc_track = true;
             }
             let key_str = key.as_str().unwrap_or("");
@@ -470,7 +472,7 @@ impl PyDict {
             let key = key_val
                 .as_inline_int()
                 .expect("caller verified inline int keys");
-            if !needs_gc_track && value_gc_may_be_tracked(val) {
+            if !needs_gc_track && val.may_hold_references() && value_gc_may_be_tracked_heap(val) {
                 needs_gc_track = true;
             }
             let (_, replaced) = self.entries.insert_full(PyKey::Int(key), val.clone());

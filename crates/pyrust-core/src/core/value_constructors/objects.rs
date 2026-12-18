@@ -1013,10 +1013,7 @@ impl Value {
         let tb_key = crate::intern_attr_key("__traceback__");
         Rc::new(RefCell::new(PyInstance {
             class,
-            attrs: InstanceAttrs::from_native_slots(
-                [(args_key, args), (tb_key, Value::none())],
-                min_slot_cap,
-            ),
+            attrs: InstanceAttrs::from_exc_base_slots(args_key, tb_key, args, min_slot_cap),
         }))
     }
 
@@ -1066,13 +1063,8 @@ impl Value {
         let tb_key = crate::intern_attr_key("__traceback__");
         Rc::new(RefCell::new(PyInstance {
             class,
-            attrs: InstanceAttrs::from_native_slots(
-                [
-                    (args_key, args),
-                    (tb_key, Value::none()),
-                    (value_key, value),
-                ],
-                3,
+            attrs: InstanceAttrs::from_exc_stop_iter_slots(
+                args_key, tb_key, value_key, args, value,
             ),
         }))
     }
@@ -1100,11 +1092,10 @@ impl Value {
             }
             None => Rc::new(RefCell::new(PyInstance {
                 class,
-                attrs: InstanceAttrs::from_native_slots(
-                    [
-                        (Rc::clone(args_key), args),
-                        (Rc::clone(tb_key), Value::none()),
-                    ],
+                attrs: InstanceAttrs::from_exc_base_slots(
+                    Rc::clone(args_key),
+                    Rc::clone(tb_key),
+                    args,
                     min_slot_cap,
                 ),
             })),
@@ -1146,13 +1137,12 @@ impl Value {
                 }
                 None => Rc::new(RefCell::new(PyInstance {
                     class,
-                    attrs: InstanceAttrs::from_native_slots(
-                        [
-                            (Rc::clone(args_key), args),
-                            (Rc::clone(tb_key), Value::none()),
-                            (Rc::clone(value_key), value),
-                        ],
-                        3,
+                    attrs: InstanceAttrs::from_exc_stop_iter_slots(
+                        Rc::clone(args_key),
+                        Rc::clone(tb_key),
+                        Rc::clone(value_key),
+                        args,
+                        value,
                     ),
                 })),
             },
@@ -1166,6 +1156,18 @@ impl Value {
     }
 
     pub fn bound_method(function: Rc<UserFunction>, receiver: Rc<RefCell<PyInstance>>) -> Self {
+        Self::bound_method_from_value(function, Value::py_instance(receiver))
+    }
+
+    /// Construct a bound method directly from an existing `Opaque::PyInstance`
+    /// [`Value`], cloning the receiver handle with zero extra `POOL_OPAQUE`
+    /// allocation when the caller already holds the receiver `Value`.
+    #[inline]
+    pub fn bound_method_from_value(function: Rc<UserFunction>, receiver: Value) -> Self {
+        debug_assert!(
+            receiver.as_py_instance_rc().is_some(),
+            "Value::bound_method_from_value requires an Opaque::PyInstance receiver"
+        );
         Value::opaque(Opaque::BoundMethod {
             function,
             receiver,

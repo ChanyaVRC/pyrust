@@ -88,6 +88,22 @@ const INSTANCE_DICT_BITS: u8 = INSTANCE_DICT_EXPOSED_BIT | INSTANCE_DICT_TRACKED
 /// `mark_finalized` needs zero heap allocation, and `InstanceAttrsAux` stays
 /// exactly 112 bytes.
 const INSTANCE_FINALIZED_BIT: u8 = 4;
+/// Bits 3..=4 of `InstanceAttrs::dict_gc_flags`: exact native-slot shape tag
+/// for standard exception pool recycling (#4212).
+///
+/// - `0` (`EXC_SLOT_SHAPE_NONE`): unknown / non-standard native slots (fall
+///   back to slot-name checks on recycle).
+/// - `1` (`EXC_SLOT_SHAPE_BASE`): `aux.native_slots` has length 2 with exact
+///   keys `["args", "__traceback__"]`.
+/// - `2` (`EXC_SLOT_SHAPE_STOP_ITER`): `aux.native_slots` has length 3 with
+///   exact keys `["args", "__traceback__", "value"]`.
+///
+/// Any structural mutation to `native_slots` (pushing a new slot, removing a
+/// slot, or GC clearing) clears these bits back to `EXC_SLOT_SHAPE_NONE`.
+const EXC_SLOT_SHAPE_SHIFT: u8 = 3;
+const EXC_SLOT_SHAPE_MASK: u8 = 0b11 << EXC_SLOT_SHAPE_SHIFT;
+const EXC_SLOT_SHAPE_BASE: u8 = 1 << EXC_SLOT_SHAPE_SHIFT;
+const EXC_SLOT_SHAPE_STOP_ITER: u8 = 2 << EXC_SLOT_SHAPE_SHIFT;
 
 impl Default for InstanceAttrs {
     #[inline]
@@ -525,7 +541,9 @@ impl InstanceAttrs {
     /// triggered by releasing attribute values cannot contend on the pools.
     pub(crate) fn reset_for_pool_recycle(&mut self) -> InstancePoolLane {
         gc_untrack(&self.gc);
-        self.dict_gc_flags.set(0);
+        let flags = self.dict_gc_flags.get_mut();
+        let exc_shape = *flags & EXC_SLOT_SHAPE_MASK;
+        *flags = 0;
         if !self.dict_ref.is_unset() {
             let old_dict = std::mem::replace(&mut self.dict_ref, Value::unset());
             drop(old_dict);
@@ -548,6 +566,38 @@ impl InstanceAttrs {
         }
         aux.native_state.take().recycle_or_drop();
         aux.member_slots.clear();
+        match exc_shape {
+            EXC_SLOT_SHAPE_BASE => {
+                debug_assert_eq!(aux.native_slots.len(), 2);
+                debug_assert_eq!(aux.native_slots[0].0.as_ref(), "args");
+                debug_assert_eq!(aux.native_slots[1].0.as_ref(), "__traceback__");
+                let old_args = std::mem::replace(&mut aux.native_slots[0].1, Value::unset());
+                drop(old_args);
+                if !aux.native_slots[1].1.is_none() {
+                    let old_tb = std::mem::replace(&mut aux.native_slots[1].1, Value::none());
+                    drop(old_tb);
+                }
+                return InstancePoolLane::Exc;
+            }
+            EXC_SLOT_SHAPE_STOP_ITER => {
+                debug_assert_eq!(aux.native_slots.len(), 3);
+                debug_assert_eq!(aux.native_slots[0].0.as_ref(), "args");
+                debug_assert_eq!(aux.native_slots[1].0.as_ref(), "__traceback__");
+                debug_assert_eq!(aux.native_slots[2].0.as_ref(), "value");
+                let old_args = std::mem::replace(&mut aux.native_slots[0].1, Value::unset());
+                drop(old_args);
+                if !aux.native_slots[1].1.is_none() {
+                    let old_tb = std::mem::replace(&mut aux.native_slots[1].1, Value::none());
+                    drop(old_tb);
+                }
+                if !aux.native_slots[2].1.is_none() {
+                    let old_val = std::mem::replace(&mut aux.native_slots[2].1, Value::none());
+                    drop(old_val);
+                }
+                return InstancePoolLane::StopIter;
+            }
+            _ => {}
+        }
         let native_cap = aux.native_slots.capacity();
         if native_cap == 0 {
             return InstancePoolLane::Aux;
@@ -614,17 +664,29 @@ impl InstanceAttrs {
         if min_slot_cap > 2 && min_slot_cap > slots.capacity() {
             slots.reserve(min_slot_cap - 2);
         }
+        debug_assert_eq!(*self.dict_gc_flags.get_mut(), 0);
+        *self.dict_gc_flags.get_mut() = EXC_SLOT_SHAPE_BASE;
     }
 
     /// Append a third native slot (e.g. `"value"`) to a recycled
     /// `POOL_INSTANCE_EXC` instance when `POOL_INSTANCE_STOP_ITER` missed (#4166).
     #[inline]
     pub(crate) fn push_recycled_exc_slot(&mut self, key: Rc<str>, val: Value) {
-        self.aux
+        let slots = &mut self
+            .aux
             .as_mut()
             .expect("recycled POOL_INSTANCE_EXC entry owns aux")
-            .native_slots
-            .push((key, val));
+            .native_slots;
+        slots.push((key, val));
+        let flags = self.dict_gc_flags.get_mut();
+        if (*flags & EXC_SLOT_SHAPE_MASK) == EXC_SLOT_SHAPE_BASE
+            && slots.len() == 3
+            && slots[2].0.as_ref() == "value"
+        {
+            *flags = (*flags & !EXC_SLOT_SHAPE_MASK) | EXC_SLOT_SHAPE_STOP_ITER;
+        } else {
+            *flags &= !EXC_SLOT_SHAPE_MASK;
+        }
     }
 
     /// Reinitialize a parked `POOL_INSTANCE_STOP_ITER` instance's pre-keyed
@@ -648,6 +710,8 @@ impl InstanceAttrs {
         if !value_val.is_none() {
             slots[2].1 = value_val;
         }
+        debug_assert_eq!(*self.dict_gc_flags.get_mut(), 0);
+        *self.dict_gc_flags.get_mut() = EXC_SLOT_SHAPE_STOP_ITER;
     }
 
     /// Reinitialize a parked `POOL_INSTANCE_EXC` instance's pre-keyed
@@ -660,6 +724,8 @@ impl InstanceAttrs {
         args_val: Value,
         min_slot_cap: usize,
     ) {
+        debug_assert_eq!(args_key.as_ref(), "args");
+        debug_assert_eq!(tb_key.as_ref(), "__traceback__");
         let slots = &mut self
             .aux
             .as_mut()
@@ -678,6 +744,8 @@ impl InstanceAttrs {
         if min_slot_cap > slots.capacity() {
             slots.reserve(min_slot_cap - 2);
         }
+        debug_assert_eq!(*self.dict_gc_flags.get_mut(), 0);
+        *self.dict_gc_flags.get_mut() = EXC_SLOT_SHAPE_BASE;
     }
 
     /// Reinitialize a parked `POOL_INSTANCE_EXC` instance for `StopIteration`
@@ -691,12 +759,14 @@ impl InstanceAttrs {
         args_val: Value,
         value_val: Value,
     ) {
+        debug_assert_eq!(value_key.as_ref(), "value");
         self.init_recycled_exc_base(args_key, tb_key, args_val, 3);
         self.aux
             .as_mut()
             .expect("recycled POOL_INSTANCE_EXC entry owns aux")
             .native_slots
             .push((Rc::clone(value_key), value_val));
+        *self.dict_gc_flags.get_mut() = EXC_SLOT_SHAPE_STOP_ITER;
     }
 
     /// Reinitialize a parked `POOL_INSTANCE_AUX` instance with an inline
@@ -801,6 +871,48 @@ impl InstanceAttrs {
             gc: GcLink::new(),
             dict_gc_flags: Cell::new(0),
         }
+    }
+
+    /// Construct standard `BaseException`-layout slot storage tagged with
+    /// `EXC_SLOT_SHAPE_BASE` so pool recycling skips string comparisons (#4212).
+    #[inline]
+    pub(crate) fn from_exc_base_slots(
+        args_key: Rc<str>,
+        tb_key: Rc<str>,
+        args: Value,
+        min_slot_cap: usize,
+    ) -> Self {
+        debug_assert_eq!(args_key.as_ref(), "args");
+        debug_assert_eq!(tb_key.as_ref(), "__traceback__");
+        let mut attrs =
+            Self::from_native_slots([(args_key, args), (tb_key, Value::none())], min_slot_cap);
+        *attrs.dict_gc_flags.get_mut() = EXC_SLOT_SHAPE_BASE;
+        attrs
+    }
+
+    /// Construct standard `StopIteration`-layout slot storage tagged with
+    /// `EXC_SLOT_SHAPE_STOP_ITER` so pool recycling skips string comparisons (#4212).
+    #[inline]
+    pub(crate) fn from_exc_stop_iter_slots(
+        args_key: Rc<str>,
+        tb_key: Rc<str>,
+        value_key: Rc<str>,
+        args: Value,
+        value: Value,
+    ) -> Self {
+        debug_assert_eq!(args_key.as_ref(), "args");
+        debug_assert_eq!(tb_key.as_ref(), "__traceback__");
+        debug_assert_eq!(value_key.as_ref(), "value");
+        let mut attrs = Self::from_native_slots(
+            [
+                (args_key, args),
+                (tb_key, Value::none()),
+                (value_key, value),
+            ],
+            3,
+        );
+        *attrs.dict_gc_flags.get_mut() = EXC_SLOT_SHAPE_STOP_ITER;
+        attrs
     }
 
     /// True once an `instance_dict` proxy has been exposed for this instance's
@@ -953,6 +1065,7 @@ impl InstanceAttrs {
         {
             return Some(std::mem::replace(old, value));
         }
+        *self.dict_gc_flags.get_mut() &= !EXC_SLOT_SHAPE_MASK;
         aux.native_slots.push((intern_attr_key(name), value));
         None
     }
@@ -965,6 +1078,7 @@ impl InstanceAttrs {
             .iter()
             .position(|(key, _)| key.as_ref() == name)?;
         let removed = aux.native_slots.remove(pos).1;
+        *self.dict_gc_flags.get_mut() &= !EXC_SLOT_SHAPE_MASK;
         self.drop_empty_aux();
         Some(removed)
     }
@@ -1686,6 +1800,7 @@ impl InstanceAttrs {
     /// while preserving `gc` and the PEP 442 `finalized` flag. Returned values
     /// must be dropped after releasing the `RefCell<PyInstance>` borrow.
     pub(crate) fn gc_clear_detached(&mut self) -> impl Sized + use<> {
+        *self.dict_gc_flags.get_mut() &= !EXC_SLOT_SHAPE_MASK;
         let entries = std::mem::take(&mut self.entries);
         let dict_ref = std::mem::replace(&mut self.dict_ref, Value::unset());
         let (native_slots, native_state, member_slots, builtin_data) =

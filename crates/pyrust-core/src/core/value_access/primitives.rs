@@ -5,18 +5,9 @@ impl Value {
         (self.0 & PAYLOAD_MASK) as *const u8
     }
 
-    unsafe fn str_as_bytes(&self) -> &[u8] {
-        // Inline (SSO, #2832): the bytes live in this value's own NaN-box
-        // payload, starting one byte in (past the marker/length byte).  The
-        // returned slice borrows from `self`, so its lifetime is bounded by
-        // `&self` — sound because a moved value can't be borrowed concurrently.
-        if str_is_inline_bits(self.0) {
-            let len = ((self.0 >> 1) & 0b111) as usize;
-            unsafe {
-                let ptr = (&self.0 as *const u64 as *const u8).add(1);
-                return std::slice::from_raw_parts(ptr, len);
-            }
-        }
+    #[inline(always)]
+    unsafe fn str_heap_as_bytes(&self) -> &[u8] {
+        debug_assert!(self.is_str() && !str_is_inline_bits(self.0));
         unsafe {
             let hdr = self.str_hdr();
             let sub_len = *(hdr.add(4) as *const u32) as usize;
@@ -30,8 +21,50 @@ impl Value {
         }
     }
 
+    /// Borrow the UTF-8 `&str` of a heap-allocated (non-inline) `TAG_STR`
+    /// [`Value`] without re-checking `is_str()` or `str_is_inline_bits()`.
+    ///
+    /// # Safety
+    /// Caller must guarantee `self` is a live `TAG_STR` value with
+    /// `!str_is_inline_bits(self.0)`.
+    #[inline(always)]
+    pub(crate) unsafe fn str_heap_as_str(&self) -> &str {
+        unsafe { std::str::from_utf8_unchecked(self.str_heap_as_bytes()) }
+    }
+
+    unsafe fn str_as_bytes(&self) -> &[u8] {
+        // Inline (SSO, #2832): the bytes live in this value's own NaN-box
+        // payload, starting one byte in (past the marker/length byte).  The
+        // returned slice borrows from `self`, so its lifetime is bounded by
+        // `&self` — sound because a moved value can't be borrowed concurrently.
+        if str_is_inline_bits(self.0) {
+            let len = ((self.0 >> 1) & 0b111) as usize;
+            unsafe {
+                let ptr = (&self.0 as *const u64 as *const u8).add(1);
+                return std::slice::from_raw_parts(ptr, len);
+            }
+        }
+        unsafe { self.str_heap_as_bytes() }
+    }
+
     unsafe fn str_as_str(&self) -> &str {
         unsafe { std::str::from_utf8_unchecked(self.str_as_bytes()) }
+    }
+
+    /// Borrow the inner `Rc<RefCell<PyInstance>>` of a `Value` known by
+    /// construction invariant to be `TAG_OPAQUE` wrapping `Opaque::PyInstance`
+    /// (e.g. `Opaque::BoundMethod::receiver`).
+    ///
+    /// # Safety
+    /// Caller must guarantee `self` is a live `TAG_OPAQUE` value whose payload
+    /// is `Opaque::PyInstance`.
+    #[inline(always)]
+    unsafe fn py_instance_rc_unchecked(&self) -> &Rc<RefCell<PyInstance>> {
+        debug_assert!(top16(self.0) == TAG_OPAQUE);
+        match unsafe { &*self.opaque_ptr() } {
+            Opaque::PyInstance(rc) => rc,
+            _ => unreachable!("expected Opaque::PyInstance receiver"),
+        }
     }
 
     /// Raw pointer to the shared [`TupleInner`] backing.  Caller must guarantee

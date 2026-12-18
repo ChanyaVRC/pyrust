@@ -1586,4 +1586,214 @@ mod tests {
         .join()
         .expect("thread teardown dropping UserFunction must not panic");
     }
+
+    #[test]
+    fn bound_method_from_value_shares_receiver_slot_and_preserves_refcount_weakref_and_finalizer() {
+        use std::cell::RefCell;
+        use std::rc::Rc;
+
+        std::thread::spawn(|| {
+            let mut cls_attrs = indexmap::IndexMap::new();
+            cls_attrs.insert("__del__".to_string(), crate::Value::none());
+            let cls = Rc::new(RefCell::new(crate::PyClass::new(
+                "FinalizableMethodOwner",
+                "FinalizableMethodOwner",
+                None,
+                cls_attrs,
+            )));
+            crate::arm_finalizers();
+
+            let func = crate::UserFunction::new_regular_pooled(
+                Rc::new(crate::FnColdMeta::empty("m", "FinalizableMethodOwner.m")),
+                crate::Value::none(),
+                crate::Value::none(),
+                crate::UserFunctionAnnotations::Empty,
+                crate::UserFunctionParams::empty(),
+                Rc::new(Vec::new()),
+                0,
+                crate::UserFunction::TRAMPOLINE_INELIGIBLE,
+                None,
+                crate::Environment::new(None),
+                smallvec::SmallVec::new(),
+                false,
+                None,
+                None,
+            );
+
+            let (inst, _) = crate::Value::py_instance_plain_tracked(Rc::clone(&cls));
+            assert_eq!(inst.refcount(), 1);
+            let (weak_inst, _addr) =
+                crate::WeakTarget::downgrade_value(&inst).expect("instance supports weakref");
+
+            // `bound_method_from_value` allocates only 1 OpaqueSlot (for BoundMethod itself),
+            // cloning `inst`'s slot directly without allocating a second receiver slot.
+            let allocs_before = super::pool_opaque_alloc_count();
+            let bm = crate::Value::bound_method_from_value(Rc::clone(&func), inst.clone());
+            assert_eq!(super::pool_opaque_alloc_count(), allocs_before + 1);
+            assert_eq!(inst.refcount(), 2);
+
+            {
+                let (bm_fn, bm_recv) = bm.bound_method_parts().expect("bound method parts");
+                assert!(Rc::ptr_eq(bm_fn, &func));
+                assert!(bm_recv.is_identical_to(&inst));
+                let allocs_clone_before = super::pool_opaque_alloc_count();
+                let cloned_self = bm_recv.clone();
+                assert_eq!(super::pool_opaque_alloc_count(), allocs_clone_before);
+                assert_eq!(inst.refcount(), 3);
+                drop(cloned_self);
+            }
+            assert_eq!(inst.refcount(), 2);
+
+            // `ValueKind::BoundMethod` continues exposing the exact same `Rc<RefCell<PyInstance>>`.
+            if let crate::ValueKind::BoundMethod { function, receiver } = bm.kind() {
+                assert!(Rc::ptr_eq(function, &func));
+                assert!(Rc::ptr_eq(receiver, inst.as_py_instance_rc().unwrap()));
+            } else {
+                panic!("expected ValueKind::BoundMethod");
+            }
+
+            // Dropping `bm` while `inst` is still alive must NOT queue a finalizer.
+            let bm2 = crate::Value::bound_method_from_value(Rc::clone(&func), inst.clone());
+            assert_eq!(inst.refcount(), 3);
+            drop(bm2);
+            assert_eq!(inst.refcount(), 2);
+            assert!(!crate::has_pending_finalizers());
+            assert!(weak_inst.upgrade().is_some());
+
+            // Dropping `inst` leaves `bm` as the sole strong owner; weakref stays alive.
+            drop(inst);
+            assert!(!crate::has_pending_finalizers());
+            assert!(weak_inst.upgrade().is_some());
+
+            // Dropping `bm` releases the last reference to the instance and queues `__del__`.
+            drop(bm);
+            assert!(crate::has_pending_finalizers());
+            let pending = crate::take_pending_finalizers();
+            assert_eq!(pending.len(), 1);
+            assert!(weak_inst.upgrade().is_some());
+            drop(pending);
+            assert!(weak_inst.upgrade().is_none());
+        })
+        .join()
+        .expect("bound_method_from_value lifecycle test thread");
+    }
+
+    #[test]
+    fn exception_pool_recycle_tracks_standard_shapes_and_falls_back_on_custom_slots() {
+        use std::cell::RefCell;
+        use std::rc::Rc;
+
+        std::thread::spawn(|| {
+            let cls = Rc::new(RefCell::new(crate::PyClass::new(
+                "Exc",
+                "Exc",
+                None,
+                indexmap::IndexMap::new(),
+            )));
+
+            // 1. Standard BaseException shape recycles repeatedly via fast path.
+            let (e1, _) = crate::Value::py_instance_exc_base_pooled(
+                Rc::clone(&cls),
+                crate::Value::empty_tuple(),
+                2,
+            );
+            drop(e1);
+            assert_eq!(super::pool_instance_exc_len(), 1);
+
+            let (e2, _) = crate::Value::py_instance_exc_base_pooled(
+                Rc::clone(&cls),
+                crate::Value::tuple_from_slice(&[crate::Value::int(1)]),
+                2,
+            );
+            assert_eq!(super::pool_instance_exc_len(), 0);
+            // Adding inline attrs leaves native_slots shape intact and clears on recycle.
+            e2.as_py_instance_rc()
+                .unwrap()
+                .borrow_mut()
+                .attrs
+                .insert("custom", crate::Value::int(99));
+            drop(e2);
+            assert_eq!(super::pool_instance_exc_len(), 1);
+
+            // 2. Adding a custom native slot clears shape tag and falls back to truncating to 2 slots.
+            let (e3, _) = crate::Value::py_instance_exc_base_pooled(
+                Rc::clone(&cls),
+                crate::Value::empty_tuple(),
+                2,
+            );
+            assert_eq!(super::pool_instance_exc_len(), 0);
+            e3.as_py_instance_rc()
+                .unwrap()
+                .borrow_mut()
+                .attrs
+                .insert_slot("__notes__", crate::Value::list_empty());
+            drop(e3);
+            assert_eq!(super::pool_instance_exc_len(), 1);
+
+            let (e4, _) = crate::Value::py_instance_exc_base_pooled(
+                Rc::clone(&cls),
+                crate::Value::empty_tuple(),
+                2,
+            );
+            {
+                let rc = e4.as_py_instance_rc().unwrap();
+                let inst = rc.borrow();
+                assert_eq!(inst.attrs.slot_len(), 2);
+                assert!(inst.attrs.get_slot("__notes__").is_none());
+            }
+            // Removing a core slot clears shape tag and discards instead of corrupting POOL_INSTANCE_EXC.
+            e4.as_py_instance_rc()
+                .unwrap()
+                .borrow_mut()
+                .attrs
+                .shift_remove_slot("__traceback__");
+            drop(e4);
+            assert_eq!(super::pool_instance_exc_len(), 0);
+
+            // 3. StopIteration shape recycles cleanly both directly and with extra slots.
+            let (s1, _) = crate::Value::py_instance_exc_stop_iter_pooled(
+                Rc::clone(&cls),
+                crate::Value::empty_tuple(),
+                crate::Value::int(7),
+            );
+            drop(s1);
+            assert_eq!(super::pool_instance_stop_iter_len(), 1);
+
+            let (s2, _) = crate::Value::py_instance_exc_stop_iter_pooled(
+                Rc::clone(&cls),
+                crate::Value::empty_tuple(),
+                crate::Value::none(),
+            );
+            assert_eq!(super::pool_instance_stop_iter_len(), 0);
+            s2.as_py_instance_rc()
+                .unwrap()
+                .borrow_mut()
+                .attrs
+                .insert_slot("__cause__", crate::Value::none());
+            drop(s2);
+            assert_eq!(super::pool_instance_stop_iter_len(), 1);
+
+            let (s3, _) = crate::Value::py_instance_exc_stop_iter_pooled(
+                Rc::clone(&cls),
+                crate::Value::empty_tuple(),
+                crate::Value::int(11),
+            );
+            {
+                let rc = s3.as_py_instance_rc().unwrap();
+                let inst = rc.borrow();
+                assert_eq!(inst.attrs.slot_len(), 3);
+                assert!(inst.attrs.get_slot("__cause__").is_none());
+                assert_eq!(
+                    inst.attrs
+                        .get_slot("value")
+                        .and_then(crate::Value::as_inline_int),
+                    Some(11)
+                );
+            }
+            drop(s3);
+            assert_eq!(super::pool_instance_stop_iter_len(), 1);
+        })
+        .join()
+        .expect("exception shape recycle test thread");
+    }
 }
