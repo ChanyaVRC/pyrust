@@ -161,45 +161,80 @@ fn issubclass_plan_has_plain_target(class: &PyClass) -> bool {
 /// falls through to canonical `issubclass_check`.
 #[inline]
 pub(crate) fn issubclass_fast(cls: &Value, classinfo: &Value) -> Option<bool> {
-    let (
-        Some(pyrust_core::Opaque::PyClass(cls_rc)),
-        Some(pyrust_core::Opaque::PyClass(classinfo_rc)),
-    ) = (cls.as_opaque(), classinfo.as_opaque())
-    else {
+    let Some(pyrust_core::Opaque::PyClass(cls_rc)) = cls.as_opaque() else {
+        return None;
+    };
+    let Some(pyrust_core::Opaque::PyClass(classinfo_rc)) = classinfo.as_opaque() else {
         return None;
     };
     let is_plain = {
         let classinfo_borrowed = classinfo_rc.borrow();
-        if let Some(tag) = classinfo_borrowed.canonical_tag {
-            if tag == pyrust_core::CanonicalClassTag::Object {
-                return Some(true);
-            }
-            tag.is_primitive()
-        } else {
-            issubclass_plan_has_plain_target(&classinfo_borrowed)
+        match classinfo_borrowed.canonical_tag {
+            Some(pyrust_core::CanonicalClassTag::Object) => return Some(true),
+            Some(tag) => tag.is_primitive(),
+            None => issubclass_plan_has_plain_target(&classinfo_borrowed),
         }
     };
     if !is_plain {
         return None;
     }
-    Some(Rc::ptr_eq(cls_rc, classinfo_rc) || class_inherits_from_borrowing(cls_rc, classinfo_rc))
+    if Rc::ptr_eq(cls_rc, classinfo_rc) {
+        return Some(true);
+    }
+    Some(class_inherits_from_borrowing(cls_rc, classinfo_rc))
 }
 
 /// Non-cloning MRO base-chain search (excludes the universal `object` root,
 /// which callers check via `CanonicalClassTag::Object` without TLS access).
+///
+/// Fast-paths 0-hop (`base.is_none()`), 1-hop direct-base, and 2-hop
+/// single-inheritance checks inline without recursive calls, delegating deeper
+/// chains and multiple inheritance to [`class_inherits_from_borrowing_slow`].
 #[inline]
 fn class_inherits_from_borrowing(
     class: &Rc<RefCell<PyClass>>,
     expected: &Rc<RefCell<PyClass>>,
 ) -> bool {
     let borrowed = class.borrow();
+    if let Some(ref base) = borrowed.base {
+        if Rc::ptr_eq(base, expected) {
+            return true;
+        }
+        if borrowed.extra_bases.is_empty() {
+            let base_borrowed = base.borrow();
+            if let Some(ref grand) = base_borrowed.base {
+                if Rc::ptr_eq(grand, expected) {
+                    return true;
+                }
+                if base_borrowed.extra_bases.is_empty() {
+                    return class_inherits_from_borrowing_slow(grand, expected);
+                }
+            } else if base_borrowed.extra_bases.is_empty() {
+                return false;
+            }
+            drop(base_borrowed);
+            return class_inherits_from_borrowing_slow(base, expected);
+        }
+    } else if borrowed.extra_bases.is_empty() {
+        return false;
+    }
+    drop(borrowed);
+    class_inherits_from_borrowing_slow(class, expected)
+}
+
+#[inline(never)]
+fn class_inherits_from_borrowing_slow(
+    class: &Rc<RefCell<PyClass>>,
+    expected: &Rc<RefCell<PyClass>>,
+) -> bool {
+    let borrowed = class.borrow();
     if let Some(ref base) = borrowed.base
-        && (Rc::ptr_eq(base, expected) || class_inherits_from_borrowing(base, expected))
+        && (Rc::ptr_eq(base, expected) || class_inherits_from_borrowing_slow(base, expected))
     {
         return true;
     }
     for extra in &borrowed.extra_bases {
-        if Rc::ptr_eq(extra, expected) || class_inherits_from_borrowing(extra, expected) {
+        if Rc::ptr_eq(extra, expected) || class_inherits_from_borrowing_slow(extra, expected) {
             return true;
         }
     }
@@ -1322,6 +1357,32 @@ mod isinstance_fast_tests {
         record_issubclass_plain_target(&base_b, true);
         assert_eq!(issubclass_fast(&child_val, &a_val), Some(false));
         assert_eq!(issubclass_fast(&child_val, &b_val), Some(true));
+
+        // Multi-hop single inheritance and intermediate extra_bases.
+        let root = make_class("SubRoot", None);
+        let mid_mixin = make_class("SubMidMixin", None);
+        let mid = make_class("SubMid", Some(Rc::clone(&root)));
+        mid.borrow_mut().extra_bases.push(Rc::clone(&mid_mixin));
+        let leaf = make_class("SubLeaf", Some(Rc::clone(&mid)));
+        let deep = make_class("SubDeep", Some(Rc::clone(&leaf)));
+        let unrelated = make_class("SubUnrelated", None);
+        for c in [&root, &mid_mixin, &mid, &leaf, &deep, &unrelated] {
+            record_issubclass_plain_target(c, true);
+        }
+        let root_val = Value::py_class(Rc::clone(&root));
+        let mid_mixin_val = Value::py_class(Rc::clone(&mid_mixin));
+        let mid_val = Value::py_class(Rc::clone(&mid));
+        let leaf_val = Value::py_class(Rc::clone(&leaf));
+        let deep_val = Value::py_class(Rc::clone(&deep));
+        let unrelated_val = Value::py_class(Rc::clone(&unrelated));
+
+        assert_eq!(issubclass_fast(&leaf_val, &mid_val), Some(true));
+        assert_eq!(issubclass_fast(&leaf_val, &root_val), Some(true));
+        assert_eq!(issubclass_fast(&leaf_val, &mid_mixin_val), Some(true));
+        assert_eq!(issubclass_fast(&deep_val, &root_val), Some(true));
+        assert_eq!(issubclass_fast(&deep_val, &mid_mixin_val), Some(true));
+        assert_eq!(issubclass_fast(&deep_val, &unrelated_val), Some(false));
+        assert_eq!(issubclass_fast(&root_val, &unrelated_val), Some(false));
 
         // Saturated mutation_version refuses to cache.
         let sat = make_class("SubSaturated", None);
