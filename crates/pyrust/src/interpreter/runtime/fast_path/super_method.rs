@@ -47,62 +47,88 @@ impl Interpreter {
         if self.vm_hooks_flags & VM_HOOK_FRAME_EVENTS != 0 {
             return None;
         }
-        let ValueKind::PyClass(callee_class) = callee.kind() else {
+        let Some(pyrust_core::Opaque::PyClass(callee_class)) =
+            callee.as_some().and_then(Value::as_opaque)
+        else {
             return None;
         };
-        // One cache borrow covers the whole hit path. Nothing below runs
-        // Python code or touches this cache until the borrow is released.
-        let cache = code.super_method_cache.borrow();
-        let site = cache.get(call_site_pc);
-        if let Some(site) = site {
-            if site.is_generic() {
+        // Keep the receiver/class, environment, and site-cache borrows
+        // strictly sequential and short-lived so the hit path holds no nested
+        // `RefCell` guards across lookup or `recv_ref.clone()`.
+        let Ok(recv_ref) = fast_zero_arg_super_first_arg_ref(self, code) else {
+            if code
+                .super_method_cache
+                .borrow()
+                .get(call_site_pc)
+                .is_some_and(crate::bytecode::SuperMethodSite::is_generic)
+            {
                 return None;
             }
-            if let Ok(recv_ref) = fast_zero_arg_super_first_arg_ref(self, code)
-                && let Some(instance) = recv_ref.as_py_instance_rc()
+            return self.try_load_super_method_miss(
+                callee_class,
+                name_idx,
+                code,
+                call_site_pc,
+                None,
+            );
+        };
+        let Some(instance) = recv_ref.as_py_instance_rc() else {
+            if code
+                .super_method_cache
+                .borrow()
+                .get(call_site_pc)
+                .is_some_and(crate::bytecode::SuperMethodSite::is_generic)
             {
-                let (namespace_id, structure_version, cache_disabled) = {
-                    let env = self.env.borrow();
-                    let (ns_id, _, struct_ver, _, disabled) = env.namespace_cache_snapshot();
-                    (ns_id, struct_ver, disabled)
-                };
-                if !cache_disabled {
-                    let probe = {
-                        let instance_ref = instance.borrow();
-                        let class_version = instance_ref.class.borrow().mutation_version.get();
-                        site.probe_with_cached_class(
-                            callee_class,
-                            &self.env,
-                            namespace_id,
-                            structure_version,
-                            Rc::as_ptr(&instance_ref.class),
-                            class_version,
-                        )
-                    };
-                    if let Some(probe) = probe {
-                        let receiver = match probe {
-                            SuperMethodProbe::Method(function) => {
-                                let receiver = recv_ref.clone();
-                                drop(cache);
-                                return Some((function, receiver));
-                            }
-                            SuperMethodProbe::NotPlainMethod => return None,
-                            SuperMethodProbe::Miss => recv_ref.clone(),
-                        };
-                        drop(cache);
-                        return self.try_load_super_method_miss(
-                            callee_class,
-                            name_idx,
-                            code,
-                            call_site_pc,
-                            Some(receiver),
-                        );
-                    }
-                }
+                return None;
+            }
+            return self.try_load_super_method_miss(
+                callee_class,
+                name_idx,
+                code,
+                call_site_pc,
+                None,
+            );
+        };
+        let (self_class_ptr, class_version) = {
+            let instance_ref = instance.borrow();
+            let ptr = Rc::as_ptr(&instance_ref.class);
+            let ver = instance_ref.class.borrow().mutation_version.get();
+            (ptr, ver)
+        };
+        let (namespace_id, structure_version, cache_disabled) = {
+            let env = self.env.borrow();
+            let (ns_id, _, struct_ver, _, disabled) = env.namespace_cache_snapshot();
+            (ns_id, struct_ver, disabled)
+        };
+        let probe = {
+            let cache = code.super_method_cache.borrow();
+            match cache.get(call_site_pc) {
+                Some(site) if site.is_generic() => return None,
+                Some(site) if !cache_disabled => site.probe_with_cached_class(
+                    callee_class,
+                    &self.env,
+                    namespace_id,
+                    structure_version,
+                    self_class_ptr,
+                    class_version,
+                ),
+                _ => None,
+            }
+        };
+        match probe {
+            Some(SuperMethodProbe::Method(function)) => Some((function, recv_ref.clone())),
+            Some(SuperMethodProbe::NotPlainMethod) => None,
+            Some(SuperMethodProbe::Miss) => self.try_load_super_method_miss(
+                callee_class,
+                name_idx,
+                code,
+                call_site_pc,
+                Some(recv_ref.clone()),
+            ),
+            None => {
+                self.try_load_super_method_miss(callee_class, name_idx, code, call_site_pc, None)
             }
         }
-        drop(cache);
-        self.try_load_super_method_miss(callee_class, name_idx, code, call_site_pc, None)
     }
 
     /// Cold miss path for [`Self::try_load_super_method`]: verifies `callee` is
@@ -242,11 +268,13 @@ impl Interpreter {
         func: crate::bytecode::Reg,
         recv: crate::bytecode::Reg,
     ) -> Option<Rc<UserFunction>> {
-        if !matches!(regs[recv as usize].kind(), ValueKind::PyInstance(_)) {
-            return None;
-        }
-        match regs[func as usize].kind() {
-            ValueKind::UserFunction(function) => Some(Rc::clone(function)),
+        regs[recv as usize].as_py_instance_rc()?;
+        match regs[func as usize].as_opaque()? {
+            pyrust_core::Opaque::UserFunction(function)
+                if !matches!(function.kind, pyrust_core::UserFunctionKind::Builtin(_)) =>
+            {
+                Some(Rc::clone(function))
+            }
             _ => None,
         }
     }
