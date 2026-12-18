@@ -22,16 +22,17 @@ fn unary_builtin_expected_tag(name: &str) -> Option<u8> {
         "str" => Some(Insn::UNARY_BUILTIN_STR),
         "set" => Some(Insn::UNARY_BUILTIN_SET),
         "type" => Some(Insn::UNARY_BUILTIN_TYPE),
+        "range" => Some(Insn::UNARY_BUILTIN_RANGE),
         _ => None,
     }
 }
 
 /// Fuse global unary builtin calls (`abs`, `len`, `id`, `bool`, `ord`, `chr`,
-/// `str`, `set`, `type`) into [`Insn::CallGlobalUnary`], global
+/// `str`, `set`, `type`, `range`) into [`Insn::CallGlobalUnary`], global
 /// `isinstance(x, T0)` / `isinstance(x, (T0, T1))` into
 /// [`Insn::IsInstanceGlobal`], global `issubclass(Cls, Base)` into
 /// [`Insn::IsSubclassGlobal`], and `Move* + Call(0..=2) [+ Move]` into
-/// [`Insn::CallReg`] (#4163, #4210, #4221).
+/// [`Insn::CallReg`] (#4163, #4210, #4221, #4233).
 ///
 /// Runs right after `pass_type_is_fusion` (with finalized `exc_table`,
 /// `lineno_table`, and `col_table`) and before `pass_rotate_for_loops` so:
@@ -126,6 +127,8 @@ pub(in crate::optimizer) fn pass_builtin_call_fusion(
                     )
             };
 
+            // `(call_idx, end_idx, extra_keep_idx, fused_insn)`
+            let mut extra_keep: Option<usize> = None;
             let matched: Option<(usize, usize, Insn)> = match insns[i] {
                 Insn::LoadGlobal(fn_reg, fn_name_idx) => {
                     let Some(fn_name) = names.get(fn_name_idx as usize).map(|s| s.as_str()) else {
@@ -502,6 +505,37 @@ pub(in crate::optimizer) fn pass_builtin_call_fusion(
                                     expected_tag,
                                 },
                             ))
+                        } else if expected_tag == Insn::UNARY_BUILTIN_RANGE
+                            && i + 2 < n
+                            && let Insn::LoadConst(arg_dst, _) = insns[i + 1]
+                            && arg_dst == fn_reg + 1
+                            && arg_dst >= num_locals
+                            && matches!(insns[i + 2], Insn::Call(c, 1) if c == fn_reg)
+                            && fusion_interior_ok(
+                                i,
+                                i + 2,
+                                &is_jump_target,
+                                exc_table,
+                                &locs.linenos,
+                            )
+                        {
+                            // Shape U4 (3 insns -> 2 insns, `range(<const>)` only):
+                            //   LoadGlobal(fn_reg, range); LoadConst(fn_reg + 1, c); Call(fn_reg, 1)
+                            // -> LoadConst(fn_reg + 1, c); CallGlobalUnary { dst: fn_reg, arg: fn_reg + 1, .. }
+                            // Covers constant-arg calls such as `range(1)` inside loop-bearing callees (#4233).
+                            // `LoadConst` into temp `fn_reg + 1` is pure and infallible, so keeping it
+                            // before `CallGlobalUnary` preserves exact `NameError` / shadowing behavior.
+                            extra_keep = Some(i + 1);
+                            Some((
+                                i + 2,
+                                i + 2,
+                                Insn::CallGlobalUnary {
+                                    dst: fn_reg,
+                                    arg: fn_reg + 1,
+                                    name_idx: fn_name_idx,
+                                    expected_tag,
+                                },
+                            ))
                         } else if matches!(insns[i + 1], Insn::Call(c, 1) if c == fn_reg)
                             && fusion_interior_ok(
                                 i,
@@ -721,6 +755,9 @@ pub(in crate::optimizer) fn pass_builtin_call_fusion(
                         && fusion_interior_ok(i, i + 1, &is_jump_target, exc_table, &locs.linenos)
                     {
                         // Shape CR1a: callee already in temp `w0`; Move(w1, arg0); Call(w0, 1) [+ Move].
+                        // Kept fused after 2-layout profitability audit (#4233): skipping CR1a regressed
+                        // 1-arg `@dataclass` construction (`dc_default_init` +13.0% on L2) without winning
+                        // on L2 for `call1`/`call_bigframe`/`regs16` once F3's single-clone CallReg landed.
                         let (end_idx, dst) = try_trailing_move(i + 1, w0);
                         if let (Ok(dst16), Ok(func16), Ok(arg0_16)) =
                             (u16::try_from(dst), u16::try_from(w0), u16::try_from(m0_src))
@@ -749,7 +786,7 @@ pub(in crate::optimizer) fn pass_builtin_call_fusion(
 
             if let Some((call_idx, end_idx, fused_insn)) = matched {
                 for (k, slot) in keep.iter_mut().enumerate().take(end_idx + 1).skip(i) {
-                    if k != call_idx {
+                    if k != call_idx && Some(k) != extra_keep {
                         *slot = false;
                     }
                 }

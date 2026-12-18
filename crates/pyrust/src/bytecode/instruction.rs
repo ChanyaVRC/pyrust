@@ -1250,6 +1250,7 @@ impl Insn {
     pub(crate) const UNARY_BUILTIN_STR: u8 = 6;
     pub(crate) const UNARY_BUILTIN_SET: u8 = 7;
     pub(crate) const UNARY_BUILTIN_TYPE: u8 = 8;
+    pub(crate) const UNARY_BUILTIN_RANGE: u8 = 9;
 }
 
 const _: () = {

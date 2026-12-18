@@ -387,10 +387,17 @@ impl Value {
     ) -> std::result::Result<Self, E> {
         let mut body = match pool_dict_take() {
             Some(mut body) => {
-                Rc::get_mut(&mut body)
-                    .expect("recycled dict body is uniquely owned")
-                    .get_mut()
-                    .reinit_with_known_key_kind(capacity, unicode_only);
+                // `PyDict::reset_for_recycle` already restores the exact
+                // capacity-0 Unicode metadata (`entries.is_empty()`,
+                // `python_hash_initial_table_size == 0`,
+                // `DictKeyTableKind::Unicode`), so `capacity == 0` skips
+                // `reserve(0)` and `table_size_for_capacity(0)` (#4233).
+                if capacity != 0 {
+                    Rc::get_mut(&mut body)
+                        .expect("recycled dict body is uniquely owned")
+                        .get_mut()
+                        .reinit_with_known_key_kind(capacity, unicode_only);
+                }
                 body
             }
             None => Rc::new(RefCell::new(PyDict::with_capacity_and_known_key_kind(
@@ -411,6 +418,30 @@ impl Value {
             gc_note_untracked_alloc(&dict.gc);
         }
         Ok(Value::opaque(Opaque::Dict(body)))
+    }
+
+    /// Build an empty Unicode-keyed dict (such as an empty `**kwargs` dict),
+    /// reusing a parked body from `POOL_DICT` without running
+    /// `reinit_with_known_key_kind` / `reserve(0)` / `table_size_for_capacity(0)`
+    /// while preserving exact GC untracked-allocation accounting (#4233).
+    #[inline]
+    pub fn dict_empty_unicode() -> Self {
+        let mut body = match pool_dict_take() {
+            Some(body) => body,
+            None => Rc::new(RefCell::new(PyDict::with_capacity_and_known_key_kind(
+                0,
+                Default::default(),
+                true,
+            ))),
+        };
+        let dict = Rc::get_mut(&mut body)
+            .expect("fresh dict body is uniquely owned")
+            .get_mut();
+        debug_assert!(dict.entries.is_empty());
+        debug_assert!(!dict.gc.is_tracked());
+        debug_assert!(!dict.gc.is_pending_track());
+        gc_note_untracked_alloc(&dict.gc);
+        Value::opaque(Opaque::Dict(body))
     }
 
     /// Build a dict from compile-time constant string keys with precomputed

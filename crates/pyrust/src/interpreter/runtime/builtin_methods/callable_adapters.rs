@@ -112,6 +112,7 @@ pub(super) struct DirectTypeCallCache {
     pub(super) tuple_class_ptr: usize,
     pub(super) dict_class_ptr: usize,
     pub(super) set_class_ptr: usize,
+    pub(super) range_class_ptr: usize,
     int_val: Value,
     str_val: Value,
     bool_val: Value,
@@ -285,6 +286,7 @@ pyrust_core::gil_local! {
             tuple_class_ptr: py_class_ptr_of_value(&tuple_val),
             dict_class_ptr,
             set_class_ptr,
+            range_class_ptr: Rc::as_ptr(&crate::interpreter::range_class_singleton()) as usize,
             int_val,
             str_val,
             bool_val,
@@ -442,6 +444,19 @@ impl Interpreter {
             return resume_idx.is_none().then_some(set_val);
         }
         None
+    }
+
+    /// Fast path for canonical 1-argument `range(stop)` on inline `i48`
+    /// integers (#4233).
+    ///
+    /// `bool`, `BigInt`, boxed 64-bit ints, `__index__` objects, and invalid
+    /// types return `None` so `exec_call_global_unary_slow` delegates to
+    /// canonical `range()` construction.
+    #[inline(always)]
+    pub(super) fn try_direct_builtin_range(argument: &Value) -> Option<Value> {
+        argument
+            .as_inline_int()
+            .map(|stop| Value::range(0, stop, 1))
     }
 
     #[inline(always)]

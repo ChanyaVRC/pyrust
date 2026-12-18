@@ -1863,12 +1863,14 @@ impl Interpreter {
             || expected_tag == Insn::UNARY_BUILTIN_BOOL
             || expected_tag == Insn::UNARY_BUILTIN_SET
             || expected_tag == Insn::UNARY_BUILTIN_TYPE
+            || expected_tag == Insn::UNARY_BUILTIN_RANGE
         {
             let cache = Self::direct_type_call_cache(type_call_cache);
             let expected_ptr = match expected_tag {
                 Insn::UNARY_BUILTIN_STR => cache.str_class_ptr,
                 Insn::UNARY_BUILTIN_BOOL => cache.bool_class_ptr,
                 Insn::UNARY_BUILTIN_TYPE => cache.type_class_ptr,
+                Insn::UNARY_BUILTIN_RANGE => cache.range_class_ptr,
                 _ => cache.set_class_ptr,
             };
             let actual_ptr = {
@@ -1902,6 +1904,7 @@ impl Interpreter {
                 Insn::UNARY_BUILTIN_STR => cache.resolve_str_unary(arg),
                 Insn::UNARY_BUILTIN_BOOL => Self::try_direct_builtin_bool(arg),
                 Insn::UNARY_BUILTIN_TYPE => cache.resolve_unary(arg),
+                Insn::UNARY_BUILTIN_RANGE => Self::try_direct_builtin_range(arg),
                 _ => Self::try_direct_builtin_set(arg),
             };
         }
