@@ -282,7 +282,9 @@ fn hash_str_value<H: Hasher>(value: &Value, state: &mut H) {
         state.write_u64(value.0);
     } else {
         2u8.hash(state);
-        value.as_str().unwrap_or("").hash(state);
+        // SAFETY: callers guarantee `value` is `TAG_STR`, and the check above
+        // proved `!str_is_inline_bits(value.0)`.
+        unsafe { value.str_heap_as_str() }.hash(state);
     }
 }
 
@@ -315,13 +317,16 @@ fn hash_str_value_one(value: &Value) -> u64 {
 /// inline immediately imply inequality without decoding slices.
 #[inline(always)]
 fn str_values_eq(a: &Value, b: &Value) -> bool {
+    debug_assert!(a.is_str() && b.is_str());
     if a.0 == b.0 {
         return true;
     }
     if ((a.0 | b.0) & STR_INLINE_MARK) != 0 {
         return false;
     }
-    a.as_str() == b.as_str()
+    // SAFETY: callers guarantee both `a` and `b` are `TAG_STR`, and the mask
+    // check above proved neither has `STR_INLINE_MARK` set.
+    unsafe { a.str_heap_as_str() == b.str_heap_as_str() }
 }
 
 impl PyKeyHasher {

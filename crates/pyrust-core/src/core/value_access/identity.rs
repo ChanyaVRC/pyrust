@@ -98,6 +98,25 @@ impl Value {
             && matches!(unsafe { &*self.opaque_ptr() }, Opaque::BuiltinObject { .. })
     }
 
+    /// Borrow the `(function, receiver)` pair of an `Opaque::BoundMethod`
+    /// directly, where `receiver` is guaranteed to be an `Opaque::PyInstance`
+    /// [`Value`].
+    ///
+    /// Lets VM bound-method call sites clone `receiver` via a single
+    /// `OpaqueSlot::strong += 1` with zero `POOL_OPAQUE` allocation.
+    #[inline]
+    pub fn bound_method_parts(&self) -> Option<(&Rc<UserFunction>, &Value)> {
+        if top16(self.0) != TAG_OPAQUE {
+            return None;
+        }
+        match unsafe { &*self.opaque_ptr() } {
+            Opaque::BoundMethod {
+                function, receiver, ..
+            } => Some((function, receiver)),
+            _ => None,
+        }
+    }
+
     /// Return the shared function object carried by this value.
     ///
     /// Both Python functions and native builtins use
@@ -295,7 +314,15 @@ impl Value {
         }
 
         match top16(self.0) {
-            TAG_NONE | TAG_BOOL | TAG_INT => ObjectIdentity::RawValue(self.0),
+            TAG_NONE | TAG_BOOL => ObjectIdentity::RawValue(self.0),
+            TAG_INT => {
+                let n = self.as_int_raw();
+                if crate::object_identity::is_direct_inline_int(n) {
+                    ObjectIdentity::DirectInt(n)
+                } else {
+                    ObjectIdentity::RawValue(self.0)
+                }
+            }
             TAG_STR if str_is_inline_bits(self.0) => ObjectIdentity::RawValue(self.0),
             TAG_STR => ObjectIdentity::allocation_from_nanbox(self.0 & PAYLOAD_MASK),
             TAG_TUPLE => ObjectIdentity::Counter(unsafe { self.tuple_inner() }.obj_id),
@@ -364,10 +391,22 @@ impl Value {
         if self.0 == other.0 {
             return true;
         }
-        // Two inline ints with different bits map to different `RawValue`s.
-        if top16(self.0) == TAG_INT && top16(other.0) == TAG_INT {
+        // Only two distinct `TAG_OPAQUE` slots can represent the same Python
+        // object (two slots wrapping the same `Rc`, equal `Complex` bit
+        // patterns, or matching `BuiltinObject` identity payloads). Every
+        // non-opaque tag (`Float`, sentinels, `None`, `Bool`, inline `Int`,
+        // inline/heap `Str`, `Tuple`, `List`) maps injectively from its bits
+        // into a distinct `ObjectIdentity`, so differing bits are never
+        // identical. Because `TAG_OPAQUE == 0xFFFF`, `top16(a & b) == 0xFFFF`
+        // holds iff both operands are `TAG_OPAQUE`.
+        if top16(self.0 & other.0) != TAG_OPAQUE {
             return false;
         }
+        self.is_identical_opaque_slow(other)
+    }
+
+    #[inline(never)]
+    fn is_identical_opaque_slow(&self, other: &Value) -> bool {
         self.object_identity() == other.object_identity()
     }
 
@@ -380,10 +419,29 @@ impl Value {
     /// a.is_identical_to(b) == (a.object_id() == b.object_id())
     /// ```
     ///
-    /// Common allocation-backed values retain their existing address id.
-    /// Other typed identities receive stable, bounded ids from a collision-safe
+    /// Common allocation-backed values retain their existing even address id,
+    /// inline `i44` ints encode directly into `% 4 == 3`, and other typed
+    /// identities receive stable, bounded `% 4 == 1` ids from a collision-safe
     /// side table; no identity payload is folded or truncated.
+    #[inline]
     pub fn object_id(&self) -> Value {
+        debug_assert!(
+            !self.is_unset(),
+            "Value::object_id() called on an uninitialised register slot"
+        );
+        if top16(self.0) == TAG_INT {
+            let n = ((self.0 << 16) as i64) >> 16;
+            if let Some(id) = crate::object_identity::encode_direct_inline_int(n) {
+                // `id` is strictly in `[3, 2^46 - 1] <= MAX_INLINE_OBJECT_ID`,
+                // so it always encodes directly as an inline `TAG_INT`.
+                return Value::from_bits(TAG_INT_BITS | id);
+            }
+        }
+        self.object_id_slow()
+    }
+
+    #[inline(never)]
+    fn object_id_slow(&self) -> Value {
         Value::int(self.object_identity().encode() as i64)
     }
 

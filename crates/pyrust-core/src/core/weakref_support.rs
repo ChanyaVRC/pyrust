@@ -518,11 +518,7 @@ unsafe fn notify_opaque_slot_dropping(ptr: *mut OpaqueSlot) {
         // The last reference to an instance is going away: hand the instance
         // to the finalizer queue first, so `__del__` sees the same object.
         Opaque::PyInstance(rc) => queue_finalizer_for_last_ref(rc),
-        Opaque::BoundMethod { receiver, .. } => {
-            notify_object_dropped(ptr as usize);
-            queue_finalizer_for_last_ref(receiver);
-        }
-        Opaque::ClassBoundMethod { .. } => {
+        Opaque::BoundMethod { .. } | Opaque::ClassBoundMethod { .. } => {
             notify_object_dropped(ptr as usize);
         }
         Opaque::BuiltinObject { state, .. } if Rc::strong_count(state) == 1 => {

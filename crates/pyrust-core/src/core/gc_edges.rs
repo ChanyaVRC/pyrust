@@ -49,7 +49,7 @@ fn for_each_edge_opaque(opaque: &Opaque, visitor: &mut GcVisitor<'_>) {
             function, receiver, ..
         } => {
             visitor.function(function);
-            visitor.instance(receiver);
+            visitor.value(receiver);
         }
         Opaque::ClassBoundMethod {
             function, class, ..

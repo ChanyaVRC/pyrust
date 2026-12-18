@@ -32,7 +32,11 @@ pub enum Opaque {
     PyModule(Rc<RefCell<PyModule>>),
     BoundMethod {
         function: Rc<UserFunction>,
-        receiver: Rc<RefCell<PyInstance>>,
+        /// Always a `TAG_OPAQUE` `Value` wrapping `Opaque::PyInstance`.
+        /// Storing the receiver as a `Value` lets bound-method calls clone the
+        /// `self` argument via a single `OpaqueSlot::strong += 1` instead of
+        /// allocating and recycling a fresh `OpaqueSlot` per call.
+        receiver: Value,
         /// Monotonic allocation id so that `a = obj.method; a is a` is True
         /// while `obj.method is obj.method` is False (#722).  Preserved across
         /// clones (Rc-sharing semantics), matches the `SmallTuple2` pattern.
@@ -259,7 +263,7 @@ impl Clone for Opaque {
                 obj_id,
             } => Opaque::BoundMethod {
                 function: Rc::clone(function),
-                receiver: Rc::clone(receiver),
+                receiver: receiver.clone(),
                 obj_id: *obj_id,
             },
             Opaque::ClassBoundMethod {
