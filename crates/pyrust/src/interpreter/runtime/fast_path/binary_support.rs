@@ -95,6 +95,11 @@ impl Interpreter {
         is_augmented: bool,
         num_locals: crate::bytecode::Reg,
     ) -> Result<()> {
+        if matches!(op, BinaryOp::Is | BinaryOp::IsNot) && !regs[lhs as usize].is_unset() {
+            let identical = regs[lhs as usize].is_identical_to(constant);
+            regs[dst as usize] = Value::bool_(identical == matches!(op, BinaryOp::Is));
+            return Ok(());
+        }
         if let (Some(left), Some(right)) = (regs[lhs as usize].as_int(), constant.as_int())
             && try_store_int_int_fast(&mut regs[dst as usize], left, right, op)
         {

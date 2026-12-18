@@ -102,6 +102,7 @@ pub(super) fn advance_loop_fast_state(
         IterState::StrAsciiIndexed { value, pos } => {
             advance_str_ascii_indexed(value, pos, regs, dst)
         }
+        IterState::InlineNativeStep(_) => advance_inline_native_step_state(state, regs, dst),
         IterState::PlainGenerator(_) => LoopFastOutcome::PlainGenerator,
         IterState::MapFast(_) => LoopFastOutcome::MapFast,
         IterState::UserDefined(_) => LoopFastOutcome::UserDefined,
@@ -263,7 +264,6 @@ fn advance_loop_fast_state_slow(
             }
         }
         IterState::NativeStep(_) => advance_native_step_state(state, regs, dst),
-        IterState::InlineNativeStep(_) => advance_inline_native_step_state(state, regs, dst),
         IterState::StrCodepointIndexed { value, byte_pos } => {
             let Some(text) = value.as_str() else {
                 return LoopFastOutcome::Exhausted;
@@ -406,6 +406,7 @@ fn advance_loop_fast_state_slow(
         IterState::Range { .. }
         | IterState::ValueIndexed { .. }
         | IterState::StrAsciiIndexed { .. }
+        | IterState::InlineNativeStep(_)
         | IterState::PlainGenerator(_)
         | IterState::MapFast(_)
         | IterState::UserDefined(_) => {
