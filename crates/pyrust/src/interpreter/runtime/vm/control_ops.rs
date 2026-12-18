@@ -9,6 +9,10 @@ enum ColdInsnOutcome {
         yielded: Value,
         sent_reg: crate::bytecode::Reg,
     },
+    /// Zero-alloc fast exit from a trampolined `ForIter` `__next__` frame on
+    /// bare `raise StopIteration` with no local handler and no frame hooks
+    /// (#4221).
+    ForIterStopIter,
 }
 
 /// Compute a validated relative jump target PC.
@@ -760,19 +764,121 @@ impl Interpreter {
             }
         }
         // No local handler: if unwinding directly out of a trampolined
-        // `ForIter` `__next__` frame on bare `raise StopIteration`, skip
-        // allocating a throwaway `StopIteration` instance.
-        if self
-            .tramp_stack
-            .last()
-            .is_some_and(|top| top.dst & TRAMP_DST_FOR_ITER_NEXT != 0)
+        // `ForIter` `__next__` frame on bare `raise StopIteration`, return a
+        // zero-alloc `ColdInsnOutcome::ForIterStopIter` signal instead of
+        // allocating a heap `PyError` only to immediately drop it (#4221).
+        if self.vm_hooks_flags & VM_HOOK_FRAME_EVENTS == 0
+            && self
+                .tramp_stack
+                .last()
+                .is_some_and(|top| top.dst & TRAMP_DST_FOR_ITER_NEXT != 0)
             && Self::is_unmodified_canonical_stop_iteration(&regs[src as usize])
+        {
+            return Ok(Some(ColdInsnOutcome::ForIterStopIter));
+        }
+        Ok(None)
+    }
+
+    /// Zero-alloc exit from a trampolined `ForIter` `__next__` frame on bare
+    /// `raise StopIteration` with no local handler and no active frame hooks
+    /// (#4221).
+    ///
+    /// Verifies `self.tramp_stack.len() > floor` (never popping across a
+    /// nested `run_bytecode_inner_impl` or generator-drive boundary); when
+    /// popping across a boundary is disallowed, falls back to raising a
+    /// canonical `StopIteration` `PyError`.
+    #[inline(never)]
+    fn vm_for_iter_stop_iter_fast(&mut self, st: &mut UnwindState) -> Result<usize> {
+        let floor = if self.gen_drive_stack.len() > st.gen_base {
+            self.gen_drive_stack.last().unwrap().tramp_floor as usize
+        } else {
+            st.tramp_base
+        };
+        let tramp_len = self.tramp_stack.len();
+        if tramp_len <= floor
+            || !self
+                .tramp_stack
+                .last()
+                .is_some_and(|top| top.dst & TRAMP_DST_FOR_ITER_NEXT != 0)
         {
             self.reraise_is_bare = false;
             self.cold.reraised_with_traceback = None;
             return Err(PyError::named("StopIteration", String::new()));
         }
-        Ok(None)
+        self.reraise_is_bare = false;
+        self.cold.reraised_with_traceback = None;
+        self.cold.inlined_comp_escaped_span = None;
+        self.cold.raise_context_attached = None;
+        pyrust_core::reset_captured_error_frames();
+
+        // Fast scalar pop matching `vm_tramp_return` when the `__next__` frame
+        // is loop-free, intra-module, and has no escaped frame caches.
+        let top = unsafe { &*self.tramp_stack.as_ptr().add(tramp_len - 1) };
+        if top.parked_iter_slots == NO_PARKED_ITER_SLOTS
+            && top.saved_env.is_none()
+            && top.memo_key.is_none()
+            && self.vm_frame_caches.is_none()
+        {
+            let (
+                depth_guard,
+                saved_regs,
+                saved_cells,
+                saved_pc,
+                saved_base,
+                saved_code_ptr,
+                saved_num_locals,
+            ) = unsafe {
+                let frame = self.tramp_stack.as_ptr().add(tramp_len - 1);
+                self.tramp_stack.set_len(tramp_len - 1);
+                (
+                    std::ptr::read(std::ptr::addr_of!((*frame)._depth_guard)),
+                    std::ptr::read(std::ptr::addr_of!((*frame).saved_regs)),
+                    std::ptr::read(std::ptr::addr_of!((*frame).saved_cells)),
+                    std::ptr::read(std::ptr::addr_of!((*frame).saved_pc)),
+                    std::ptr::read(std::ptr::addr_of!((*frame).saved_base)),
+                    std::ptr::read(std::ptr::addr_of!((*frame).saved_code_ptr)),
+                    std::ptr::read(std::ptr::addr_of!((*frame).saved_num_locals)),
+                )
+            };
+            Value::truncate_values(&mut self.tramp_arena, *st.tramp_active_base);
+            *st.tramp_active_base = saved_base;
+            *st.regs = saved_regs;
+            *st.cells = saved_cells;
+            *st.pc = saved_pc;
+            *st.code_ptr = saved_code_ptr;
+            *st.num_locals = saved_num_locals;
+            // SAFETY: `st.call_depth_cell` was obtained from `call_depth_cell()`
+            // on the current OS thread at `run_bytecode_inner_impl` entry.
+            unsafe { depth_guard.leave_with(st.call_depth_cell) };
+            let vlen = self.vm_frame_views.len();
+            if vlen != 0 {
+                // SAFETY: `vlen > 0` and `vm_frame_caches` is `None`.
+                unsafe {
+                    let view_ptr = self.vm_frame_views.as_mut_ptr().add(vlen - 1);
+                    self.vm_frame_views.set_len(vlen - 1);
+                    std::ptr::drop_in_place(view_ptr);
+                }
+            }
+        } else {
+            self.vm_tramp_pop_special_frame(st);
+        }
+
+        // SAFETY: `code_ptr` was just restored to the caller's live `FnCode`.
+        let code: &crate::bytecode::FnCode = unsafe { &**st.code_ptr };
+        let exit = match code.insns.get((*st.pc).wrapping_sub(1)) {
+            Some(crate::bytecode::Insn::ForIter(_, _, offset)) => vm_jump_pc(*st.pc, *offset, code),
+            _ => Err(PyError::runtime(
+                "ForIter __next__ frame returned to a non-ForIter instruction".to_string(),
+            )),
+        };
+        match exit {
+            Ok(exit_pc) => Ok(exit_pc),
+            Err(error) => {
+                debug_assert!(self.cold.pending_caller_raise.is_none());
+                self.cold.pending_caller_raise = Some((error, *st.pc));
+                Ok(VM_PC_PENDING_RAISE)
+            }
+        }
     }
 
     fn exec_raise_value(

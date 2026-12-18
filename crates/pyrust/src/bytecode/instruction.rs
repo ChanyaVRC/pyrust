@@ -1207,6 +1207,37 @@ pub enum Insn {
     /// `raw_entry_mut_v1` probe with zero key clones. Falls back to exact 3-step
     /// Python semantics (`d.get(k, default)`, `+ delta`, `d[k] = sum`) otherwise.
     DictGetAddStore(DescIdx),
+    /// Fused `R[dst] = issubclass(Cls, Base)` where `issubclass`, `Cls`, and
+    /// `Base` are global loads (#4221).
+    ///
+    /// Validates `issubclass`, `Cls`, and `Base` bindings from
+    /// `code.global_cache` in a single `env.borrow()` with zero `OpaqueSlot`
+    /// allocation and zero `Rc<RefCell<PyClass>>` clones. Falls back to exact
+    /// CPython left-to-right evaluation (`issubclass`, `Cls`, `Base`, `Call`)
+    /// on cache miss, shadowed binding, non-class operand, metaclass
+    /// `__subclasscheck__` / `abc.ABCMeta` / `Protocol` hooks, or active frame
+    /// hooks.
+    IsSubclassGlobal {
+        dst: Reg,
+        fn_name_idx: u16,
+        cls_idx: u16,
+        base_idx: u16,
+    },
+    /// Fused `R[dst] = R[func](R[arg0], R[arg1])` for `argc <= 2` (#4221).
+    ///
+    /// Eliminates loop-carried `Move(w0, func)` / `Move(w1, arg0)` /
+    /// `Move(w2, arg1)` refcount traffic on local-bound calls while preserving
+    /// exact left-to-right `UnboundLocalError` checks (`func`, then `arg0`,
+    /// then `arg1`), `dst == func | arg0 | arg1` aliasing safety,
+    /// `call_builtin_cache` site caching, and `settrace` / `setprofile` /
+    /// `sys.monitoring` parity.
+    CallReg {
+        dst: u16,
+        func: u16,
+        arg0: u16,
+        arg1: u16,
+        argc: u8,
+    },
 }
 
 impl Insn {
@@ -1218,6 +1249,7 @@ impl Insn {
     pub(crate) const UNARY_BUILTIN_CHR: u8 = 5;
     pub(crate) const UNARY_BUILTIN_STR: u8 = 6;
     pub(crate) const UNARY_BUILTIN_SET: u8 = 7;
+    pub(crate) const UNARY_BUILTIN_TYPE: u8 = 8;
 }
 
 const _: () = {

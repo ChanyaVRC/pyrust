@@ -100,3 +100,4 @@ mod recursive_calls;
 mod soundness_p1a;
 mod source_locs_p2c;
 mod v17_d6_fusions;
+mod v18_e5_call_fusions;

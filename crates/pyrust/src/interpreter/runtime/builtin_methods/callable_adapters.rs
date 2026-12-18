@@ -134,7 +134,7 @@ fn py_class_ptr_of_value(value: &Value) -> usize {
 
 impl DirectTypeCallCache {
     #[inline]
-    fn resolve_unary(&self, argument: &Value) -> Option<Value> {
+    pub(super) fn resolve_unary(&self, argument: &Value) -> Option<Value> {
         if argument.is_unset() {
             return None;
         }
@@ -520,6 +520,59 @@ impl Interpreter {
     #[inline(always)]
     pub(super) fn is_canonical_isinstance_builtin(builtin_name: &'static str) -> bool {
         builtin_name == "isinstance"
+    }
+
+    /// Whether a zero-clone global-cache builtin hit names canonical
+    /// `issubclass` (#4221).
+    #[inline(always)]
+    pub(super) fn is_canonical_issubclass_builtin(builtin_name: &'static str) -> bool {
+        builtin_name == "issubclass"
+    }
+
+    /// Zero-clone `issubclass(cls, classinfo)` fast path on two borrowed
+    /// `PyClass` references for fused [`crate::bytecode::Insn::IsSubclassGlobal`]
+    /// (#4221).
+    ///
+    /// Mirrors [`crate::interpreter::issubclass_fast`] bit-for-bit: verifies
+    /// `classinfo` is hook-free (canonical `object`, primitive, or stamped
+    /// plain target under its current `(mutation_version, class_epoch)` stamp
+    /// for `ISSUBCLASS_PLAIN_TARGET_KNOWN | ISSUBCLASS_PLAIN_TARGET`) before
+    /// checking `Rc::ptr_eq` and `class_is_subclass_of`, so metaclass
+    /// `__subclasscheck__`, `abc.ABCMeta`, `Protocol`, and class mutations
+    /// always fall back to canonical `issubclass`.
+    #[inline]
+    pub(super) fn try_issubclass_fast_classes(
+        cls_rc: &Rc<RefCell<PyClass>>,
+        classinfo_rc: &Rc<RefCell<PyClass>>,
+    ) -> Option<bool> {
+        const ISSUBCLASS_PLAIN_BITS: u8 = (1u8 << 4) | (1u8 << 5);
+        let is_plain = {
+            let classinfo_borrowed = classinfo_rc.borrow();
+            match classinfo_borrowed.canonical_tag {
+                Some(pyrust_core::CanonicalClassTag::Object) => return Some(true),
+                Some(tag) => tag.is_primitive(),
+                None => {
+                    let (cached_version, cached_epoch, bits) =
+                        classinfo_borrowed.isinstance_plan_cache.get()?;
+                    (bits & ISSUBCLASS_PLAIN_BITS) == ISSUBCLASS_PLAIN_BITS
+                        && pyrust_core::class_cache_stamp_matches(
+                            classinfo_borrowed.mutation_version.get(),
+                            cached_version,
+                            cached_epoch,
+                        )
+                }
+            }
+        };
+        if !is_plain {
+            return None;
+        }
+        if Rc::ptr_eq(cls_rc, classinfo_rc) {
+            return Some(true);
+        }
+        Some(crate::interpreter::class_is_subclass_of(
+            cls_rc,
+            classinfo_rc,
+        ))
     }
 
     /// Direct zero-dispatch fast path for canonical 2-argument builtins at

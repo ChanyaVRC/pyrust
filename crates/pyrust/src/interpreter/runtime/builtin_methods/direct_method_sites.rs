@@ -2370,7 +2370,12 @@ mod direct_bound_native_route_tests {
         let pc = code
             .insns
             .iter()
-            .position(|insn| matches!(insn, crate::bytecode::Insn::Call(..)))
+            .position(|insn| {
+                matches!(
+                    insn,
+                    crate::bytecode::Insn::Call(..) | crate::bytecode::Insn::CallReg { .. }
+                )
+            })
             .expect("plain Call site");
         match code.call_builtin_cache.borrow().get(pc) {
             Some(CallBuiltinCacheEntry::BoundMethod(entry)) => {
@@ -2672,7 +2677,12 @@ assert [drive(s, i) for i in range(1, 5)] == [2, 4, 6, 8]
         let pc = code
             .insns
             .iter()
-            .position(|insn| matches!(insn, crate::bytecode::Insn::Call(..)))
+            .position(|insn| {
+                matches!(
+                    insn,
+                    crate::bytecode::Insn::Call(..) | crate::bytecode::Insn::CallReg { .. }
+                )
+            })
             .expect("plain Call site");
         match code.call_builtin_cache.borrow().get(pc) {
             Some(CallBuiltinCacheEntry::BoundMethod(entry)) => {

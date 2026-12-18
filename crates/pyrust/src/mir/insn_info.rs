@@ -116,6 +116,8 @@ macro_rules! dispatch_insn_operands {
             | TypeIsGlobalJump { .. }
             | CallGlobalUnary { .. }
             | IsInstanceGlobal { .. }
+            | IsSubclassGlobal { .. }
+            | CallReg { .. }
             | DictGetAddStore(..) => {}
 
             RaiseAssert(s) => {

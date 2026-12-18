@@ -103,7 +103,8 @@ pub(crate) fn for_each_read(insn: &Insn, descs: &[InsnDesc], mut f: impl FnMut(R
         | Insn::ForIterBack(..)
         | Insn::ForIterBackInt(..)
         | Insn::DeleteModuleGlobal(..)
-        | Insn::MakeTypeVar(..) => {}
+        | Insn::MakeTypeVar(..)
+        | Insn::IsSubclassGlobal { .. } => {}
 
         // Optional single register source (sentinel-guarded).
         Insn::LoadClassName(_, local, _) => {
@@ -254,6 +255,21 @@ pub(crate) fn for_each_read(insn: &Insn, descs: &[InsnDesc], mut f: impl FnMut(R
         Insn::Call(base, argc) | Insn::CallMemo(base, argc) => {
             for r in *base..=(*base + *argc as u32) {
                 f(r);
+            }
+        }
+        Insn::CallReg {
+            func,
+            arg0,
+            arg1,
+            argc,
+            ..
+        } => {
+            f(u32::from(*func));
+            if *argc >= 1 {
+                f(u32::from(*arg0));
+            }
+            if *argc >= 2 {
+                f(u32::from(*arg1));
             }
         }
         Insn::CallKw { func, total, .. } => {
@@ -443,7 +459,9 @@ pub(crate) fn for_each_write(insn: &Insn, descs: &[InsnDesc], mut f: impl FnMut(
         | Insn::BuildConstKeyDict { dst: r, .. }
         | Insn::TypeIsGlobal { dst: r, .. }
         | Insn::CallGlobalUnary { dst: r, .. }
-        | Insn::IsInstanceGlobal { dst: r, .. } => f(*r),
+        | Insn::IsInstanceGlobal { dst: r, .. }
+        | Insn::IsSubclassGlobal { dst: r, .. } => f(*r),
+        Insn::CallReg { dst, .. } => f(u32::from(*dst)),
 
         // Descriptor-backed single destination.
         Insn::CallInlineBinOp(desc_idx, _) => {
@@ -721,6 +739,8 @@ macro_rules! dispatch_jump_offset {
             | Insn::BuildConstKeyDict { .. }
             | Insn::CallGlobalUnary { .. }
             | Insn::IsInstanceGlobal { .. }
+            | Insn::IsSubclassGlobal { .. }
+            | Insn::CallReg { .. }
             | Insn::DictGetAddStore(..) => $on_none,
         }
     };
@@ -901,7 +921,9 @@ macro_rules! dispatch_desc_idx {
             | Insn::TypeIsGlobal { .. }
             | Insn::TypeIsGlobalJump { .. }
             | Insn::CallGlobalUnary { .. }
-            | Insn::IsInstanceGlobal { .. } => $on_none,
+            | Insn::IsInstanceGlobal { .. }
+            | Insn::IsSubclassGlobal { .. }
+            | Insn::CallReg { .. } => $on_none,
         }
     };
 }
@@ -1098,7 +1120,9 @@ pub(crate) fn check_insn_desc(insn: &Insn, descs: &[InsnDesc]) -> Result<(), Str
         | Insn::TypeIsGlobal { .. }
         | Insn::TypeIsGlobalJump { .. }
         | Insn::CallGlobalUnary { .. }
-        | Insn::IsInstanceGlobal { .. } => Ok(()),
+        | Insn::IsInstanceGlobal { .. }
+        | Insn::IsSubclassGlobal { .. }
+        | Insn::CallReg { .. } => Ok(()),
     }
 }
 
@@ -1152,6 +1176,17 @@ pub(crate) fn for_each_insn_name_idx(insn: &Insn, mut f: impl FnMut(u16)) {
             if *t1_idx != u16::MAX {
                 f(*t1_idx);
             }
+        }
+
+        Insn::IsSubclassGlobal {
+            fn_name_idx,
+            cls_idx,
+            base_idx,
+            ..
+        } => {
+            f(*fn_name_idx);
+            f(*cls_idx);
+            f(*base_idx);
         }
 
         Insn::LoadConst(..)
@@ -1255,6 +1290,7 @@ pub(crate) fn for_each_insn_name_idx(insn: &Insn, mut f: impl FnMut(u16)) {
         | Insn::RecordClassDel(..)
         | Insn::Concat { .. }
         | Insn::BuildConstKeyDict { .. }
+        | Insn::CallReg { .. }
         | Insn::DictGetAddStore(..) => {}
     }
 }
@@ -1423,6 +1459,8 @@ pub(crate) fn for_each_insn_cell_idx(insn: &Insn, mut f: impl FnMut(u16)) {
         | Insn::BuildConstKeyDict { .. }
         | Insn::CallGlobalUnary { .. }
         | Insn::IsInstanceGlobal { .. }
+        | Insn::IsSubclassGlobal { .. }
+        | Insn::CallReg { .. }
         | Insn::DictGetAddStore(..) => {}
     }
 }
@@ -1556,6 +1594,8 @@ pub(crate) fn for_each_insn_iter_slot(insn: &Insn, mut f: impl FnMut(u8)) {
         | Insn::BuildConstKeyDict { .. }
         | Insn::CallGlobalUnary { .. }
         | Insn::IsInstanceGlobal { .. }
+        | Insn::IsSubclassGlobal { .. }
+        | Insn::CallReg { .. }
         | Insn::DictGetAddStore(..) => {}
     }
 }
@@ -1737,6 +1777,8 @@ macro_rules! dispatch_insn_const_idx {
             | Insn::BuildConstKeyDict { .. }
             | Insn::CallGlobalUnary { .. }
             | Insn::IsInstanceGlobal { .. }
+            | Insn::IsSubclassGlobal { .. }
+            | Insn::CallReg { .. }
             | Insn::DictGetAddStore(..) => $on_none,
         }
     };
@@ -1924,6 +1966,8 @@ pub(crate) fn insn_effects(insn: &Insn) -> InsnEffects {
         Insn::TypeIsGlobal { .. }
         | Insn::CallGlobalUnary { .. }
         | Insn::IsInstanceGlobal { .. }
+        | Insn::IsSubclassGlobal { .. }
+        | Insn::CallReg { .. }
         | Insn::DictGetAddStore(..) => R.union(I).union(L),
 
         // Potentially-raising / re-entrant straight-line opcodes.
@@ -2137,6 +2181,19 @@ mod tests {
                 fn_name_idx: 0,
                 t0_idx: 1,
                 t1_idx: u16::MAX,
+            },
+            Insn::IsSubclassGlobal {
+                dst: 0,
+                fn_name_idx: 0,
+                cls_idx: 1,
+                base_idx: 2,
+            },
+            Insn::CallReg {
+                dst: 0,
+                func: 1,
+                arg0: 2,
+                arg1: 3,
+                argc: 2,
             },
         ];
         for insn in &mut non_branching {
@@ -2728,9 +2785,22 @@ mod tests {
                 t0_idx: 1,
                 t1_idx: u16::MAX,
             },
+            Insn::IsSubclassGlobal {
+                dst: 0,
+                fn_name_idx: 0,
+                cls_idx: 1,
+                base_idx: 2,
+            },
+            Insn::CallReg {
+                dst: 0,
+                func: 1,
+                arg0: 2,
+                arg1: 3,
+                argc: 2,
+            },
             Insn::DictGetAddStore(0),
         ];
-        assert_eq!(late_stage.len(), 20);
+        assert_eq!(late_stage.len(), 22);
         for insn in &late_stage {
             assert!(
                 insn_effects(insn).contains(InsnEffects::LATE_STAGE_GUARD),
