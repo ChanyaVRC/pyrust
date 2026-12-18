@@ -27,7 +27,7 @@ pub(super) fn register_fast_init() {
 }
 
 fn readline_fast(_interp: &mut Interpreter, this: &Value, args: &[Value]) -> Result<Option<Value>> {
-    let ValueKind::PyInstance(inst) = this.kind() else {
+    let Some(inst) = this.as_py_instance_rc() else {
         return Ok(None);
     };
     let size_limit = match args {
@@ -45,10 +45,10 @@ fn readline_fast(_interp: &mut Interpreter, this: &Value, args: &[Value]) -> Res
 }
 
 fn write_fast(_interp: &mut Interpreter, this: &Value, args: &[Value]) -> Result<Option<Value>> {
-    let (ValueKind::PyInstance(inst), [arg]) = (this.kind(), args) else {
+    let (Some(inst), [arg]) = (this.as_py_instance_rc(), args) else {
         return Ok(None);
     };
-    let ValueKind::Bytes(bytes) = arg.kind() else {
+    let Some(bytes) = arg.as_bytes() else {
         return Ok(None);
     };
     let n_written = bytes_buffer::write(inst, bytes)?;
@@ -59,7 +59,7 @@ fn getvalue_fast(_interp: &mut Interpreter, this: &Value, args: &[Value]) -> Res
     if !args.is_empty() {
         return Ok(None);
     }
-    let ValueKind::PyInstance(inst) = this.kind() else {
+    let Some(inst) = this.as_py_instance_rc() else {
         return Ok(None);
     };
     bytes_buffer::contents(inst, "io.BytesIO.getvalue").map(Some)
@@ -74,15 +74,18 @@ fn init_fast(
     match args {
         [] => {
             let instance = interp.allocate_plain_aux_instance(class, plan);
-            if let ValueKind::PyInstance(inst) = instance.kind() {
-                bytes_buffer::initialize_from_slice(inst, &[]);
+            if let Some(inst) = instance.as_py_instance_rc() {
+                bytes_buffer::attach_state(inst, bytes_buffer::alloc_empty_state());
             }
             Ok(Some(instance))
         }
-        [arg] if matches!(arg.kind(), ValueKind::Bytes(_)) => {
+        [arg] => {
+            let Some(spec) = bytes_buffer::prepare_borrowed(arg) else {
+                return Ok(None);
+            };
             let instance = interp.allocate_plain_aux_instance(class, plan);
-            if let ValueKind::PyInstance(inst) = instance.kind() {
-                bytes_buffer::initialize_borrowed(inst, arg.clone());
+            if let Some(inst) = instance.as_py_instance_rc() {
+                bytes_buffer::initialize_prepared_borrowed(inst, arg.clone(), spec);
             }
             Ok(Some(instance))
         }
@@ -107,22 +110,25 @@ pub(super) fn init(
         ));
     }
     match user.first() {
-        Some(a) => match a.value.kind() {
-            ValueKind::Bytes(_) => bytes_buffer::initialize_borrowed(&inst, a.value.clone()),
-            _ => match crate::interpreter::try_extract_buffer_bytes(interp, &a.value)? {
-                Some(bytes) => bytes_buffer::initialize(&inst, bytes),
-                None => {
-                    return Err(PyError::named(
-                        "TypeError",
-                        format!(
-                            "{fn_name}() initial_bytes must be a bytes-like object, not {}",
-                            pyrust_core::builtin_type_name(&a.value)
-                        ),
-                    ));
+        Some(a) => {
+            if let Some(spec) = bytes_buffer::prepare_borrowed(&a.value) {
+                bytes_buffer::initialize_prepared_borrowed(&inst, a.value.clone(), spec);
+            } else {
+                match crate::interpreter::try_extract_buffer_bytes(interp, &a.value)? {
+                    Some(bytes) => bytes_buffer::initialize(&inst, bytes),
+                    None => {
+                        return Err(PyError::named(
+                            "TypeError",
+                            format!(
+                                "{fn_name}() initial_bytes must be a bytes-like object, not {}",
+                                pyrust_core::builtin_type_name(&a.value)
+                            ),
+                        ));
+                    }
                 }
-            },
-        },
-        None => bytes_buffer::initialize_from_slice(&inst, &[]),
+            }
+        }
+        None => bytes_buffer::attach_state(&inst, bytes_buffer::alloc_empty_state()),
     }
     Ok(Value::none())
 }
@@ -199,7 +205,7 @@ pub(super) fn write(
     fn_name: &str,
 ) -> Result<Value> {
     if args.len() == 2
-        && let ValueKind::Bytes(bytes) = args[1].value.kind()
+        && let Some(bytes) = args[1].value.as_bytes()
     {
         let inst = expect_self(args, fn_name)?;
         let n_written = bytes_buffer::write(&inst, bytes)?;

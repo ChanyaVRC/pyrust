@@ -19,31 +19,36 @@
 //! `close()`.
 
 use std::cell::{Cell, RefCell};
+use std::ptr::NonNull;
 use std::rc::Rc;
 
 use pyrust_builtins::bytearray::ByteArrayBuffer;
 use pyrust_core::{InlineNativeStateOps, InlineOpsCell, InlineOpsStateRc, NativeLoopStep};
 
 use crate::error::{PyError, Result};
-use crate::value::{PyInstance, Value, ValueKind};
+use crate::value::{PyInstance, Value};
 
 use super::open_helpers::closed_error_dot;
-
-#[inline]
-fn borrowed_slice(value: &Value) -> &[u8] {
-    match value.kind() {
-        ValueKind::Bytes(bytes) => bytes.as_slice(),
-        _ => unreachable!("BytesBacking::Borrowed only holds exact bytes Values"),
-    }
-}
 
 enum BytesBacking {
     /// Unexported backing buffer: zero extra `Rc<RefCell<...>>` or export counter.
     Inline(Vec<u8>),
     /// Copy-on-write reference to an immutable exact `bytes` `Value` supplied to
-    /// `BytesIO(b)`. Any mutating op (`write`, `truncate`, `getbuffer`)
-    /// promotes this to `Inline` or `Shared` before modifying the bytes.
-    Borrowed(Value),
+    /// `BytesIO(b)`. Any mutating op (`write`, `truncate`, `getbuffer`, `close`)
+    /// promotes or replaces this before modifying the bytes.
+    ///
+    /// # Safety invariant
+    /// `owner` is always an immutable exact `bytes` `Value`
+    /// (`Opaque::Bytes(Rc<Vec<u8>>)` or `Opaque::SmallBytes` in a heap
+    /// `OpaqueSlot`). `ptr` and `len` mirror `owner.as_bytes()` (or
+    /// `NonNull::dangling()` with `len == 0` when empty), so the slice
+    /// `(ptr, len)` stays valid, initialized, and immutable for the entire
+    /// lifetime of `owner`.
+    Borrowed {
+        owner: Value,
+        ptr: NonNull<u8>,
+        len: usize,
+    },
     /// Promoted lazily by `getbuffer()` so `memoryview` shares the buffer and
     /// tracks active exports.
     Shared {
@@ -52,11 +57,33 @@ enum BytesBacking {
     },
 }
 
+/// Validated `(ptr, len)` cursor captured from an immutable exact `bytes`
+/// `Value` before allocating a `BytesIO` instance.
+#[derive(Clone, Copy)]
+pub(super) struct BorrowedSliceSpec {
+    ptr: NonNull<u8>,
+    len: usize,
+}
+
 impl BytesBacking {
+    #[inline]
+    fn from_exact_bytes_value(owner: Value) -> Self {
+        let slice = owner
+            .as_bytes()
+            .expect("BytesBacking::Borrowed only holds exact bytes Values");
+        let len = slice.len();
+        let ptr = if len == 0 {
+            NonNull::dangling()
+        } else {
+            NonNull::from(slice).cast::<u8>()
+        };
+        BytesBacking::Borrowed { owner, ptr, len }
+    }
+
     #[inline]
     fn check_resizable(&self) -> Result<()> {
         match self {
-            BytesBacking::Inline(_) | BytesBacking::Borrowed(_) => Ok(()),
+            BytesBacking::Inline(_) | BytesBacking::Borrowed { .. } => Ok(()),
             BytesBacking::Shared { exports, .. } => {
                 pyrust_builtins::bytearray::check_resizable(exports)
             }
@@ -74,8 +101,10 @@ impl BytesBacking {
                 *self = BytesBacking::Shared { buf, exports };
                 handle
             }
-            BytesBacking::Borrowed(val) => {
-                let data = borrowed_slice(val).to_vec();
+            BytesBacking::Borrowed { ptr, len, .. } => {
+                // SAFETY: `self` still owns `owner` (immutable exact `bytes`)
+                // throughout `to_vec()`, keeping `(ptr, *len)` valid.
+                let data = unsafe { std::slice::from_raw_parts(ptr.as_ptr(), *len) }.to_vec();
                 let buf = Rc::new(RefCell::new(data));
                 let exports = Rc::new(Cell::new(0));
                 let handle = (Rc::clone(&buf), Rc::clone(&exports));
@@ -88,7 +117,7 @@ impl BytesBacking {
     fn clone_backing(&self) -> BytesBacking {
         match self {
             BytesBacking::Inline(vec) => BytesBacking::Inline(vec.clone()),
-            BytesBacking::Borrowed(val) => BytesBacking::Borrowed(val.clone()),
+            BytesBacking::Borrowed { owner, .. } => Self::from_exact_bytes_value(owner.clone()),
             BytesBacking::Shared { buf, .. } => BytesBacking::Inline(buf.borrow().clone()),
         }
     }
@@ -97,29 +126,36 @@ impl BytesBacking {
     fn len(&self) -> usize {
         match self {
             BytesBacking::Inline(vec) => vec.len(),
-            BytesBacking::Borrowed(val) => borrowed_slice(val).len(),
+            BytesBacking::Borrowed { len, .. } => *len,
             BytesBacking::Shared { buf, .. } => buf.borrow().len(),
         }
     }
 
     #[inline]
     fn with_slice<R>(&self, f: impl FnOnce(&[u8]) -> R) -> R {
-        match self {
-            BytesBacking::Inline(vec) => f(vec.as_slice()),
-            BytesBacking::Borrowed(val) => f(borrowed_slice(val)),
-            BytesBacking::Shared { buf, .. } => {
-                let guard = buf.borrow();
-                f(guard.as_slice())
+        let shared_guard;
+        let slice: &[u8] = match self {
+            BytesBacking::Borrowed { ptr, len, .. } => {
+                // SAFETY: `self` keeps `owner` alive for the entire duration of `f`.
+                unsafe { std::slice::from_raw_parts(ptr.as_ptr(), *len) }
             }
-        }
+            BytesBacking::Inline(vec) => vec.as_slice(),
+            BytesBacking::Shared { buf, .. } => {
+                shared_guard = buf.borrow();
+                shared_guard.as_slice()
+            }
+        };
+        f(slice)
     }
 
     #[inline]
     fn with_vec_mut<R>(&mut self, f: impl FnOnce(&mut Vec<u8>) -> R) -> R {
         match self {
             BytesBacking::Inline(vec) => f(vec),
-            BytesBacking::Borrowed(val) => {
-                let data = borrowed_slice(val).to_vec();
+            BytesBacking::Borrowed { ptr, len, .. } => {
+                // SAFETY: `self` keeps `owner` alive throughout `to_vec()`,
+                // before replacing `*self` with `BytesBacking::Inline(data)`.
+                let data = unsafe { std::slice::from_raw_parts(ptr.as_ptr(), *len) }.to_vec();
                 *self = BytesBacking::Inline(data);
                 let BytesBacking::Inline(vec) = self else {
                     unreachable!()
@@ -150,10 +186,9 @@ impl BytesIoState {
         }
     }
 
-    fn new_borrowed(bytes: Value) -> Self {
-        debug_assert!(matches!(bytes.kind(), ValueKind::Bytes(_)));
+    fn new_borrowed(backing: BytesBacking) -> Self {
         BytesIoState {
-            backing: BytesBacking::Borrowed(bytes),
+            backing,
             pos: 0,
             closed: false,
         }
@@ -213,7 +248,7 @@ fn bytesio_recycle_storage(state: InlineOpsStateRc) {
                     st.closed = false;
                     (true, None)
                 }
-                BytesBacking::Borrowed(_) => {
+                BytesBacking::Borrowed { .. } => {
                     let old = std::mem::replace(&mut st.backing, BytesBacking::Inline(Vec::new()));
                     st.pos = 0;
                     st.closed = false;
@@ -239,11 +274,26 @@ fn bytesio_recycle_storage(state: InlineOpsStateRc) {
 }
 
 #[inline]
+pub(super) fn alloc_empty_state() -> InlineOpsStateRc {
+    if let Some(cell) = pool_bytesio_state_take() {
+        return cell;
+    }
+    Rc::new(InlineOpsCell::new(
+        &BYTESIO_STATE_OPS,
+        BytesIoState::new(Vec::new()),
+    ))
+}
+
+#[cfg(test)]
+#[inline]
 fn alloc_state_from_slice(initial: &[u8]) -> InlineOpsStateRc {
+    if initial.is_empty() {
+        return alloc_empty_state();
+    }
     if initial.len() <= POOL_BYTESIO_MAX_BUF_CAP
         && let Some(cell) = pool_bytesio_state_take()
     {
-        if !initial.is_empty() {
+        {
             // SAFETY: `POOL_BYTESIO_STATE` only parks cells tagged with private
             // `BYTESIO_STATE_OPS` (`BytesIoState`), already reset to
             // `Inline(empty), pos = 0, closed = false`.
@@ -261,26 +311,46 @@ fn alloc_state_from_slice(initial: &[u8]) -> InlineOpsStateRc {
 }
 
 #[inline]
-fn alloc_state_borrowed(bytes: Value) -> InlineOpsStateRc {
-    debug_assert!(matches!(bytes.kind(), ValueKind::Bytes(_)));
+fn alloc_state_from_backing(backing: BytesBacking) -> InlineOpsStateRc {
     if let Some(cell) = pool_bytesio_state_take() {
         {
             // SAFETY: `POOL_BYTESIO_STATE` only parks reset `BytesIoState` cells.
             let mut st = unsafe { cell.cell_unchecked::<BytesIoState>() }.borrow_mut();
-            st.backing = BytesBacking::Borrowed(bytes);
+            st.backing = backing;
         }
         return cell;
     }
     Rc::new(InlineOpsCell::new(
         &BYTESIO_STATE_OPS,
-        BytesIoState::new_borrowed(bytes),
+        BytesIoState::new_borrowed(backing),
     ))
+}
+
+/// Validate that `value` is an exact `bytes` object and capture its stable
+/// `(ptr, len)` slice cursor in a single tag check before allocating the
+/// `BytesIO` instance.
+#[inline]
+pub(super) fn prepare_borrowed(value: &Value) -> Option<BorrowedSliceSpec> {
+    let slice = value.as_bytes()?;
+    let len = slice.len();
+    let ptr = if len == 0 {
+        NonNull::dangling()
+    } else {
+        NonNull::from(slice).cast::<u8>()
+    };
+    Some(BorrowedSliceSpec { ptr, len })
+}
+
+#[cfg(test)]
+#[inline]
+fn alloc_state_borrowed(bytes: Value) -> InlineOpsStateRc {
+    alloc_state_from_backing(BytesBacking::from_exact_bytes_value(bytes))
 }
 
 #[inline]
 fn alloc_state_from_vec(initial: Vec<u8>) -> InlineOpsStateRc {
     if initial.is_empty() {
-        return alloc_state_from_slice(&[]);
+        return alloc_empty_state();
     }
     if initial.capacity() <= POOL_BYTESIO_MAX_BUF_CAP
         && let Some(cell) = pool_bytesio_state_take()
@@ -328,6 +398,18 @@ fn bytesio_copy_storage(state: &InlineOpsStateRc) -> Option<InlineOpsStateRc> {
     Some(Rc::new(InlineOpsCell::new(&BYTESIO_STATE_OPS, cloned)))
 }
 
+#[inline]
+fn next_line_from_slice(buffer: &[u8], pos: i64) -> Option<(Value, usize)> {
+    let total = buffer.len();
+    let start = clamp_start(pos, total);
+    if start >= total {
+        return None;
+    }
+    let rest = &buffer[start..];
+    let count = memchr::memchr(b'\n', rest).map_or(rest.len(), |index| index + 1);
+    Some((Value::bytes_from_slice(&rest[..count]), start + count))
+}
+
 fn bytesio_loop_step(state: &InlineOpsStateRc) -> NativeLoopStep {
     debug_assert!(is_ops(state.ops));
     // SAFETY: `bytesio_loop_step` is only registered on private
@@ -339,44 +421,23 @@ fn bytesio_loop_step(state: &InlineOpsStateRc) -> NativeLoopStep {
         return NativeLoopStep::Error(closed_error_dot());
     }
     let pos = st.pos;
-    let next = match &st.backing {
-        BytesBacking::Inline(buffer) => {
-            let total = buffer.len();
-            let start = clamp_start(pos, total);
-            if start >= total {
-                None
-            } else {
-                let rest = &buffer[start..];
-                let count = memchr::memchr(b'\n', rest).map_or(rest.len(), |index| index + 1);
-                Some((Value::bytes_from_slice(&rest[..count]), start + count))
+    let next = {
+        let shared_guard;
+        let buffer: &[u8] = match &st.backing {
+            BytesBacking::Borrowed { ptr, len, .. } => {
+                // SAFETY: `st.backing` keeps `owner` alive for this block.
+                unsafe { std::slice::from_raw_parts(ptr.as_ptr(), *len) }
             }
-        }
-        BytesBacking::Borrowed(val) => {
-            let buffer = borrowed_slice(val);
-            let total = buffer.len();
-            let start = clamp_start(pos, total);
-            if start >= total {
-                None
-            } else {
-                let rest = &buffer[start..];
-                let count = memchr::memchr(b'\n', rest).map_or(rest.len(), |index| index + 1);
-                Some((Value::bytes_from_slice(&rest[..count]), start + count))
+            BytesBacking::Inline(buffer) => buffer.as_slice(),
+            BytesBacking::Shared { buf, .. } => {
+                let Ok(guard) = buf.try_borrow() else {
+                    return NativeLoopStep::Fallback;
+                };
+                shared_guard = guard;
+                shared_guard.as_slice()
             }
-        }
-        BytesBacking::Shared { buf, .. } => {
-            let Ok(buffer) = buf.try_borrow() else {
-                return NativeLoopStep::Fallback;
-            };
-            let total = buffer.len();
-            let start = clamp_start(pos, total);
-            if start >= total {
-                None
-            } else {
-                let rest = &buffer[start..];
-                let count = memchr::memchr(b'\n', rest).map_or(rest.len(), |index| index + 1);
-                Some((Value::bytes_from_slice(&rest[..count]), start + count))
-            }
-        }
+        };
+        next_line_from_slice(buffer, pos)
     };
     match next {
         Some((line, end)) => {
@@ -451,24 +512,51 @@ fn try_with_state<R>(
 }
 
 #[inline]
-pub(super) fn initialize_from_slice(inst: &Rc<RefCell<PyInstance>>, initial: &[u8]) {
-    let cell = alloc_state_from_slice(initial);
+pub(super) fn attach_state(inst: &Rc<RefCell<PyInstance>>, cell: InlineOpsStateRc) {
     let replaced = inst.borrow_mut().attrs.set_native_state_inline_ops(cell);
     replaced.recycle_or_drop();
 }
 
 #[inline]
+pub(super) fn initialize_prepared_borrowed(
+    inst: &Rc<RefCell<PyInstance>>,
+    owner: Value,
+    spec: BorrowedSliceSpec,
+) {
+    debug_assert_eq!(
+        owner.as_bytes().map(|s| (
+            if s.is_empty() {
+                NonNull::dangling()
+            } else {
+                NonNull::from(s).cast::<u8>()
+            },
+            s.len()
+        )),
+        Some((spec.ptr, spec.len))
+    );
+    let backing = BytesBacking::Borrowed {
+        owner,
+        ptr: spec.ptr,
+        len: spec.len,
+    };
+    attach_state(inst, alloc_state_from_backing(backing));
+}
+
+#[cfg(test)]
+#[inline]
+pub(super) fn initialize_from_slice(inst: &Rc<RefCell<PyInstance>>, initial: &[u8]) {
+    attach_state(inst, alloc_state_from_slice(initial));
+}
+
+#[cfg(test)]
+#[inline]
 pub(super) fn initialize_borrowed(inst: &Rc<RefCell<PyInstance>>, bytes: Value) {
-    let cell = alloc_state_borrowed(bytes);
-    let replaced = inst.borrow_mut().attrs.set_native_state_inline_ops(cell);
-    replaced.recycle_or_drop();
+    attach_state(inst, alloc_state_borrowed(bytes));
 }
 
 #[inline]
 pub(super) fn initialize(inst: &Rc<RefCell<PyInstance>>, initial: Vec<u8>) {
-    let cell = alloc_state_from_vec(initial);
-    let replaced = inst.borrow_mut().attrs.set_native_state_inline_ops(cell);
-    replaced.recycle_or_drop();
+    attach_state(inst, alloc_state_from_vec(initial));
 }
 
 pub(super) fn check_resizable(inst: &Rc<RefCell<PyInstance>>) -> Result<()> {
@@ -486,7 +574,7 @@ pub(super) fn buffer_handle(
 pub(super) fn close(inst: &Rc<RefCell<PyInstance>>) -> Result<()> {
     let existed = try_with_state(inst, |st| -> Result<()> {
         st.backing.check_resizable()?;
-        if matches!(st.backing, BytesBacking::Borrowed(_)) {
+        if matches!(st.backing, BytesBacking::Borrowed { .. }) {
             st.backing = BytesBacking::Inline(Vec::new());
         }
         st.closed = true;
@@ -513,8 +601,8 @@ pub(super) fn contents(inst: &Rc<RefCell<PyInstance>>, fn_name: &str) -> Result<
         if st.closed {
             return Err(closed_error_dot());
         }
-        if let BytesBacking::Borrowed(val) = &st.backing {
-            return Ok(val.clone());
+        if let BytesBacking::Borrowed { owner, .. } = &st.backing {
+            return Ok(owner.clone());
         }
         Ok(st.backing.with_slice(Value::bytes_from_slice))
     })?
@@ -545,8 +633,9 @@ pub(super) fn read(
         }
         let position = st.pos;
         let (result, total, end) = match &st.backing {
-            BytesBacking::Borrowed(val) => {
-                let buffer = borrowed_slice(val);
+            BytesBacking::Borrowed { owner, ptr, len } => {
+                // SAFETY: `st.backing` keeps `owner` alive for this arm.
+                let buffer = unsafe { std::slice::from_raw_parts(ptr.as_ptr(), *len) };
                 let total = buffer.len();
                 let start = clamp_start(position, total);
                 let end = match size {
@@ -554,7 +643,7 @@ pub(super) fn read(
                     Some(size) => start.saturating_add(size).min(total),
                 };
                 let slice_val = if start == 0 && end == total {
-                    val.clone()
+                    owner.clone()
                 } else {
                     Value::bytes_from_slice(&buffer[start..end])
                 };
@@ -759,8 +848,12 @@ pub(super) fn truncate(inst: &Rc<RefCell<PyInstance>>, size: i64, fn_name: &str)
             let new_len =
                 usize::try_from(size).expect("truncate size is validated as non-negative");
             match &mut st.backing {
-                BytesBacking::Borrowed(val) => {
-                    let prefix = borrowed_slice(val)[..new_len].to_vec();
+                BytesBacking::Borrowed { ptr, len, .. } => {
+                    // SAFETY: `st.backing` keeps `owner` alive during slice copy;
+                    // `new_len < *len` is guaranteed by the enclosing `size < len` check.
+                    let prefix = unsafe { std::slice::from_raw_parts(ptr.as_ptr(), *len) }
+                        [..new_len]
+                        .to_vec();
                     st.backing = BytesBacking::Inline(prefix);
                 }
                 _ => {
@@ -794,7 +887,15 @@ pub(super) fn read_into(
     with_state(inst, fn_name, |st| {
         let position = st.pos;
         let (read_len, total, end) = match &st.backing {
-            BytesBacking::Inline(buffer) => {
+            BytesBacking::Shared { buf: src_data, .. } if Rc::ptr_eq(dest_data, src_data) => {
+                let mut buffer = dest_data.borrow_mut();
+                let total = buffer.len();
+                let start = clamp_start(position, total);
+                let read_len = (total - start).min(dest_len);
+                buffer.copy_within(start..start + read_len, dest_offset);
+                (read_len, total, start + read_len)
+            }
+            _ => st.backing.with_slice(|buffer| {
                 let mut dest = dest_data.borrow_mut();
                 let total = buffer.len();
                 let start = clamp_start(position, total);
@@ -802,36 +903,7 @@ pub(super) fn read_into(
                 dest[dest_offset..dest_offset + read_len]
                     .copy_from_slice(&buffer[start..start + read_len]);
                 (read_len, total, start + read_len)
-            }
-            BytesBacking::Borrowed(val) => {
-                let buffer = borrowed_slice(val);
-                let mut dest = dest_data.borrow_mut();
-                let total = buffer.len();
-                let start = clamp_start(position, total);
-                let read_len = (total - start).min(dest_len);
-                dest[dest_offset..dest_offset + read_len]
-                    .copy_from_slice(&buffer[start..start + read_len]);
-                (read_len, total, start + read_len)
-            }
-            BytesBacking::Shared { buf: src_data, .. } => {
-                if Rc::ptr_eq(dest_data, src_data) {
-                    let mut buffer = dest_data.borrow_mut();
-                    let total = buffer.len();
-                    let start = clamp_start(position, total);
-                    let read_len = (total - start).min(dest_len);
-                    buffer.copy_within(start..start + read_len, dest_offset);
-                    (read_len, total, start + read_len)
-                } else {
-                    let buffer = src_data.borrow();
-                    let mut dest = dest_data.borrow_mut();
-                    let total = buffer.len();
-                    let start = clamp_start(position, total);
-                    let read_len = (total - start).min(dest_len);
-                    dest[dest_offset..dest_offset + read_len]
-                        .copy_from_slice(&buffer[start..start + read_len]);
-                    (read_len, total, start + read_len)
-                }
-            }
+            }),
         };
         advance_cursor(st, position, total, end);
         read_len
@@ -844,16 +916,9 @@ pub(super) fn next_line(inst: &Rc<RefCell<PyInstance>>, fn_name: &str) -> Result
             return Err(closed_error_dot());
         }
         let position = st.pos;
-        let next = st.backing.with_slice(|buffer| {
-            let total = buffer.len();
-            let start = clamp_start(position, total);
-            if start >= total {
-                return None;
-            }
-            let rest = &buffer[start..];
-            let count = memchr::memchr(b'\n', rest).map_or(rest.len(), |index| index + 1);
-            Some((Value::bytes_from_slice(&rest[..count]), start + count))
-        });
+        let next = st
+            .backing
+            .with_slice(|buffer| next_line_from_slice(buffer, position));
         match next {
             Some((line, end)) => {
                 st.pos = end as i64;
@@ -1038,5 +1103,93 @@ mod loop_step_tests {
         })
         .join()
         .expect("bytesio state pool test thread");
+    }
+
+    #[test]
+    fn bytesio_borrowed_cursor_handles_empty_small_heap_and_shared_loop_step() {
+        use super::{bytesio_loop_step, read, read_line, read_lines};
+        use pyrust_core::NativeLoopStep;
+
+        let cls = Rc::new(RefCell::new(PyClass::new(
+            "BytesIO",
+            "BytesIO",
+            None,
+            indexmap::IndexMap::new(),
+        )));
+        let samples: [&[u8]; 4] = [
+            b"",
+            b"x",
+            b"a\nbb\nccc",
+            b"line_0001_padded_to_heap_bytes\nline_0002_padded_to_heap_bytes\nlast",
+        ];
+        for sample in samples {
+            let val = Value::bytes_from_slice(sample);
+            let (bio, _) = Value::py_instance_aux_tracked(Rc::clone(&cls));
+            let rc = bio.as_py_instance_rc().unwrap();
+            initialize_borrowed(rc, val.clone());
+
+            let expected: Vec<Vec<u8>> = if sample.is_empty() {
+                Vec::new()
+            } else {
+                sample
+                    .split_inclusive(|&b| b == b'\n')
+                    .map(|s| s.to_vec())
+                    .collect()
+            };
+
+            // 1. Direct `bytesio_loop_step` on Borrowed backing.
+            let state = rc
+                .borrow()
+                .attrs
+                .native_state_inline_ops()
+                .expect("state attached")
+                .clone();
+            let mut got = Vec::new();
+            loop {
+                match bytesio_loop_step(&state) {
+                    NativeLoopStep::Item(line) => got.push(line.as_bytes().unwrap().to_vec()),
+                    NativeLoopStep::Exhausted => break,
+                    NativeLoopStep::Fallback => panic!("unexpected Fallback loop step"),
+                    NativeLoopStep::Error(e) => panic!("unexpected Error loop step: {e}"),
+                }
+            }
+            assert_eq!(got, expected);
+
+            // 2. Seek back and verify read / readline / readlines.
+            seek(rc, 0, 0, "seek").unwrap();
+            let full = read(rc, None, "read").unwrap();
+            assert_eq!(full.as_bytes().unwrap(), sample);
+            seek(rc, 0, 0, "seek").unwrap();
+            let lines = read_lines(rc, -1, "readlines").unwrap();
+            let got_lines: Vec<Vec<u8>> = lines
+                .iter()
+                .map(|v| v.as_bytes().unwrap().to_vec())
+                .collect();
+            assert_eq!(got_lines, expected);
+
+            // 3. Promote to Shared and verify `bytesio_loop_step` & `readline`.
+            let _buf = buffer_handle(rc, "getbuffer").unwrap();
+            seek(rc, 0, 0, "seek").unwrap();
+            let mut got_shared = Vec::new();
+            loop {
+                match bytesio_loop_step(&state) {
+                    NativeLoopStep::Item(line) => {
+                        got_shared.push(line.as_bytes().unwrap().to_vec())
+                    }
+                    NativeLoopStep::Exhausted => break,
+                    NativeLoopStep::Fallback => panic!("unexpected Fallback shared loop step"),
+                    NativeLoopStep::Error(e) => panic!("unexpected Error shared loop step: {e}"),
+                }
+            }
+            assert_eq!(got_shared, expected);
+            seek(rc, 0, 0, "seek").unwrap();
+            if let Some(first) = expected.first() {
+                let line0 = read_line(rc, None, "readline").unwrap();
+                assert_eq!(line0.as_bytes().unwrap(), first.as_slice());
+            } else {
+                let line0 = read_line(rc, None, "readline").unwrap();
+                assert_eq!(line0.as_bytes().unwrap(), b"");
+            }
+        }
     }
 }

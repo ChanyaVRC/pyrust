@@ -11,8 +11,24 @@ use super::fusion_common::{
 };
 
 #[inline]
+fn is_get_name_idx(
+    name_idx: u16,
+    get_idx: u16,
+    has_dup_get: bool,
+    names: &[pyrust_core::Symbol],
+) -> bool {
+    name_idx == get_idx
+        || (has_dup_get
+            && names
+                .get(name_idx as usize)
+                .is_some_and(|s| s.as_str() == "get"))
+}
+
+#[inline]
 fn match_get_call_method(
     insn: &Insn,
+    get_idx: u16,
+    has_dup_get: bool,
     names: &[pyrust_core::Symbol],
 ) -> Option<(Reg, Reg, u16, Reg)> {
     let Insn::CallMethod {
@@ -25,10 +41,7 @@ fn match_get_call_method(
     else {
         return None;
     };
-    if names
-        .get(name_idx as usize)
-        .is_some_and(|s| s.as_str() == "get")
-    {
+    if is_get_name_idx(name_idx, get_idx, has_dup_get, names) {
         Some((dst, obj, name_idx, args_base))
     } else {
         None
@@ -73,10 +86,39 @@ pub(in crate::optimizer) fn pass_dict_get_add_store_fusion(
     ctx: &mut BytecodeCtx,
 ) -> Vec<Insn> {
     let n = insns.len();
-    if n < 3 || fusion_has_dynamic_except_bail(&insns, exc_table, ctx) {
+    if n < 3 {
         return insns;
     }
-    if !names.iter().any(|name| name.as_str() == "get") {
+    let Some(first_get_idx) = names.iter().position(|name| name.as_str() == "get") else {
+        return insns;
+    };
+    let Ok(get_idx) = u16::try_from(first_get_idx) else {
+        return insns;
+    };
+    let has_dup_get = names[first_get_idx + 1..]
+        .iter()
+        .any(|name| name.as_str() == "get");
+
+    // Zero-allocation linear pre-scan: every fusible shape (A/B/C/D) contains a
+    // contiguous `CallMethod("get", 2) + Add(r_get, false) + SetItem(dict, _, r_sum)`
+    // triple. Bail before `fusion_has_dynamic_except_bail`, `keep`,
+    // `fusion_jump_targets`, and `compute_fusion_escaping_temps` when no such
+    // triple exists (V18-W6).
+    let mut first_candidate = None;
+    for (j, win) in insns.windows(3).enumerate() {
+        if let Some((r_get, dict_reg, _, _)) =
+            match_get_call_method(&win[0], get_idx, has_dup_get, names)
+            && let Some((r_sum, _, _)) = match_non_aug_add_delta(&win[1], r_get)
+            && matches!(win[2], Insn::SetItem(so, _, sv) if so == dict_reg && sv == r_sum)
+        {
+            first_candidate = Some(j);
+            break;
+        }
+    }
+    let Some(first_j) = first_candidate else {
+        return insns;
+    };
+    if fusion_has_dynamic_except_bail(&insns, exc_table, ctx) {
         return insns;
     }
 
@@ -87,7 +129,7 @@ pub(in crate::optimizer) fn pass_dict_get_add_store_fusion(
         let escaping_temps =
             compute_fusion_escaping_temps(&insns, descs, &is_jump_target, num_locals);
 
-        let mut i = 0usize;
+        let mut i = first_j.saturating_sub(2);
         while i + 2 < n {
             let temp_dead = |end_idx: usize, r: Reg| -> bool {
                 fusion_temp_dead_after(
@@ -112,7 +154,7 @@ pub(in crate::optimizer) fn pass_dict_get_add_store_fusion(
                 && let Insn::Move(arg0_dst, key_reg) = insns[i]
                 && let Insn::Move(arg1_dst, default_reg) = insns[i + 1]
                 && let Some((r_get, dict_reg, method_name_idx, args_base)) =
-                    match_get_call_method(&insns[i + 2], names)
+                    match_get_call_method(&insns[i + 2], get_idx, has_dup_get, names)
                 && arg0_dst == args_base
                 && arg1_dst == args_base + 1
                 && let Some((r_sum, delta_const_idx, delta_imm)) =
@@ -174,7 +216,7 @@ pub(in crate::optimizer) fn pass_dict_get_add_store_fusion(
                     _ => None,
                 }
                 && let Some((r_get, dict_reg, method_name_idx, args_base)) =
-                    match_get_call_method(&insns[i + 2], names)
+                    match_get_call_method(&insns[i + 2], get_idx, has_dup_get, names)
                 && arg0_dst == args_base
                 && arg1_dst == args_base + 1
                 && let Some((r_sum, delta_const_idx, delta_imm)) =
@@ -227,7 +269,7 @@ pub(in crate::optimizer) fn pass_dict_get_add_store_fusion(
             if i + 3 < n
                 && let Insn::Move(arg0_dst, key_reg) = insns[i]
                 && let Some((r_get, dict_reg, method_name_idx, args_base)) =
-                    match_get_call_method(&insns[i + 1], names)
+                    match_get_call_method(&insns[i + 1], get_idx, has_dup_get, names)
                 && arg0_dst == args_base
                 && let Some((r_sum, delta_const_idx, delta_imm)) =
                     match_non_aug_add_delta(&insns[i + 2], r_get)
@@ -273,7 +315,7 @@ pub(in crate::optimizer) fn pass_dict_get_add_store_fusion(
             //   [i+1] BinOpImm|BinOpConst(r_sum, r_get, Add, delta, false)
             //   [i+2] SetItem(dict_reg, args_base, r_sum)
             if let Some((r_get, dict_reg, method_name_idx, args_base)) =
-                match_get_call_method(&insns[i], names)
+                match_get_call_method(&insns[i], get_idx, has_dup_get, names)
                 && let Some((r_sum, delta_const_idx, delta_imm)) =
                     match_non_aug_add_delta(&insns[i + 1], r_get)
                 && matches!(
@@ -320,4 +362,94 @@ pub(in crate::optimizer) fn pass_dict_get_add_store_fusion(
     let out = compact_with_locs_and_exc_table(insns, locs, exc_table, &keep);
     ctx.invalidate_cfg();
     out
+}
+
+#[cfg(test)]
+mod tests {
+    use super::super::compaction::EMPTY_CARET_SPAN;
+    use super::*;
+    use crate::bytecode::EXC_NO_HANDLER;
+
+    fn uniform_locs(len: usize, line: u32) -> SourceLocs {
+        SourceLocs {
+            linenos: vec![line; len],
+            cols: vec![EMPTY_CARET_SPAN; len],
+        }
+    }
+
+    #[test]
+    fn prescan_skips_non_candidate_get_and_supports_duplicate_get_names() {
+        // 1. `"get"` is in `names` with `CallMethod("get", 2)`, but not followed
+        //    by `Add + SetItem`: pre-scan exits cleanly without modifying insns.
+        let names = vec![pyrust_core::Symbol::from("get")];
+        let non_candidate = vec![
+            Insn::CallMethod {
+                dst: 3,
+                obj: 0,
+                name_idx: 0,
+                args_base: 1,
+                nargs: 2,
+            },
+            Insn::BinOpImm(4, 3, BinaryOp::Sub, 1, false),
+            Insn::SetItem(0, 1, 4),
+            Insn::Return(0),
+        ];
+        let mut locs = uniform_locs(non_candidate.len(), 1);
+        let mut descs = Vec::new();
+        let mut exc = vec![EXC_NO_HANDLER; non_candidate.len()];
+        let out = pass_dict_get_add_store_fusion(
+            non_candidate.clone(),
+            &mut locs,
+            &mut descs,
+            &names,
+            3,
+            &mut exc,
+            &mut BytecodeCtx::new(),
+        );
+        assert_eq!(out, non_candidate);
+        assert!(descs.is_empty());
+
+        // 2. Duplicate `"get"` entries in `names`: `CallMethod` targeting the
+        //    second `"get"` index (`name_idx == 2`) still fuses properly.
+        let dup_names = vec![
+            pyrust_core::Symbol::from("get"),
+            pyrust_core::Symbol::from("other"),
+            pyrust_core::Symbol::from("get"),
+        ];
+        let dup_insns = vec![
+            Insn::LoadNone(7),
+            Insn::LoadNone(8),
+            Insn::Move(3, 1),
+            Insn::CallMethod {
+                dst: 5,
+                obj: 0,
+                name_idx: 2,
+                args_base: 3,
+                nargs: 2,
+            },
+            Insn::BinOpImm(6, 5, BinaryOp::Add, 1, false),
+            Insn::SetItem(0, 1, 6),
+            Insn::Return(0),
+        ];
+        let mut locs = uniform_locs(dup_insns.len(), 5);
+        let mut descs = Vec::new();
+        let mut exc = vec![EXC_NO_HANDLER; dup_insns.len()];
+        let out = pass_dict_get_add_store_fusion(
+            dup_insns,
+            &mut locs,
+            &mut descs,
+            &dup_names,
+            2,
+            &mut exc,
+            &mut BytecodeCtx::new(),
+        );
+        assert_eq!(out.len(), 4);
+        let Insn::DictGetAddStore(didx) = out[2] else {
+            panic!("expected DictGetAddStore at pc 2, got {out:?}");
+        };
+        assert_eq!(
+            descs[didx as usize].as_dict_get_add_store().method_name_idx,
+            2
+        );
+    }
 }
