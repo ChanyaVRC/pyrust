@@ -643,13 +643,14 @@ impl Interpreter {
         // BinOp fast path also short-circuits the entire `eval_binary` dispatch
         // for int–int ops, so the savings are real.  This check runs
         // unconditionally (no cache overhead) so int-int loops pay nothing.
-        if let (Some(a), Some(b)) = (regs[lhs as usize].as_int(), regs[rhs as usize].as_int())
+        if let Some(a) = regs[lhs as usize].as_int()
+            && let Some(b) = regs[rhs as usize].as_int()
             && try_store_int_int_fast(&mut regs[dst as usize], a, b, op)
         {
             return Ok(None);
         }
-        // `a is b` / `a is not b` (#4109): identity needs no cache state, so it
-        // runs before the `binop_cache` `RefCell` borrow and the cold-state
+        // `a is b` / `a is not b` (#4109, #4248): identity needs no cache state,
+        // so it runs before the `binop_cache` `RefCell` borrow and the cold-state
         // dispatch (an identity site never leaves `Empty`).  An unset operand
         // falls through; `exec_binop_cold_state` stays the single owner of the
         // `UnboundLocalError` / `NameError` diagnostics.
@@ -658,7 +659,12 @@ impl Interpreter {
             let right = &regs[rhs as usize];
             if !left.is_unset() && !right.is_unset() {
                 let identical = left.is_identical_to(right);
-                regs[dst as usize] = Value::bool_(identical == matches!(op, BinaryOp::Is));
+                let res = if op == BinaryOp::Is {
+                    identical
+                } else {
+                    !identical
+                };
+                regs[dst as usize].set_bool(res);
                 return Ok(None);
             }
         }

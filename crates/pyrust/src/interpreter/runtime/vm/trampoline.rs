@@ -606,7 +606,7 @@ impl Interpreter {
                             *st.num_locals,
                         )));
                     }
-                    dst.add(i).write(arg.clone());
+                    dst.add(i).write(arg.clone_inline_fast());
                 }
             }
             if nparams < arity {
@@ -689,7 +689,7 @@ impl Interpreter {
                             *st.num_locals,
                         )));
                     }
-                    dst.add(i).write(arg.clone());
+                    dst.add(i).write(arg.clone_inline_fast());
                 }
             }
             if nparams < arity {
@@ -2466,9 +2466,45 @@ impl Interpreter {
         }
     }
 
-    /// Execute `Insn::CallMemo` (#4216): when the callee is a `UserFunction`
-    /// with `!is_memo_pure`, bypasses `vm_read` and `probe_memoized_call` and
-    /// dispatches straight into `vm_tramp_try_user_fn`.
+    /// Cold fallback for [`Self::vm_exec_call_memo`] when `vm_tramp_try_user_fn`
+    /// declines a `!is_memo_pure` `UserFunction` (wrong arity, `*args`/`**kwargs`,
+    /// frame hooks active, or trampoline-ineligible callee).
+    ///
+    /// Outlined so `vm_exec_call_memo` stays well below LLVM's inlining cost
+    /// threshold and keeps `Value::clone` inlined inside `vm_tramp_try_user_fn`'s
+    /// positional argument copy loop (#4248).
+    #[cold]
+    #[inline(never)]
+    fn vm_exec_call_memo_fallback(
+        &mut self,
+        code: &crate::bytecode::FnCode,
+        func_reg: u32,
+        argc: u8,
+        f: Rc<pyrust_core::UserFunction>,
+        st: &mut UnwindState,
+    ) -> Result<TrampEnter<()>> {
+        match self.call_positional_cached(
+            st.regs,
+            *st.num_locals,
+            func_reg,
+            argc,
+            Value::user_function(f),
+            code,
+            *st.pc - 1,
+            PositionalCallCacheProbe::Probed(BuiltinCallProbe::Uncacheable),
+        ) {
+            Ok(v) => {
+                st.regs[func_reg as usize] = v;
+                Ok(TrampEnter::Fallback(()))
+            }
+            Err(e) => Ok(TrampEnter::VmErr(e)),
+        }
+    }
+
+    /// Execute `Insn::CallMemo` (#4216, #4248): when the callee is a non-builtin
+    /// `UserFunction` with `!is_memo_pure`, bypasses `vm_read`, `Value::kind`,
+    /// and `probe_memoized_call` and dispatches straight into
+    /// `vm_tramp_try_user_fn`.
     #[inline(never)]
     fn vm_exec_call_memo(
         &mut self,
@@ -2477,32 +2513,26 @@ impl Interpreter {
         argc: u8,
         st: &mut UnwindState,
     ) -> Result<TrampEnter<()>> {
-        let bypass_fn = match st.regs[func_reg as usize].kind() {
-            ValueKind::UserFunction(f) if !f.is_memo_pure.get() => Some(Rc::clone(f)),
+        let bypass_fn = match st.regs[func_reg as usize]
+            .as_some()
+            .and_then(Value::as_opaque)
+        {
+            Some(pyrust_core::Opaque::UserFunction(f))
+                if !f.is_memo_pure.get()
+                    && !matches!(f.kind, pyrust_core::UserFunctionKind::Builtin(_)) =>
+            {
+                Some(Rc::clone(f))
+            }
             _ => None,
         };
         if let Some(f) = bypass_fn {
-            let f = match self.vm_tramp_try_user_fn(func_reg, argc, f, st)? {
-                TrampEnter::Entered => return Ok(TrampEnter::Entered),
-                TrampEnter::UnwindErr(err) => return Ok(TrampEnter::UnwindErr(err)),
-                TrampEnter::VmErr(err) => return Ok(TrampEnter::VmErr(err)),
-                TrampEnter::Fallback(f) => f,
-            };
-            return match self.call_positional_cached(
-                st.regs,
-                *st.num_locals,
-                func_reg,
-                argc,
-                Value::user_function(f),
-                code,
-                *st.pc - 1,
-                PositionalCallCacheProbe::Probed(BuiltinCallProbe::Uncacheable),
-            ) {
-                Ok(v) => {
-                    st.regs[func_reg as usize] = v;
-                    Ok(TrampEnter::Fallback(()))
+            return match self.vm_tramp_try_user_fn(func_reg, argc, f, st)? {
+                TrampEnter::Entered => Ok(TrampEnter::Entered),
+                TrampEnter::UnwindErr(err) => Ok(TrampEnter::UnwindErr(err)),
+                TrampEnter::VmErr(err) => Ok(TrampEnter::VmErr(err)),
+                TrampEnter::Fallback(f) => {
+                    self.vm_exec_call_memo_fallback(code, func_reg, argc, f, st)
                 }
-                Err(e) => Ok(TrampEnter::VmErr(e)),
             };
         }
         self.vm_exec_call_memo_probe(code, func_reg, argc, st)
