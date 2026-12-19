@@ -39,8 +39,10 @@ pub(crate) fn is_call_builtin_cache_site(insn: &Insn) -> bool {
             | Insn::CallReg { .. }
             // Keyword construction `Cls(a=...)` caches its class plan (#3592).
             | Insn::CallKw { .. }
-            // Generic form: a zero-argument `Call` of the loaded `super`.
+            // Generic form: a zero-argument `Call` of the loaded `super`
+            // (unfused `LoadSuperMethod` or fused `CallSuperMethod`, #4246).
             | Insn::LoadSuperMethod { .. }
+            | Insn::CallSuperMethod(..)
             // Generic form: a plain `Call` of the loaded special method.
             | Insn::CallSpecialForWith { .. }
     )

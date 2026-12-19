@@ -98,7 +98,7 @@ fn issubclass_global_respects_line_and_jump_target_guards() {
     let out_diff = pass_builtin_call_fusion(
         insns.clone(),
         &mut locs_diff_line,
-        &[],
+        &mut Vec::new(),
         &names,
         1,
         &mut exc_table,
@@ -117,7 +117,7 @@ fn issubclass_global_respects_line_and_jump_target_guards() {
     let out_same = pass_builtin_call_fusion(
         insns,
         &mut locs_same,
-        &[],
+        &mut Vec::new(),
         &names,
         1,
         &mut exc_table,
@@ -220,7 +220,15 @@ fn call_reg_absorbs_trailing_move_with_aliasing_and_respects_guards() {
     let mut locs = uniform_locs(insns.len(), 10);
     let mut exc_table = Vec::new();
     let mut ctx = BytecodeCtx::new();
-    let out = pass_builtin_call_fusion(insns, &mut locs, &[], &[], 2, &mut exc_table, &mut ctx);
+    let out = pass_builtin_call_fusion(
+        insns,
+        &mut locs,
+        &mut Vec::new(),
+        &[],
+        2,
+        &mut exc_table,
+        &mut ctx,
+    );
     assert!(
         matches!(
             out.as_slice(),
@@ -243,8 +251,15 @@ fn call_reg_absorbs_trailing_move_with_aliasing_and_respects_guards() {
     let named_w0 = vec![Insn::Move(0, 1), Insn::Call(0, 0), Insn::Return(0)];
     let mut locs2 = uniform_locs(named_w0.len(), 10);
     let mut ctx2 = BytecodeCtx::new();
-    let out2 =
-        pass_builtin_call_fusion(named_w0, &mut locs2, &[], &[], 2, &mut exc_table, &mut ctx2);
+    let out2 = pass_builtin_call_fusion(
+        named_w0,
+        &mut locs2,
+        &mut Vec::new(),
+        &[],
+        2,
+        &mut exc_table,
+        &mut ctx2,
+    );
     assert!(
         !out2.iter().any(|i| matches!(i, Insn::CallReg { .. })),
         "named-local w0 must NOT fuse to CallReg: {out2:?}"
@@ -260,8 +275,15 @@ fn call_reg_absorbs_trailing_move_with_aliasing_and_respects_guards() {
     ];
     let mut locs3 = uniform_locs(alias_w0.len(), 10);
     let mut ctx3 = BytecodeCtx::new();
-    let out3 =
-        pass_builtin_call_fusion(alias_w0, &mut locs3, &[], &[], 2, &mut exc_table, &mut ctx3);
+    let out3 = pass_builtin_call_fusion(
+        alias_w0,
+        &mut locs3,
+        &mut Vec::new(),
+        &[],
+        2,
+        &mut exc_table,
+        &mut ctx3,
+    );
     assert!(
         !out3.iter().any(|i| matches!(
             i,
@@ -283,8 +305,15 @@ fn call_reg_absorbs_trailing_move_with_aliasing_and_respects_guards() {
     ];
     let mut locs4 = uniform_locs(live_w1.len(), 10);
     let mut ctx4 = BytecodeCtx::new();
-    let out4 =
-        pass_builtin_call_fusion(live_w1, &mut locs4, &[], &[], 2, &mut exc_table, &mut ctx4);
+    let out4 = pass_builtin_call_fusion(
+        live_w1,
+        &mut locs4,
+        &mut Vec::new(),
+        &[],
+        2,
+        &mut exc_table,
+        &mut ctx4,
+    );
     assert!(
         !out4.iter().any(|i| matches!(i, Insn::CallReg { .. })),
         "live w1 after Call must block CallReg fusion: {out4:?}"
