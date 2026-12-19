@@ -8,6 +8,8 @@ use super::fusion_common::{
     compute_fusion_escaping_temps, fusion_has_dynamic_except_bail, fusion_interior_ok,
     fusion_jump_targets, fusion_temp_dead_after,
 };
+use crate::optimizer::register_analysis::TempBitset;
+
 use super::insn_jump_off;
 
 #[inline]
@@ -26,6 +28,249 @@ fn unary_builtin_expected_tag(name: &str) -> Option<u8> {
         "callable" => Some(Insn::UNARY_BUILTIN_CALLABLE),
         _ => None,
     }
+}
+
+/// Try to fuse `LoadGlobal(fn_reg, "super") + LoadSuperMethod + [Move/LoadConst*] +
+/// CallSuperMethod [+ Move]` starting at `i` into a single fused `CallSuperMethodDesc` (#4246).
+///
+/// Returns `(call_idx, end_idx, fused_desc, extra_keep)` on match.
+#[allow(clippy::too_many_arguments)]
+fn try_fuse_super_method_call(
+    insns: &[Insn],
+    descs: &[InsnDesc],
+    is_jump_target: &[bool],
+    escaping_temps: &TempBitset,
+    exc_table: &[u32],
+    linenos: &[u32],
+    num_locals: u32,
+    i: usize,
+    fn_reg: u32,
+    fn_name_idx: u16,
+) -> Option<(usize, usize, CallSuperMethodDesc, [Option<usize>; 2])> {
+    let n = insns.len();
+    if i + 2 >= n {
+        return None;
+    }
+    let Insn::LoadSuperMethod {
+        func: sup_func,
+        recv: sup_recv,
+        callee: sup_callee,
+        name_idx: method_name_idx,
+    } = insns[i + 1]
+    else {
+        return None;
+    };
+    if sup_callee != fn_reg {
+        return None;
+    }
+
+    let is_temp_dead = |end_idx: usize, dst: u32, r: u32| -> bool {
+        r == dst
+            || fusion_temp_dead_after(
+                insns,
+                descs,
+                is_jump_target,
+                escaping_temps,
+                Some(exc_table),
+                num_locals,
+                end_idx,
+                r,
+            )
+    };
+    let not_sup_reg = |r: u32| r != fn_reg && r != sup_func && r != sup_recv;
+    let sup_temps_dead = |end_idx: usize, dst: u32| -> bool {
+        is_temp_dead(end_idx, dst, fn_reg)
+            && is_temp_dead(end_idx, dst, sup_func)
+            && is_temp_dead(end_idx, dst, sup_recv)
+    };
+    let matches_super_call = |desc: CallSuperMethodDesc| -> bool {
+        desc.fused_super_name_idx.is_none()
+            && desc.func == sup_func
+            && desc.recv == sup_recv
+            && desc.name_idx == method_name_idx
+    };
+    let absorb_trailing_move = |call_idx: usize, call_dst: u32| -> (usize, u32) {
+        if call_idx + 1 < n
+            && let Insn::Move(final_dst, t_src) = insns[call_idx + 1]
+            && t_src == call_dst
+            && fusion_interior_ok(i, call_idx + 1, is_jump_target, exc_table, linenos)
+            && is_temp_dead(call_idx + 1, final_dst, call_dst)
+        {
+            (call_idx + 1, final_dst)
+        } else {
+            (call_idx, call_dst)
+        }
+    };
+    let is_pure_temp_write = |insn: &Insn, expected_dst: u32| -> bool {
+        if expected_dst < num_locals || !not_sup_reg(expected_dst) {
+            return false;
+        }
+        match *insn {
+            Insn::Move(d, src) => d == expected_dst && not_sup_reg(src),
+            Insn::LoadConst(d, _) => d == expected_dst,
+            _ => false,
+        }
+    };
+
+    // Shape SM0 (3 insns -> 1 insn):
+    //   LoadGlobal super; LoadSuperMethod; CallSuperMethod [+ Move]
+    if let Insn::CallSuperMethod(desc_idx) = insns[i + 2] {
+        let desc = *descs[desc_idx as usize].as_call_super_method();
+        if matches_super_call(desc)
+            && (desc.args_base..desc.args_base + u32::from(desc.nargs)).all(not_sup_reg)
+            && fusion_interior_ok(i, i + 2, is_jump_target, exc_table, linenos)
+        {
+            let (end_idx, dst) = absorb_trailing_move(i + 2, desc.dst);
+            if sup_temps_dead(end_idx, dst) {
+                return Some((
+                    i + 2,
+                    end_idx,
+                    CallSuperMethodDesc {
+                        dst,
+                        func: 0,
+                        recv: 0,
+                        args_base: desc.args_base,
+                        nargs: desc.nargs,
+                        name_idx: method_name_idx,
+                        fused_super_name_idx: Some(fn_name_idx),
+                    },
+                    [None, None],
+                ));
+            }
+        }
+        return None;
+    }
+
+    // 4-insn shapes (nargs == 1): SM1 (Move elided) & SM1c (pure LoadConst kept).
+    if i + 3 < n
+        && let Insn::CallSuperMethod(desc_idx) = insns[i + 3]
+    {
+        let desc = *descs[desc_idx as usize].as_call_super_method();
+        if !matches_super_call(desc)
+            || desc.nargs != 1
+            || !fusion_interior_ok(i, i + 3, is_jump_target, exc_table, linenos)
+        {
+            return None;
+        }
+        if let Insn::Move(arg_dst, arg0) = insns[i + 2] {
+            if arg_dst == desc.args_base && not_sup_reg(arg_dst) && not_sup_reg(arg0) {
+                let (end_idx, dst) = absorb_trailing_move(i + 3, desc.dst);
+                if sup_temps_dead(end_idx, dst) && is_temp_dead(end_idx, dst, arg_dst) {
+                    return Some((
+                        i + 3,
+                        end_idx,
+                        CallSuperMethodDesc {
+                            dst,
+                            func: 0,
+                            recv: 0,
+                            args_base: arg0,
+                            nargs: 1,
+                            name_idx: method_name_idx,
+                            fused_super_name_idx: Some(fn_name_idx),
+                        },
+                        [None, None],
+                    ));
+                }
+            }
+            return None;
+        }
+        if let Insn::LoadConst(arg_dst, _) = insns[i + 2] {
+            if arg_dst == desc.args_base && arg_dst >= num_locals && not_sup_reg(arg_dst) {
+                let (end_idx, dst) = absorb_trailing_move(i + 3, desc.dst);
+                if sup_temps_dead(end_idx, dst) && is_temp_dead(end_idx, dst, arg_dst) {
+                    return Some((
+                        i + 3,
+                        end_idx,
+                        CallSuperMethodDesc {
+                            dst,
+                            func: 0,
+                            recv: 0,
+                            args_base: arg_dst,
+                            nargs: 1,
+                            name_idx: method_name_idx,
+                            fused_super_name_idx: Some(fn_name_idx),
+                        },
+                        [Some(i + 2), None],
+                    ));
+                }
+            }
+            return None;
+        }
+        return None;
+    }
+
+    // 5-insn shapes (nargs == 2): SM2a (contiguous Moves elided) & SM2b (pure temp setup kept).
+    if i + 4 < n
+        && let Insn::CallSuperMethod(desc_idx) = insns[i + 4]
+    {
+        let desc = *descs[desc_idx as usize].as_call_super_method();
+        if !matches_super_call(desc)
+            || desc.nargs != 2
+            || !fusion_interior_ok(i, i + 4, is_jump_target, exc_table, linenos)
+        {
+            return None;
+        }
+        if let (Insn::Move(a0_dst, arg0), Insn::Move(a1_dst, arg1)) = (&insns[i + 2], &insns[i + 3])
+        {
+            let (a0_dst, arg0, a1_dst, arg1) = (*a0_dst, *arg0, *a1_dst, *arg1);
+            if a0_dst == desc.args_base
+                && a1_dst == desc.args_base + 1
+                && arg1 == arg0 + 1
+                && arg1 != a0_dst
+                && not_sup_reg(a0_dst)
+                && not_sup_reg(a1_dst)
+                && not_sup_reg(arg0)
+                && not_sup_reg(arg1)
+            {
+                let (end_idx, dst) = absorb_trailing_move(i + 4, desc.dst);
+                if sup_temps_dead(end_idx, dst)
+                    && is_temp_dead(end_idx, dst, a0_dst)
+                    && is_temp_dead(end_idx, dst, a1_dst)
+                {
+                    return Some((
+                        i + 4,
+                        end_idx,
+                        CallSuperMethodDesc {
+                            dst,
+                            func: 0,
+                            recv: 0,
+                            args_base: arg0,
+                            nargs: 2,
+                            name_idx: method_name_idx,
+                            fused_super_name_idx: Some(fn_name_idx),
+                        },
+                        [None, None],
+                    ));
+                }
+            }
+        }
+        if is_pure_temp_write(&insns[i + 2], desc.args_base)
+            && is_pure_temp_write(&insns[i + 3], desc.args_base + 1)
+        {
+            let (end_idx, dst) = absorb_trailing_move(i + 4, desc.dst);
+            if sup_temps_dead(end_idx, dst)
+                && is_temp_dead(end_idx, dst, desc.args_base)
+                && is_temp_dead(end_idx, dst, desc.args_base + 1)
+            {
+                return Some((
+                    i + 4,
+                    end_idx,
+                    CallSuperMethodDesc {
+                        dst,
+                        func: 0,
+                        recv: 0,
+                        args_base: desc.args_base,
+                        nargs: 2,
+                        name_idx: method_name_idx,
+                        fused_super_name_idx: Some(fn_name_idx),
+                    },
+                    [Some(i + 2), Some(i + 3)],
+                ));
+            }
+        }
+    }
+
+    None
 }
 
 /// Fuse global unary builtin calls (`abs`, `len`, `id`, `bool`, `ord`, `chr`,
@@ -146,246 +391,23 @@ pub(in crate::optimizer) fn pass_builtin_call_fusion(
                             i += 1;
                             continue;
                         };
-                        if fn_name == "super"
-                            && i + 2 < n
-                            && let Insn::LoadSuperMethod {
-                                func: sup_func,
-                                recv: sup_recv,
-                                callee: sup_callee,
-                                name_idx: method_name_idx,
-                            } = insns[i + 1]
-                            && sup_callee == fn_reg
-                        {
-                            let try_trailing_super_move =
-                                |call_idx: usize, call_dst: u32| -> (usize, u32) {
-                                    if call_idx + 1 < n
-                                        && let Insn::Move(final_dst, t_src) = insns[call_idx + 1]
-                                        && t_src == call_dst
-                                        && fusion_interior_ok(
-                                            i,
-                                            call_idx + 1,
-                                            &is_jump_target,
-                                            exc_table,
-                                            &locs.linenos,
-                                        )
-                                        && temp_dead(call_idx + 1, final_dst, call_dst)
-                                    {
-                                        (call_idx + 1, final_dst)
-                                    } else {
-                                        (call_idx, call_dst)
-                                    }
-                                };
-                            let matches_super_call = |desc: CallSuperMethodDesc| -> bool {
-                                desc.fused_super_name_idx.is_none()
-                                    && desc.func == sup_func
-                                    && desc.recv == sup_recv
-                                    && desc.name_idx == method_name_idx
-                            };
-                            let not_sup_reg =
-                                |r: u32| r != fn_reg && r != sup_func && r != sup_recv;
-                            let sup_temps_dead = |end_idx: usize, dst: u32| -> bool {
-                                temp_dead(end_idx, dst, fn_reg)
-                                    && temp_dead(end_idx, dst, sup_func)
-                                    && temp_dead(end_idx, dst, sup_recv)
-                            };
-
-                            if let Insn::CallSuperMethod(desc_idx) = insns[i + 2]
-                                && let desc = *descs_ref[desc_idx as usize].as_call_super_method()
-                                && matches_super_call(desc)
-                                && (desc.args_base..desc.args_base + u32::from(desc.nargs))
-                                    .all(not_sup_reg)
-                                && fusion_interior_ok(
-                                    i,
-                                    i + 2,
+                        if fn_name == "super" {
+                            if let Some((call_idx, end_idx, super_desc, kept)) =
+                                try_fuse_super_method_call(
+                                    &insns,
+                                    descs_ref,
                                     &is_jump_target,
+                                    &escaping_temps,
                                     exc_table,
                                     &locs.linenos,
-                                )
-                            {
-                                // Shape SM0 (3 insns -> 1 insn):
-                                //   LoadGlobal super; LoadSuperMethod; CallSuperMethod [+ Move]
-                                let (end_idx, dst) = try_trailing_super_move(i + 2, desc.dst);
-                                if sup_temps_dead(end_idx, dst) {
-                                    pending_super = Some((
-                                        i + 2,
-                                        end_idx,
-                                        CallSuperMethodDesc {
-                                            dst,
-                                            func: 0,
-                                            recv: 0,
-                                            args_base: desc.args_base,
-                                            nargs: desc.nargs,
-                                            name_idx: method_name_idx,
-                                            fused_super_name_idx: Some(fn_name_idx),
-                                        },
-                                    ));
-                                }
-                            } else if i + 3 < n
-                                && let Insn::Move(arg_dst, arg0) = insns[i + 2]
-                                && let Insn::CallSuperMethod(desc_idx) = insns[i + 3]
-                                && let desc = *descs_ref[desc_idx as usize].as_call_super_method()
-                                && matches_super_call(desc)
-                                && desc.nargs == 1
-                                && arg_dst == desc.args_base
-                                && not_sup_reg(arg_dst)
-                                && not_sup_reg(arg0)
-                                && fusion_interior_ok(
+                                    num_locals,
                                     i,
-                                    i + 3,
-                                    &is_jump_target,
-                                    exc_table,
-                                    &locs.linenos,
+                                    fn_reg,
+                                    fn_name_idx,
                                 )
                             {
-                                // Shape SM1 (4 insns -> 1 insn, Move elided):
-                                //   LoadGlobal super; LoadSuperMethod; Move(args_base, arg0); CallSuperMethod(1) [+ Move]
-                                let (end_idx, dst) = try_trailing_super_move(i + 3, desc.dst);
-                                if sup_temps_dead(end_idx, dst) && temp_dead(end_idx, dst, arg_dst)
-                                {
-                                    pending_super = Some((
-                                        i + 3,
-                                        end_idx,
-                                        CallSuperMethodDesc {
-                                            dst,
-                                            func: 0,
-                                            recv: 0,
-                                            args_base: arg0,
-                                            nargs: 1,
-                                            name_idx: method_name_idx,
-                                            fused_super_name_idx: Some(fn_name_idx),
-                                        },
-                                    ));
-                                }
-                            } else if i + 3 < n
-                                && let Insn::LoadConst(arg_dst, _) = insns[i + 2]
-                                && arg_dst >= num_locals
-                                && let Insn::CallSuperMethod(desc_idx) = insns[i + 3]
-                                && let desc = *descs_ref[desc_idx as usize].as_call_super_method()
-                                && matches_super_call(desc)
-                                && desc.nargs == 1
-                                && arg_dst == desc.args_base
-                                && not_sup_reg(arg_dst)
-                                && fusion_interior_ok(
-                                    i,
-                                    i + 3,
-                                    &is_jump_target,
-                                    exc_table,
-                                    &locs.linenos,
-                                )
-                            {
-                                // Shape SM1c (4 insns -> 2 insns, pure LoadConst kept):
-                                //   LoadGlobal super; LoadSuperMethod; LoadConst(temp, c); CallSuperMethod(1) [+ Move]
-                                let (end_idx, dst) = try_trailing_super_move(i + 3, desc.dst);
-                                if sup_temps_dead(end_idx, dst) && temp_dead(end_idx, dst, arg_dst)
-                                {
-                                    extra_keep[0] = Some(i + 2);
-                                    pending_super = Some((
-                                        i + 3,
-                                        end_idx,
-                                        CallSuperMethodDesc {
-                                            dst,
-                                            func: 0,
-                                            recv: 0,
-                                            args_base: arg_dst,
-                                            nargs: 1,
-                                            name_idx: method_name_idx,
-                                            fused_super_name_idx: Some(fn_name_idx),
-                                        },
-                                    ));
-                                }
-                            } else if i + 4 < n
-                                && let Insn::Move(a0_dst, arg0) = insns[i + 2]
-                                && let Insn::Move(a1_dst, arg1) = insns[i + 3]
-                                && arg1 == arg0 + 1
-                                && let Insn::CallSuperMethod(desc_idx) = insns[i + 4]
-                                && let desc = *descs_ref[desc_idx as usize].as_call_super_method()
-                                && matches_super_call(desc)
-                                && desc.nargs == 2
-                                && a0_dst == desc.args_base
-                                && a1_dst == desc.args_base + 1
-                                && not_sup_reg(a0_dst)
-                                && not_sup_reg(a1_dst)
-                                && not_sup_reg(arg0)
-                                && not_sup_reg(arg1)
-                                && arg1 != a0_dst
-                                && fusion_interior_ok(
-                                    i,
-                                    i + 4,
-                                    &is_jump_target,
-                                    exc_table,
-                                    &locs.linenos,
-                                )
-                            {
-                                // Shape SM2a (5 insns -> 1 insn, contiguous arg0/arg0+1 Moves elided):
-                                //   LoadGlobal super; LoadSuperMethod; Move(a0, r); Move(a1, r+1); CallSuperMethod(2) [+ Move]
-                                let (end_idx, dst) = try_trailing_super_move(i + 4, desc.dst);
-                                if sup_temps_dead(end_idx, dst)
-                                    && temp_dead(end_idx, dst, a0_dst)
-                                    && temp_dead(end_idx, dst, a1_dst)
-                                {
-                                    pending_super = Some((
-                                        i + 4,
-                                        end_idx,
-                                        CallSuperMethodDesc {
-                                            dst,
-                                            func: 0,
-                                            recv: 0,
-                                            args_base: arg0,
-                                            nargs: 2,
-                                            name_idx: method_name_idx,
-                                            fused_super_name_idx: Some(fn_name_idx),
-                                        },
-                                    ));
-                                }
-                            } else if i + 4 < n
-                                && let Insn::CallSuperMethod(desc_idx) = insns[i + 4]
-                                && let desc = *descs_ref[desc_idx as usize].as_call_super_method()
-                                && matches_super_call(desc)
-                                && desc.nargs == 2
-                                && let pure_temp_write = |insn: &Insn, expected_dst: u32| -> bool {
-                                    expected_dst >= num_locals
-                                        && not_sup_reg(expected_dst)
-                                        && match *insn {
-                                            Insn::Move(d, src) => {
-                                                d == expected_dst && not_sup_reg(src)
-                                            }
-                                            Insn::LoadConst(d, _) => d == expected_dst,
-                                            _ => false,
-                                        }
-                                }
-                                && pure_temp_write(&insns[i + 2], desc.args_base)
-                                && pure_temp_write(&insns[i + 3], desc.args_base + 1)
-                                && fusion_interior_ok(
-                                    i,
-                                    i + 4,
-                                    &is_jump_target,
-                                    exc_table,
-                                    &locs.linenos,
-                                )
-                            {
-                                // Shape SM2b (5 insns -> 3 insns, pure temp arg setup kept):
-                                //   LoadGlobal super; LoadSuperMethod; Move/LoadConst x2; CallSuperMethod(2) [+ Move]
-                                let (end_idx, dst) = try_trailing_super_move(i + 4, desc.dst);
-                                if sup_temps_dead(end_idx, dst)
-                                    && temp_dead(end_idx, dst, desc.args_base)
-                                    && temp_dead(end_idx, dst, desc.args_base + 1)
-                                {
-                                    extra_keep[0] = Some(i + 2);
-                                    extra_keep[1] = Some(i + 3);
-                                    pending_super = Some((
-                                        i + 4,
-                                        end_idx,
-                                        CallSuperMethodDesc {
-                                            dst,
-                                            func: 0,
-                                            recv: 0,
-                                            args_base: desc.args_base,
-                                            nargs: 2,
-                                            name_idx: method_name_idx,
-                                            fused_super_name_idx: Some(fn_name_idx),
-                                        },
-                                    ));
-                                }
+                                extra_keep = kept;
+                                pending_super = Some((call_idx, end_idx, super_desc));
                             }
                             None
                         } else if fn_name == "isinstance" {
