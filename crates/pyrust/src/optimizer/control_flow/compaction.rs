@@ -25,6 +25,7 @@ impl SourceLocs {
         Self::default()
     }
 
+    #[cfg(test)]
     pub(crate) fn from_tables(
         len: usize,
         lineno_table: &crate::bytecode::LinenoTable,
@@ -214,6 +215,7 @@ pub(crate) struct BytecodeStream {
 }
 
 impl BytecodeStream {
+    #[cfg(test)]
     pub(crate) fn from_fn_code(
         insns: Vec<Insn>,
         lineno_table: &crate::bytecode::LinenoTable,
