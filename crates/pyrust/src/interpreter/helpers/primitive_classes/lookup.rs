@@ -320,6 +320,39 @@ fn primitive_class_value_for_opaque(v: &Value) -> Option<Value> {
     Some(PRIMITIVE_CLASS_VALUES.with(|values| values[slot as usize].clone()))
 }
 
+/// Return the canonical `gil_local!` cached `Value` wrapper for one of the 14
+/// `builtins`-exposed primitive classes, or `None` for any other name.
+///
+/// Shares the exact `OpaqueSlot` backing `type(x)` (`PRIMITIVE_CLASS_VALUES`,
+/// `RANGE_CLASS_VALUE`, `SLICE_CLASS_VALUE`) so `type(x) is cls` hits the
+/// single-word `self.0 == other.0` fast path across threads under the GIL
+/// without allocating a duplicate `OpaqueSlot` in `builtins` (issue #4250).
+///
+/// Internal-only types (`NoneType`, `mappingproxy`, `ellipsis`,
+/// `NotImplementedType`) are intentionally excluded because they are NOT
+/// exposed in `builtins`. `"range"` and `"slice"` touch only their own lazy
+/// statics so Startup Diet remains unaffected.
+pub(crate) fn primitive_class_value_by_name(name: &str) -> Option<Value> {
+    let slot = match name {
+        "range" => return Some(RANGE_CLASS_VALUE.with(Value::clone)),
+        "slice" => return Some(SLICE_CLASS_VALUE.with(Value::clone)),
+        "bool" => PrimitiveClassValueSlot::Bool,
+        "bytearray" => PrimitiveClassValueSlot::Bytearray,
+        "bytes" => PrimitiveClassValueSlot::Bytes,
+        "complex" => PrimitiveClassValueSlot::Complex,
+        "dict" => PrimitiveClassValueSlot::Dict,
+        "float" => PrimitiveClassValueSlot::Float,
+        "frozenset" => PrimitiveClassValueSlot::Frozenset,
+        "int" => PrimitiveClassValueSlot::Int,
+        "list" => PrimitiveClassValueSlot::List,
+        "set" => PrimitiveClassValueSlot::Set,
+        "str" => PrimitiveClassValueSlot::Str,
+        "tuple" => PrimitiveClassValueSlot::Tuple,
+        _ => return None,
+    };
+    Some(PRIMITIVE_CLASS_VALUES.with(|values| values[slot as usize].clone()))
+}
+
 /// Return a refcount-cloned TLS-cached class `Value` for primitive values,
 /// avoiding per-call `OpaqueSlot` allocation on `type(x)` (issue #3923).
 ///
@@ -398,8 +431,8 @@ pub(crate) fn is_primitive_class(class: &Rc<RefCell<PyClass>>) -> bool {
 mod primitive_class_value_tests {
     use super::{
         IndexMap, PyClass, PyInstance, Rc, RefCell, Value, ValueKind,
-        lazy_class_singletons_initialized, primitive_class_for_value, primitive_class_value_for,
-        value_class,
+        lazy_class_singletons_initialized, primitive_class_for_value,
+        primitive_class_value_by_name, primitive_class_value_for, value_class,
     };
 
     fn assert_cached_primitive_class(sample: &Value) {
@@ -511,6 +544,104 @@ mod primitive_class_value_tests {
             assert_eq!(lazy_class_singletons_initialized(), (false, false, false));
             let cls = value_class(&Value::int(7));
             assert!(matches!(cls.kind(), ValueKind::PyClass(_)));
+            assert_eq!(lazy_class_singletons_initialized(), (false, false, false));
+        })
+        .join()
+        .expect("fresh thread must not panic");
+    }
+
+    #[test]
+    fn primitive_class_value_by_name_shares_canonical_slots_for_14_builtins_only() {
+        let mut dict = pyrust_core::PyDict::default();
+        dict.insert(pyrust_core::PyKey::Int(1), Value::int(2));
+        let mut set_items = pyrust_core::PySet::default();
+        set_items.insert(pyrust_core::PyKey::Int(1));
+        let mut frozenset_items = pyrust_core::PySet::default();
+        frozenset_items.insert(pyrust_core::PyKey::Int(1));
+
+        let cases: [(&str, Value); 14] = [
+            ("bool", Value::bool_(true)),
+            (
+                "bytearray",
+                pyrust_builtins::bytearray::bytearray(b"xy".to_vec()),
+            ),
+            ("bytes", Value::bytes(b"abc".to_vec())),
+            ("complex", Value::complex(1.0, 2.0)),
+            ("dict", Value::dict(dict)),
+            ("float", Value::float(1.5)),
+            (
+                "frozenset",
+                pyrust_builtins::frozenset::frozenset(frozenset_items),
+            ),
+            ("int", Value::int(42)),
+            ("list", Value::list(vec![Value::int(1)])),
+            ("range", Value::range(0, 5, 1)),
+            ("set", Value::set(set_items)),
+            (
+                "slice",
+                pyrust_builtins::slice::make_slice(Some(Value::int(0)), Some(Value::int(5)), None),
+            ),
+            ("str", Value::string("hi")),
+            ("tuple", Value::tuple(vec![Value::int(1)])),
+        ];
+
+        for (name, sample) in &cases {
+            let from_type =
+                primitive_class_value_for(sample).expect("primitive sample must have cached class");
+            let ValueKind::PyClass(rc) = from_type.kind() else {
+                panic!("expected PyClass for {name}");
+            };
+            let inner_rc_before = Rc::strong_count(rc);
+            let slot_rc_before = from_type.refcount();
+            let from_name = primitive_class_value_by_name(name)
+                .unwrap_or_else(|| panic!("expected Some for builtins primitive {name}"));
+            assert!(
+                from_type.is_identical_to(&from_name),
+                "{name}: primitive_class_value_by_name must match type(x)"
+            );
+            assert_eq!(
+                Rc::strong_count(rc),
+                inner_rc_before,
+                "{name}: must reuse the exact OpaqueSlot without cloning inner Rc"
+            );
+            assert_eq!(
+                from_type.refcount(),
+                slot_rc_before + 1,
+                "{name}: must share the exact same OpaqueSlot refcount"
+            );
+            drop(from_name);
+            assert_eq!(from_type.refcount(), slot_rc_before);
+        }
+
+        // Internal-only and non-primitive names must NEVER be exposed here.
+        for excluded in [
+            "NoneType",
+            "mappingproxy",
+            "ellipsis",
+            "EllipsisType",
+            "NotImplementedType",
+            "type",
+            "object",
+            "zip",
+            "map",
+            "filter",
+            "enumerate",
+            "reversed",
+            "memoryview",
+            "property",
+            "super",
+            "unknown",
+        ] {
+            assert!(
+                primitive_class_value_by_name(excluded).is_none(),
+                "excluded name {excluded:?} must return None"
+            );
+        }
+
+        // Touching `"int"` must leave lazy singletons untouched on a fresh thread.
+        std::thread::spawn(|| {
+            assert_eq!(lazy_class_singletons_initialized(), (false, false, false));
+            assert!(primitive_class_value_by_name("int").is_some());
             assert_eq!(lazy_class_singletons_initialized(), (false, false, false));
         })
         .join()
