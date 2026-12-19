@@ -74,20 +74,21 @@ pub(in crate::optimizer) fn pass_copy_prop_tracked(
     let mut copies: HashMap<u32, u32> = HashMap::new();
     let mut prev_move: Option<(usize, u32, u32)> = None;
     let mut call_method_1arg_moves: Vec<(usize, u32)> = Vec::new();
+    let mut call_method_multi_arg_runs: Vec<MultiArgCallMethodRun> = Vec::new();
 
-    for (i, slot) in insns.iter_mut().enumerate() {
+    for i in 0..n {
         if i == 0 || is_target[i] {
             copies.clear();
             prev_move = None;
         }
 
         if copies.is_empty() {
-            if let Insn::Move(dst, src) = &*slot
+            if let Insn::Move(dst, src) = insns[i]
                 && dst != src
             {
-                copies.insert(*dst, *src);
-                prev_move = if *dst >= num_locals {
-                    Some((i, *dst, *src))
+                copies.insert(dst, src);
+                prev_move = if dst >= num_locals {
+                    Some((i, dst, src))
                 } else {
                     None
                 };
@@ -98,7 +99,7 @@ pub(in crate::optimizer) fn pass_copy_prop_tracked(
         }
 
         // Substitute source registers in place.
-        let insn = std::mem::replace(slot, Insn::ReturnNone);
+        let insn = std::mem::replace(&mut insns[i], Insn::ReturnNone);
         let insn = match insn {
             Insn::Move(dst, src) => Insn::Move(dst, s(&copies, src)),
             Insn::Return(src) => Insn::Return(s(&copies, src)),
@@ -303,11 +304,16 @@ pub(in crate::optimizer) fn pass_copy_prop_tracked(
                 name_idx,
             },
             // Method / super-method / splat calls: substitute standalone
-            // pure-read operands; multi-arg contiguous windows (`nargs >= 2`,
-            // `func..=func+argc`) and destination registers stay untouched.
-            // A 1-arg `CallMethod` reads a single standalone register at
-            // `args_base`, so propagating it eliminates the redundant staging
-            // `Move` before every 1-arg `obj.m(x)` call (#4243).
+            // pure-read operands; multi-arg contiguous windows (`func..=func+argc`)
+            // and destination registers stay untouched unless a contiguous
+            // staging-move run directly feeds `CallMethod`.
+            // - A 1-arg `CallMethod` reads a single standalone register at
+            //   `args_base`, so propagating it eliminates the redundant staging
+            //   `Move` before every 1-arg `obj.m(x)` call (#4243).
+            // - A contiguous multi-arg staging run `Move(args_base + k, src0 + k)`
+            //   immediately preceding `CallMethod` (`nargs >= 2`) is recorded and
+            //   rewritten all-or-nothing in `elide_dead_call_method_moves` once all
+            //   staging temps are proven dead (#4250).
             // Descriptor-backed opcodes use copy-on-write (`push_desc`) so any
             // shared `DescIdx` never mutates a sibling instruction.
             Insn::CallMethod {
@@ -330,6 +336,19 @@ pub(in crate::optimizer) fn pass_copy_prop_tracked(
                     }
                     sub
                 } else {
+                    if nargs >= 2
+                        && let Some(src0) = match_contiguous_call_method_staging_moves(
+                            &insns, is_target, i, new_obj, args_base, nargs, num_locals,
+                        )
+                    {
+                        call_method_multi_arg_runs.push(MultiArgCallMethodRun {
+                            call_pc: i,
+                            call_dst: dst,
+                            args_base,
+                            src0,
+                            nargs,
+                        });
+                    }
                     args_base
                 };
                 Insn::CallMethod {
@@ -521,51 +540,160 @@ pub(in crate::optimizer) fn pass_copy_prop_tracked(
             }
         }
 
-        *slot = insn;
-        prev_move = match &*slot {
-            Insn::Move(dst, src) if dst != src && *dst >= num_locals => Some((i, *dst, *src)),
+        insns[i] = insn;
+        prev_move = match insns[i] {
+            Insn::Move(dst, src) if dst != src && dst >= num_locals => Some((i, dst, src)),
             _ => None,
         };
     }
 
-    if !call_method_1arg_moves.is_empty() {
-        elide_dead_1arg_call_method_moves(
+    if (!call_method_1arg_moves.is_empty() || !call_method_multi_arg_runs.is_empty())
+        && elide_dead_call_method_moves(
             &mut insns,
             descs,
             num_locals,
             is_target,
             &call_method_1arg_moves,
-        );
+            &call_method_multi_arg_runs,
+        )
+    {
+        changed.set(true);
     }
 
     (insns, changed.get())
 }
 
+#[derive(Clone, Copy)]
+struct MultiArgCallMethodRun {
+    call_pc: usize,
+    call_dst: u32,
+    args_base: u32,
+    src0: u32,
+    nargs: u8,
+}
+
+/// Match a contiguous staging-move run `Move(args_base + k, src0 + k)` for
+/// `k in 0..nargs` immediately preceding a multi-arg `CallMethod` at `call_pc`
+/// (#4250).
+///
+/// Safety invariants verified here (before liveness checks in
+/// `elide_dead_call_method_moves`):
+/// 1. No jump target inside `(call_pc - nargs + 1)..=call_pc`.
+/// 2. Every staging destination `args_base + k >= num_locals` (temps only).
+/// 3. Disjoint `[src0 .. src0 + nargs)` and `[args_base .. args_base + nargs)`
+///    so no move in the run clobbers a later source register.
+/// 4. `new_obj` is not in `[args_base .. args_base + nargs)`.
+fn match_contiguous_call_method_staging_moves(
+    insns: &[Insn],
+    is_target: &[bool],
+    call_pc: usize,
+    new_obj: u32,
+    args_base: u32,
+    nargs: u8,
+    num_locals: u32,
+) -> Option<u32> {
+    let count = usize::from(nargs);
+    let count_u32 = u32::from(nargs);
+    if count < 2 || call_pc < count || args_base < num_locals {
+        return None;
+    }
+    let args_end = args_base.checked_add(count_u32)?;
+    if new_obj >= args_base && new_obj < args_end {
+        return None;
+    }
+    let start = call_pc - count;
+    if is_target[(start + 1)..=call_pc].iter().any(|&t| t) {
+        return None;
+    }
+    let Insn::Move(first_dst, src0) = insns[start] else {
+        return None;
+    };
+    if first_dst != args_base || src0 == args_base {
+        return None;
+    }
+    let src_end = src0.checked_add(count_u32)?;
+    if src_end > args_base && args_end > src0 {
+        return None;
+    }
+    for k in 1..count {
+        let k_u32 = k as u32;
+        match insns[start + k] {
+            Insn::Move(dst, src) if dst == args_base + k_u32 && src == src0 + k_u32 => {}
+            _ => return None,
+        }
+    }
+    Some(src0)
+}
+
+fn is_temp_read_before_kill(
+    insns: &[Insn],
+    descs: &[InsnDesc],
+    is_target: &[bool],
+    start_pc: usize,
+    tmp: u32,
+) -> bool {
+    for (j, insn) in insns.iter().enumerate().skip(start_pc) {
+        if is_target[j] {
+            break;
+        }
+        let mut reads_tmp = false;
+        for_each_read(insn, descs, |r| {
+            if r == tmp {
+                reads_tmp = true;
+            }
+        });
+        if reads_tmp {
+            return true;
+        }
+        let mut kills_tmp = false;
+        if !matches!(insn, Insn::MatchClassPositional(_)) {
+            for_each_write(insn, descs, |w| {
+                if w == tmp {
+                    kills_tmp = true;
+                }
+            });
+        }
+        if kills_tmp || is_terminator(insn) || matches!(insn, Insn::Jump(_)) {
+            break;
+        }
+    }
+    false
+}
+
 /// Turn dead staging `Move(tmp, src)` instructions immediately preceding a
-/// copy-propagated 1-arg `CallMethod` into trivial `Move(tmp, tmp)` NOPs for
-/// `pass_trivial_nop` (#4243).
+/// copy-propagated 1-arg or contiguous multi-arg `CallMethod` into trivial
+/// `Move(tmp, tmp)` NOPs for `pass_trivial_nop` (#4243, #4250).
 ///
 /// Why this is needed beyond `pass_dead_store_elim`: DSE keeps `Move(tmp, src)`
 /// whenever `src < num_locals` is not locally proven initialized (e.g. loop
 /// variables or module globals after a call) so it never suppresses
 /// `UnboundLocalError`, which would otherwise leave a zombie temp write (extra
 /// instruction + extra strong reference visible to `sys.getrefcount` / GC).
-/// Because `insns[move_pc + 1]` is guaranteed to be a non-jump-target 1-arg
-/// `CallMethod` reading `src` immediately next via `vm_read`, eliding the
-/// staging `Move` preserves `UnboundLocalError` identically whenever `tmp` is
-/// provably never read on any path.
-fn elide_dead_1arg_call_method_moves(
+/// Because `CallMethod` immediately reads `src0..src0+nargs` left-to-right via
+/// `vm_read`, eliding the full staging run all-or-nothing preserves exact
+/// `UnboundLocalError` ordering whenever every staging temp in the run is
+/// provably never read on any path after `CallMethod`.
+///
+/// Returns `true` if any multi-arg `CallMethod` was rewritten.
+fn elide_dead_call_method_moves(
     insns: &mut [Insn],
     descs: &[InsnDesc],
     num_locals: u32,
     is_target: &[bool],
-    candidates: &[(usize, u32)],
-) {
-    let max_cand = candidates
+    single_arg_moves: &[(usize, u32)],
+    multi_arg_runs: &[MultiArgCallMethodRun],
+) -> bool {
+    let max_single = single_arg_moves.iter().map(|&(_, r)| r).max();
+    let max_multi = multi_arg_runs
         .iter()
-        .map(|&(_, r)| r)
-        .max()
-        .expect("candidates non-empty");
+        .map(|run| run.args_base + u32::from(run.nargs) - 1)
+        .max();
+    let max_cand = match (max_single, max_multi) {
+        (Some(a), Some(b)) => a.max(b),
+        (Some(a), None) => a,
+        (None, Some(b)) => b,
+        (None, None) => return false,
+    };
     let span = (max_cand - num_locals) as usize + 1;
     let mut defined = vec![false; span];
     let mut escaping = vec![false; span];
@@ -601,44 +729,48 @@ fn elide_dead_1arg_call_method_moves(
     }
 
     let mut to_elide: Vec<(usize, u32)> = Vec::new();
-    for &(move_pc, tmp) in candidates {
+    for &(move_pc, tmp) in single_arg_moves {
         let slot = (tmp - num_locals) as usize;
         if escaping[slot] {
             continue;
         }
-        let mut read_before_kill = false;
-        for (j, insn) in insns.iter().enumerate().skip(move_pc + 1) {
-            if is_target[j] {
-                break;
-            }
-            let mut reads_tmp = false;
-            for_each_read(insn, descs, |r| {
-                if r == tmp {
-                    reads_tmp = true;
-                }
-            });
-            if reads_tmp {
-                read_before_kill = true;
-                break;
-            }
-            let mut kills_tmp = false;
-            if !matches!(insn, Insn::MatchClassPositional(_)) {
-                for_each_write(insn, descs, |w| {
-                    if w == tmp {
-                        kills_tmp = true;
-                    }
-                });
-            }
-            if kills_tmp || is_terminator(insn) || matches!(insn, Insn::Jump(_)) {
-                break;
-            }
-        }
-        if !read_before_kill {
+        if !is_temp_read_before_kill(insns, descs, is_target, move_pc + 1, tmp) {
             to_elide.push((move_pc, tmp));
         }
     }
 
+    let mut runs_to_rewrite: Vec<MultiArgCallMethodRun> = Vec::new();
+    for &run in multi_arg_runs {
+        let count = usize::from(run.nargs);
+        let all_dead = (0..u32::from(run.nargs)).all(|k| {
+            let tmp = run.args_base + k;
+            let slot = (tmp - num_locals) as usize;
+            if escaping[slot] {
+                return false;
+            }
+            if run.call_dst == tmp {
+                return true;
+            }
+            !is_temp_read_before_kill(insns, descs, is_target, run.call_pc + 1, tmp)
+        });
+        if all_dead {
+            runs_to_rewrite.push(run);
+            let start = run.call_pc - count;
+            for k in 0..count {
+                to_elide.push((start + k, run.args_base + k as u32));
+            }
+        }
+    }
+
+    let mut rewrote_multi = false;
+    for run in runs_to_rewrite {
+        if let Insn::CallMethod { args_base, .. } = &mut insns[run.call_pc] {
+            *args_base = run.src0;
+            rewrote_multi = true;
+        }
+    }
     for (move_pc, tmp) in to_elide {
         insns[move_pc] = Insn::Move(tmp, tmp);
     }
+    rewrote_multi
 }

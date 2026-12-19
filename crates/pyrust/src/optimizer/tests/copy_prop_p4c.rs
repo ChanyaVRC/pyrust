@@ -3,6 +3,7 @@ use crate::bytecode::{
     CallExArgsDesc, CallMethodExpandedDesc, CallMethodKwDesc, CallSuperMethodDesc, MakeClassDesc,
     MatchClassPositionalDesc, NO_CLASS_LOCAL, NO_KWARGS,
 };
+use crate::optimizer::propagation::pass_copy_prop_tracked;
 
 #[test]
 fn copy_prop_p4c_substitutes_call_method_obj_only() {
@@ -788,4 +789,434 @@ def multi_arg(o, a, b, c):
             meth_chain.code.insns
         );
     }
+}
+
+#[test]
+fn copy_prop_h3_elides_contiguous_2arg_and_3arg_call_method_staging_moves() {
+    let mut descs = Vec::new();
+    // 2-arg contiguous staging run: Move(5, 1); Move(6, 2); CallMethod(args_base=5, nargs=2).
+    let insns_2arg = vec![
+        Insn::Move(5, 1),
+        Insn::Move(6, 2),
+        Insn::CallMethod {
+            dst: 7,
+            obj: 4,
+            name_idx: 0,
+            args_base: 5,
+            nargs: 2,
+        },
+        Insn::Return(7),
+    ];
+    let (out_2arg, changed_2arg) =
+        pass_copy_prop_tracked(insns_2arg, &mut descs, 3, &mut BytecodeCtx::new());
+    assert!(changed_2arg, "2-arg contiguous rewrite must report changed");
+    assert_eq!(out_2arg[0], Insn::Move(5, 5));
+    assert_eq!(out_2arg[1], Insn::Move(6, 6));
+    assert_eq!(
+        out_2arg[2],
+        Insn::CallMethod {
+            dst: 7,
+            obj: 4,
+            name_idx: 0,
+            args_base: 1,
+            nargs: 2,
+        }
+    );
+
+    // 3-arg contiguous staging run: Move(6, 1); Move(7, 2); Move(8, 3); CallMethod(args_base=6, nargs=3).
+    let insns_3arg = vec![
+        Insn::Move(6, 1),
+        Insn::Move(7, 2),
+        Insn::Move(8, 3),
+        Insn::CallMethod {
+            dst: 9,
+            obj: 0,
+            name_idx: 0,
+            args_base: 6,
+            nargs: 3,
+        },
+        Insn::Return(9),
+    ];
+    let (out_3arg, changed_3arg) =
+        pass_copy_prop_tracked(insns_3arg, &mut descs, 4, &mut BytecodeCtx::new());
+    assert!(changed_3arg, "3-arg contiguous rewrite must report changed");
+    assert_eq!(out_3arg[0], Insn::Move(6, 6));
+    assert_eq!(out_3arg[1], Insn::Move(7, 7));
+    assert_eq!(out_3arg[2], Insn::Move(8, 8));
+    assert_eq!(
+        out_3arg[3],
+        Insn::CallMethod {
+            dst: 9,
+            obj: 0,
+            name_idx: 0,
+            args_base: 1,
+            nargs: 3,
+        }
+    );
+
+    // Safe aliasing:
+    // (a) `dst == args_base` kills the staging temp at CallMethod itself, so `Return(5)` reads the
+    //     call result (not the staging move) and elision is valid.
+    // (b) `obj == 5` gets substituted to `new_obj = 1` (not in `[5..7)`), so `o.m(o, i)` elides too.
+    let insns_alias = vec![
+        Insn::Move(5, 1),
+        Insn::Move(6, 2),
+        Insn::CallMethod {
+            dst: 5,
+            obj: 5,
+            name_idx: 0,
+            args_base: 5,
+            nargs: 2,
+        },
+        Insn::Return(5),
+    ];
+    let (out_alias, changed_alias) =
+        pass_copy_prop_tracked(insns_alias, &mut descs, 3, &mut BytecodeCtx::new());
+    assert!(changed_alias);
+    assert_eq!(out_alias[0], Insn::Move(5, 5));
+    assert_eq!(out_alias[1], Insn::Move(6, 6));
+    assert_eq!(
+        out_alias[2],
+        Insn::CallMethod {
+            dst: 5,
+            obj: 1,
+            name_idx: 0,
+            args_base: 1,
+            nargs: 2,
+        }
+    );
+
+    // Jump target at the START of the staging run (pc 1) is NOT interior -> elision allowed.
+    let insns_start_target = vec![
+        Insn::JumpIfFalse(0, 0), // targets pc 1
+        Insn::Move(5, 1),
+        Insn::Move(6, 2),
+        Insn::CallMethod {
+            dst: 7,
+            obj: 4,
+            name_idx: 0,
+            args_base: 5,
+            nargs: 2,
+        },
+        Insn::Return(7),
+    ];
+    let (out_start_target, _) =
+        pass_copy_prop_tracked(insns_start_target, &mut descs, 3, &mut BytecodeCtx::new());
+    assert_eq!(out_start_target[1], Insn::Move(5, 5));
+    assert_eq!(out_start_target[2], Insn::Move(6, 6));
+    assert_eq!(
+        out_start_target[3],
+        Insn::CallMethod {
+            dst: 7,
+            obj: 4,
+            name_idx: 0,
+            args_base: 1,
+            nargs: 2,
+        }
+    );
+}
+
+#[test]
+fn copy_prop_h3_rejects_non_contiguous_interior_jump_overlap_locals_and_live_out() {
+    let mut descs = Vec::new();
+
+    // (1) Non-contiguous source registers: reversed `(r2, r1)` and gapped `(r1, r3)`.
+    for (s0, s1) in [(2, 1), (1, 3)] {
+        let insns = vec![
+            Insn::Move(5, s0),
+            Insn::Move(6, s1),
+            Insn::CallMethod {
+                dst: 7,
+                obj: 4,
+                name_idx: 0,
+                args_base: 5,
+                nargs: 2,
+            },
+            Insn::Return(7),
+        ];
+        let out = pass_copy_prop(insns.clone(), &mut descs, 4, &mut BytecodeCtx::new());
+        assert_eq!(out, insns, "non-contiguous ({s0}, {s1}) must be rejected");
+    }
+
+    // (2) Interior jump target on second staging move (pc 2) and on CallMethod itself (pc 3).
+    let insns_mid_target = vec![
+        Insn::JumpIfFalse(0, 1), // targets pc 2 (Move(6, 2))
+        Insn::Move(5, 1),
+        Insn::Move(6, 2),
+        Insn::CallMethod {
+            dst: 7,
+            obj: 4,
+            name_idx: 0,
+            args_base: 5,
+            nargs: 2,
+        },
+        Insn::Return(7),
+    ];
+    let out_mid = pass_copy_prop(
+        insns_mid_target.clone(),
+        &mut descs,
+        3,
+        &mut BytecodeCtx::new(),
+    );
+    assert_eq!(
+        out_mid, insns_mid_target,
+        "interior jump target on Move(6, 2) must reject multi-arg elision"
+    );
+
+    let insns_call_target = vec![
+        Insn::JumpIfFalse(0, 2), // targets pc 3 (CallMethod)
+        Insn::Move(5, 1),
+        Insn::Move(6, 2),
+        Insn::CallMethod {
+            dst: 7,
+            obj: 4,
+            name_idx: 0,
+            args_base: 5,
+            nargs: 2,
+        },
+        Insn::Return(7),
+    ];
+    let out_call_tgt = pass_copy_prop(
+        insns_call_target.clone(),
+        &mut descs,
+        3,
+        &mut BytecodeCtx::new(),
+    );
+    assert_eq!(
+        out_call_tgt, insns_call_target,
+        "jump target on CallMethod must reject multi-arg elision"
+    );
+
+    // (3) Overlapping `[src0..src0+nargs)` and `[args_base..args_base+nargs)`:
+    //     Move(5, 6); Move(6, 7) has src=[6, 8) overlapping dst=[5, 7).
+    let insns_overlap_down = vec![
+        Insn::Move(5, 6),
+        Insn::Move(6, 7),
+        Insn::CallMethod {
+            dst: 8,
+            obj: 4,
+            name_idx: 0,
+            args_base: 5,
+            nargs: 2,
+        },
+        Insn::Return(8),
+    ];
+    let out_overlap_down = pass_copy_prop(
+        insns_overlap_down.clone(),
+        &mut descs,
+        3,
+        &mut BytecodeCtx::new(),
+    );
+    assert_eq!(
+        out_overlap_down, insns_overlap_down,
+        "overlapping downward src/dst range must be rejected"
+    );
+
+    // Upward overlap: Move(6, 5); Move(7, 6) — copy-prop substitutes Move(7, 6) -> Move(7, 5),
+    // which is also rejected (must keep args_base=6 and both moves alive).
+    let insns_overlap_up = vec![
+        Insn::Move(6, 5),
+        Insn::Move(7, 6),
+        Insn::CallMethod {
+            dst: 8,
+            obj: 4,
+            name_idx: 0,
+            args_base: 6,
+            nargs: 2,
+        },
+        Insn::Return(8),
+    ];
+    let out_overlap_up = pass_copy_prop(insns_overlap_up, &mut descs, 3, &mut BytecodeCtx::new());
+    assert_eq!(out_overlap_up[0], Insn::Move(6, 5));
+    assert_eq!(out_overlap_up[1], Insn::Move(7, 5));
+    assert_eq!(
+        out_overlap_up[2],
+        Insn::CallMethod {
+            dst: 8,
+            obj: 4,
+            name_idx: 0,
+            args_base: 6,
+            nargs: 2,
+        },
+        "overlapping upward src/dst range must keep args_base untouched"
+    );
+
+    // (4) Destination registers `< num_locals` (user locals, not staging temps) must be rejected.
+    let insns_local_dst = vec![
+        Insn::Move(2, 0),
+        Insn::Move(3, 1),
+        Insn::CallMethod {
+            dst: 5,
+            obj: 4,
+            name_idx: 0,
+            args_base: 2,
+            nargs: 2,
+        },
+        Insn::Return(5),
+    ];
+    let out_local_dst = pass_copy_prop(
+        insns_local_dst.clone(),
+        &mut descs,
+        4,
+        &mut BytecodeCtx::new(),
+    );
+    assert_eq!(
+        out_local_dst, insns_local_dst,
+        "staging destinations below num_locals must be rejected"
+    );
+
+    // (5) Live-out staging temp in the same block (r6 read after CallMethod) must reject
+    //     ALL-OR-NOTHING so neither Move(5, 1) nor Move(6, 2) is elided.
+    let insns_live_out = vec![
+        Insn::Move(5, 1),
+        Insn::Move(6, 2),
+        Insn::CallMethod {
+            dst: 7,
+            obj: 4,
+            name_idx: 0,
+            args_base: 5,
+            nargs: 2,
+        },
+        Insn::Return(6),
+    ];
+    let out_live_out = pass_copy_prop(
+        insns_live_out.clone(),
+        &mut descs,
+        3,
+        &mut BytecodeCtx::new(),
+    );
+    assert_eq!(
+        out_live_out, insns_live_out,
+        "live-out staging temp in same block must reject multi-arg elision all-or-nothing"
+    );
+
+    // (6) Escaping staging temp across block boundary must reject all-or-nothing.
+    let insns_escaping = vec![
+        Insn::Move(5, 1),
+        Insn::Move(6, 2),
+        Insn::CallMethod {
+            dst: 7,
+            obj: 4,
+            name_idx: 0,
+            args_base: 5,
+            nargs: 2,
+        },
+        Insn::JumpIfFalse(7, 0), // target = pc 4
+        Insn::Return(5),         // reads r5 without defining it in block starting at pc 4
+    ];
+    let out_escaping = pass_copy_prop(
+        insns_escaping.clone(),
+        &mut descs,
+        3,
+        &mut BytecodeCtx::new(),
+    );
+    assert_eq!(
+        out_escaping, insns_escaping,
+        "escaping staging temp across block boundary must reject multi-arg elision all-or-nothing"
+    );
+}
+
+#[test]
+fn copy_prop_h3_eliminates_contiguous_multi_arg_call_method_moves_end_to_end() {
+    let src = r#"
+class Base:
+    def f(self, x):
+        return x + 1
+
+def explicit_base_call(n):
+    total = 0
+    o = Base()
+    for i in range(n):
+        total += Base.f(o, i)
+    return total
+
+def method_3arg_contig(o, a, b, c):
+    return o.three(a, b, c)
+
+def method_non_contig(o, a, b):
+    return o.pair(b, a)
+"#;
+    let optimized = optimize(compile_fn(src));
+
+    let base_fn = optimized
+        .fn_protos
+        .iter()
+        .find(|p| p.name.as_ref() == "explicit_base_call")
+        .expect("explicit_base_call proto");
+    let loop_start = base_fn
+        .code
+        .insns
+        .iter()
+        .position(|insn| matches!(insn, Insn::ForIter(..)))
+        .expect("ForIter in explicit_base_call");
+    let loop_end = base_fn
+        .code
+        .insns
+        .iter()
+        .position(|insn| matches!(insn, Insn::ForIterBack(..)))
+        .expect("ForIterBack in explicit_base_call");
+    assert!(
+        !base_fn.code.insns[loop_start..=loop_end]
+            .iter()
+            .any(|insn| matches!(insn, Insn::Move(..))),
+        "expected ZERO staging Moves inside explicit_base_call loop; insns={:?}",
+        base_fn.code.insns
+    );
+    let base_calls: Vec<_> = base_fn
+        .code
+        .insns
+        .iter()
+        .filter_map(|insn| match *insn {
+            Insn::CallMethod {
+                args_base,
+                nargs: 2,
+                ..
+            } => Some(args_base),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(base_calls.len(), 1);
+    assert!(
+        base_calls[0] < base_fn.code.num_locals,
+        "expected Base.f(o, i) CallMethod to read contiguous locals directly; insns={:?}",
+        base_fn.code.insns
+    );
+
+    let three_fn = optimized
+        .fn_protos
+        .iter()
+        .find(|p| p.name.as_ref() == "method_3arg_contig")
+        .expect("method_3arg_contig proto");
+    assert!(
+        !three_fn
+            .code
+            .insns
+            .iter()
+            .any(|insn| matches!(insn, Insn::Move(..))),
+        "expected ZERO staging Moves in method_3arg_contig; insns={:?}",
+        three_fn.code.insns
+    );
+    assert!(three_fn.code.insns.iter().any(|insn| matches!(
+        *insn,
+        Insn::CallMethod {
+            args_base,
+            nargs: 3,
+            ..
+        } if args_base < three_fn.code.num_locals
+    )));
+
+    let non_contig_fn = optimized
+        .fn_protos
+        .iter()
+        .find(|p| p.name.as_ref() == "method_non_contig")
+        .expect("method_non_contig proto");
+    assert!(
+        non_contig_fn
+            .code
+            .insns
+            .iter()
+            .any(|insn| matches!(insn, Insn::Move(..))),
+        "expected non-contiguous o.pair(b, a) to keep staging Moves; insns={:?}",
+        non_contig_fn.code.insns
+    );
 }

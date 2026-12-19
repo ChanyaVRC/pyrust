@@ -174,10 +174,18 @@ thread_local! {
 /// opaque slot, and the `LoadGlobal` cache only keeps a weak handle to the
 /// resolved value (so it never owns a global).  A wrapper built per call would
 /// die right after the call and the cache would miss on every lookup of `range`,
-/// `int`, `str`, ... (issue #3420).  Keeping one live wrapper per resolved name
-/// lets that handle upgrade without allocating.  The singleton class already
-/// lives as long as the thread, so the retained wrapper extends no lifetime.
+/// `int`, `str`, ... (issue #3420).  For the 14 primitive classes we reuse the
+/// interpreter's `gil_local!` canonical `Value` wrappers directly so `type(x)
+/// is int` hits the single-word identity fast path across threads under the
+/// GIL (issue #4250); other deferred classes keep one live wrapper per thread
+/// in `CLASS_VALUES`.  The singleton class already lives as long as the thread,
+/// so the retained wrapper extends no lifetime.
 fn resolve_builtins_class(name: &str) -> Option<Value> {
+    if let Some(value) = crate::interpreter::primitive_class_value_by_name(name) {
+        #[cfg(test)]
+        DEFERRED_CLASS_RESOLUTIONS.with(|count| count.set(count.get() + 1));
+        return Some(value);
+    }
     let retained = CLASS_VALUES.with(|values| {
         values
             .borrow()
