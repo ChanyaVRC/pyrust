@@ -116,9 +116,14 @@ pub struct CallMethodKwDesc {
 
 /// Out-of-line descriptor for [`Insn::CallSuperMethod`].
 ///
-/// `func` and `recv` are the two registers the paired
-/// [`Insn::LoadSuperMethod`] wrote; `nargs` positional arguments follow in
-/// `R[args_base .. args_base + nargs]`.
+/// When `fused_super_name_idx` is `None`, `func` and `recv` are the two
+/// registers the paired [`Insn::LoadSuperMethod`] wrote; `nargs` positional
+/// arguments follow in `R[args_base .. args_base + nargs]`.
+///
+/// When `fused_super_name_idx` is `Some(super_name_idx)`, the optimizer fused
+/// `LoadGlobal(super_name_idx) + LoadSuperMethod + [Move] + CallSuperMethod`
+/// into a single instruction: `func` and `recv` are unused and the VM resolves
+/// `super`, `__class__`, `self`, and the target method in one step (#4246).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub struct CallSuperMethodDesc {
     pub dst: Reg,
@@ -127,6 +132,7 @@ pub struct CallSuperMethodDesc {
     pub args_base: Reg,
     pub nargs: u8,
     pub name_idx: u16,
+    pub fused_super_name_idx: Option<u16>,
 }
 
 /// Out-of-line descriptor for [`Insn::MatchClassPositional`].
@@ -1251,6 +1257,7 @@ impl Insn {
     pub(crate) const UNARY_BUILTIN_SET: u8 = 7;
     pub(crate) const UNARY_BUILTIN_TYPE: u8 = 8;
     pub(crate) const UNARY_BUILTIN_RANGE: u8 = 9;
+    pub(crate) const UNARY_BUILTIN_CALLABLE: u8 = 10;
 }
 
 const _: () = {

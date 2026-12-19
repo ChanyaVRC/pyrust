@@ -279,6 +279,174 @@ impl Interpreter {
         }
     }
 
+    /// Single-borrow fast path for fused `CallSuperMethod` (#4246).
+    ///
+    /// Performs ONE `self.env.borrow()` to both validate
+    /// `global_cache[super_name_idx]` (zero-clone `PyClass` pointer) and
+    /// snapshot `(namespace_id, structure_version)`, borrows `self` from the
+    /// active frame via `fast_zero_arg_super_first_arg_ref` without cloning,
+    /// probes `SuperMethodSite::probe_with_cached_class_tramp` for a direct
+    /// `Weak<UserFunction>::upgrade()`, and clones `self` ONCE for direct
+    /// trampoline entry.
+    #[inline(always)]
+    pub(super) fn try_resolve_fused_super_tramp(
+        &self,
+        super_name_idx: u16,
+        code: &crate::bytecode::FnCode,
+        call_site_pc: usize,
+    ) -> Option<(Rc<UserFunction>, Value)> {
+        if self.vm_hooks_flags & VM_HOOK_FRAME_EVENTS != 0 {
+            return None;
+        }
+        let (callee_class_ptr, namespace_id, structure_version) = {
+            let env = self.env.borrow();
+            let snapshot = env.namespace_cache_snapshot();
+            if snapshot.4 {
+                return None;
+            }
+            let ptr = code
+                .global_cache
+                .borrow()
+                .get(super_name_idx as usize)?
+                .lookup_py_class_ptr(
+                    snapshot.0,
+                    snapshot.1,
+                    snapshot.2,
+                    snapshot.3,
+                    |mirror_epoch, local_index, register| {
+                        env.namespace_fastlocal_cached_value(mirror_epoch, local_index, register)
+                    },
+                    |index, key| env.namespace_root_slot_value(index, key),
+                )?;
+            (ptr, snapshot.0, snapshot.2)
+        };
+        let recv_ref = fast_zero_arg_super_first_arg_ref(self, code).ok()?;
+        let instance = recv_ref.as_py_instance_rc()?;
+        let (self_class_ptr, class_version) = {
+            let instance_ref = instance.borrow();
+            let ptr = Rc::as_ptr(&instance_ref.class);
+            let ver = instance_ref.class.borrow().mutation_version.get();
+            (ptr, ver)
+        };
+        let function = {
+            let cache = code.super_method_cache.borrow();
+            cache.get(call_site_pc)?.probe_with_cached_class_tramp(
+                callee_class_ptr,
+                &self.env,
+                namespace_id,
+                structure_version,
+                self_class_ptr,
+                class_version,
+            )?
+        };
+        Some((function, recv_ref.clone()))
+    }
+
+    /// Cold fallback for fused `CallSuperMethod` (#4246), preserving exact
+    /// CPython 3.12 left-to-right evaluation order:
+    /// 1. `LoadGlobal(super_name_idx)` (populates `code.global_cache`);
+    /// 2. `try_load_super_method` (populates `code.super_method_cache`) or
+    ///    generic `callee()` + `get_attr(&proxy, name)` BEFORE reading args;
+    /// 3. read `args_base..args_base+nargs` (raising exact `UnboundLocalError`
+    ///    for unset locals AFTER `super().name` succeeds);
+    /// 4. invoke the method.
+    #[cold]
+    #[inline(never)]
+    pub(super) fn exec_fused_super_call_slow(
+        &mut self,
+        desc: crate::bytecode::CallSuperMethodDesc,
+        super_name_idx: u16,
+        regs: &mut RegSlice,
+        num_locals: crate::bytecode::Reg,
+        code: &crate::bytecode::FnCode,
+        call_site_pc: usize,
+    ) -> Result<Value> {
+        let callee = self.load_global_cached(code, super_name_idx)?;
+        if let Some((function_val, receiver)) =
+            self.try_load_super_method(&callee, desc.name_idx, code, call_site_pc)
+            && let Some(pyrust_core::Opaque::UserFunction(function)) = function_val.as_opaque()
+            && !matches!(function.kind, pyrust_core::UserFunctionKind::Builtin(_))
+        {
+            let function = Rc::clone(function);
+            return self.call_resolved_super_method_vals(
+                regs,
+                num_locals,
+                &function,
+                function_val,
+                receiver,
+                desc.args_base,
+                desc.nargs,
+                code,
+                call_site_pc,
+            );
+        }
+        let cur_line = code.line_at(call_site_pc);
+        if cur_line != 0 {
+            self.cold
+                .call_site_lines
+                .push((regs.non_null_ptr().as_ptr(), cur_line));
+        }
+        let proxy_res = {
+            let profile_disabled = self.vm_hooks_flags & VM_HOOK_PROFILE == 0;
+            match Self::probe_builtin_vectorcall(code, call_site_pc, &callee, &[]) {
+                BuiltinCallProbe::Vector(dispatch) if profile_disabled => dispatch(self, &[]),
+                _ => self.call_function_expanded(callee, &[]),
+            }
+        };
+        let proxy = match proxy_res {
+            Ok(v) => v,
+            Err(e) => {
+                if cur_line != 0 {
+                    self.cold.call_site_lines.pop();
+                }
+                return Err(e);
+            }
+        };
+        let method_name = match code.names.get(desc.name_idx as usize) {
+            Some(sym) => sym.as_str(),
+            None => {
+                if cur_line != 0 {
+                    self.cold.call_site_lines.pop();
+                }
+                return Err(PyError::runtime(format!(
+                    "bytecode error: name index {} out of range",
+                    desc.name_idx
+                )));
+            }
+        };
+        let bound_method = match self.get_attr(&proxy, method_name) {
+            Ok(v) => v,
+            Err(e) => {
+                if cur_line != 0 {
+                    self.cold.call_site_lines.pop();
+                }
+                return Err(e);
+            }
+        };
+        let args = match Self::read_call_method_args(regs, desc.args_base, desc.nargs, num_locals) {
+            Ok(v) => v,
+            Err(e) => {
+                if cur_line != 0 {
+                    self.cold.call_site_lines.pop();
+                }
+                return Err(e);
+            }
+        };
+        let mut buf = std::mem::take(&mut self.call_arg_buf);
+        buf.clear();
+        buf.extend(
+            args.into_iter()
+                .map(|value| ExpandedCallArg { name: None, value }),
+        );
+        let result = self.call_function_expanded(bound_method, &buf);
+        buf.clear();
+        self.call_arg_buf = buf;
+        if cur_line != 0 {
+            self.cold.call_site_lines.pop();
+        }
+        result
+    }
+
     /// Resolved form of `Insn::CallSuperMethod` for a callee the VM could not
     /// trampoline (a `try` around the call site, a `*args` method, a
     /// generator, an active hook, ...): `function(receiver, *args)` through the
@@ -297,8 +465,35 @@ impl Interpreter {
         code: &crate::bytecode::FnCode,
         call_site_pc: usize,
     ) -> Result<Value> {
-        let args = Self::read_call_method_args(regs, args_base, nargs, num_locals)?;
+        let unbound = regs[func as usize].clone();
         let receiver = regs[recv as usize].clone();
+        self.call_resolved_super_method_vals(
+            regs,
+            num_locals,
+            function,
+            unbound,
+            receiver,
+            args_base,
+            nargs,
+            code,
+            call_site_pc,
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn call_resolved_super_method_vals(
+        &mut self,
+        regs: &RegSlice,
+        num_locals: crate::bytecode::Reg,
+        function: &Rc<UserFunction>,
+        unbound: Value,
+        receiver: Value,
+        args_base: crate::bytecode::Reg,
+        nargs: u8,
+        code: &crate::bytecode::FnCode,
+        call_site_pc: usize,
+    ) -> Result<Value> {
+        let args = Self::read_call_method_args(regs, args_base, nargs, num_locals)?;
         // Publish the call-site line for the callee's frame introspection, as
         // the generic method call does.
         let cur_line = code.line_at(call_site_pc);
@@ -310,7 +505,6 @@ impl Interpreter {
         let result = if Self::is_varargs_positional_callee(function) {
             self.call_varargs_positional(function, Some(&receiver), &args)
         } else {
-            let unbound = regs[func as usize].clone();
             let mut buf = std::mem::take(&mut self.call_arg_buf);
             buf.clear();
             buf.extend(

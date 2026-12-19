@@ -1282,6 +1282,10 @@ impl Interpreter {
                 }
                 Insn::CallSuperMethod(desc_idx) => {
                     let desc = *code.descs[*desc_idx as usize].as_call_super_method();
+                    if desc.fused_super_name_idx.is_some() {
+                        tramp_finish!(self.vm_exec_fused_super_call(desc, &mut unwind_state!()));
+                        continue 'vm;
+                    }
                     if let Some(function) = Self::resolved_super_method(&regs, desc.func, desc.recv)
                     {
                         if vm_tramp_arity_may_fit(
@@ -1947,6 +1951,60 @@ impl Interpreter {
                 )?
         };
         self.try_direct_tagged_unary_builtin_call(expected_tag, builtin_name, arg)
+    }
+
+    /// Single-hop out-of-line dispatcher for fused `CallSuperMethod` (#4246).
+    ///
+    /// Keeps `run_bytecode_inner_impl` stack frame unchanged (+0 B) while
+    /// performing 1 `env.borrow()`, zero-clone `super` class pointer check,
+    /// direct `SuperMethodCacheEntry::tramp_func` upgrade, and direct
+    /// `vm_tramp_try_method_owned` entry in one flat call frame.
+    #[inline(never)]
+    fn vm_exec_fused_super_call(
+        &mut self,
+        desc: crate::bytecode::CallSuperMethodDesc,
+        st: &mut UnwindState,
+    ) -> Result<TrampEnter<()>> {
+        let super_name_idx = desc
+            .fused_super_name_idx
+            .expect("vm_exec_fused_super_call requires fused_super_name_idx");
+        let call_site_pc = *st.pc - 1;
+        let caller_code_ptr = *st.code_ptr;
+        // SAFETY: `caller_code_ptr` borrows the caller's live immutable
+        // `FnCode` (root `code` or active frame owner on `self.tramp_stack`).
+        let caller_code = unsafe { &*caller_code_ptr };
+        if let Some((function, receiver)) =
+            self.try_resolve_fused_super_tramp(super_name_idx, caller_code, call_site_pc)
+            && vm_tramp_arity_may_fit(function.trampoline_arity.get(), (desc.nargs as usize) + 1)
+        {
+            match self.vm_tramp_try_method_owned(
+                desc.dst,
+                function,
+                receiver,
+                desc.args_base,
+                desc.nargs,
+                st,
+            )? {
+                TrampEnter::Entered => return Ok(TrampEnter::Entered),
+                TrampEnter::VmErr(e) => return Ok(TrampEnter::VmErr(e)),
+                TrampEnter::UnwindErr(e) => return Ok(TrampEnter::UnwindErr(e)),
+                TrampEnter::Fallback(()) => {}
+            }
+        }
+        match self.exec_fused_super_call_slow(
+            desc,
+            super_name_idx,
+            st.regs,
+            *st.num_locals,
+            caller_code,
+            call_site_pc,
+        ) {
+            Ok(result) => {
+                st.regs[desc.dst as usize] = result;
+                Ok(TrampEnter::Fallback(()))
+            }
+            Err(err) => Ok(TrampEnter::VmErr(err)),
+        }
     }
 
     /// Cold fallback for `CallGlobalUnary` (#4163), preserving exact CPython

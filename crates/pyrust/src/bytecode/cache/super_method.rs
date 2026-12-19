@@ -16,7 +16,9 @@
 use std::cell::RefCell;
 use std::rc::{Rc, Weak};
 
-use pyrust_core::{EnvRef, Environment, PyClass, WeakValueCache};
+use pyrust_core::{
+    EnvRef, Environment, PyClass, UserFunction, UserFunctionKind, ValueKind, WeakValueCache,
+};
 
 use crate::value::Value;
 
@@ -98,6 +100,14 @@ pub(crate) struct SuperMethodCacheEntry {
     /// Weak for the same reason as the method caches: the function can own
     /// the very code object that holds this cache.
     target: Option<WeakValueCache>,
+    /// Direct weak reference to the target `UserFunction` for zero-`Value`
+    /// trampoline entry on fused `CallSuperMethod` hits (#4246).
+    ///
+    /// Populated only for plain regular `UserFunction`s with `self_bind.is_none()`
+    /// (matching `ClassObjAttrCacheEntry::tramp_func`), eliminating the
+    /// `WeakValueCache -> Value -> Rc<UserFunction>` round-trip and extra
+    /// `OpaqueSlot` clone/drop pair on every hot `super().m(...)` call.
+    tramp_func: Option<Weak<UserFunction>>,
 }
 
 impl SuperMethodCacheEntry {
@@ -134,6 +144,14 @@ impl SuperMethodCacheEntry {
             None => SuperMethodProbe::NotPlainMethod,
         }
     }
+
+    #[inline]
+    fn probe_tramp_matched(&self, class_version: u64) -> Option<Rc<UserFunction>> {
+        if !pyrust_core::class_cache_stamp_matches(class_version, self.class_version, self.epoch) {
+            return None;
+        }
+        self.tramp_func.as_ref()?.upgrade()
+    }
 }
 
 /// Boxed payload for an active `LoadSuperMethod` cache site.
@@ -167,6 +185,24 @@ impl SuperMethodSiteData {
             }
         }
         SuperMethodProbe::Miss
+    }
+
+    #[inline]
+    fn probe_tramp_ptrs(
+        &self,
+        self_class_ptr: *const RefCell<PyClass>,
+        start_class_ptr: *const RefCell<PyClass>,
+        class_version: u64,
+    ) -> Option<Rc<UserFunction>> {
+        if self.first.is_for_ptrs(self_class_ptr, start_class_ptr) {
+            return self.first.probe_tramp_matched(class_version);
+        }
+        for entry in &self.extra {
+            if entry.is_for_ptrs(self_class_ptr, start_class_ptr) {
+                return entry.probe_tramp_matched(class_version);
+            }
+        }
+        None
     }
 }
 
@@ -230,6 +266,46 @@ impl SuperMethodSite {
         data.class_memo
             .as_ref()
             .is_some_and(|memo| memo.env.strong_count() > 0 && memo.class.strong_count() > 0)
+    }
+
+    /// Number of entries with a live `tramp_func` weak target, for tests (#4246).
+    #[cfg(test)]
+    pub(crate) fn live_tramp_func_count(&self) -> usize {
+        let Self::Entries(data) = self else {
+            return 0;
+        };
+        let is_live = |entry: &SuperMethodCacheEntry| {
+            entry.tramp_func.as_ref().and_then(Weak::upgrade).is_some()
+        };
+        usize::from(is_live(&data.first)) + data.extra.iter().filter(|e| is_live(e)).count()
+    }
+
+    /// Single-probe fast path for fused `CallSuperMethod` (#4246): verifies
+    /// `callee_class_ptr` (from zero-clone `GlobalCacheEntry::lookup_py_class_ptr`),
+    /// validates the cached `__class__` memo, checks the `(self_class_ptr,
+    /// class_version, epoch)` stamp, and directly upgrades `tramp_func` without
+    /// touching `WeakValueCache` or cloning an `OpaqueSlot`.
+    #[inline]
+    pub(crate) fn probe_with_cached_class_tramp(
+        &self,
+        callee_class_ptr: usize,
+        env: &EnvRef,
+        namespace_id: u64,
+        structure_version: u64,
+        self_class_ptr: *const RefCell<PyClass>,
+        class_version: u64,
+    ) -> Option<Rc<UserFunction>> {
+        let Self::Entries(data) = self else {
+            return None;
+        };
+        if data.super_class.as_ptr() as usize != callee_class_ptr {
+            return None;
+        }
+        let start_class_ptr =
+            data.class_memo
+                .as_ref()?
+                .matches(env, namespace_id, structure_version)?;
+        data.probe_tramp_ptrs(self_class_ptr, start_class_ptr, class_version)
     }
 
     /// Combined fast-path probe: verifies `callee_class` is the thread's
@@ -321,6 +397,18 @@ impl SuperMethodSite {
         let Some((class_version, epoch)) = pyrust_core::class_cache_stamp(class_version) else {
             return;
         };
+        let tramp_func = match target {
+            Some(value) => match value.kind() {
+                ValueKind::UserFunction(function)
+                    if matches!(function.kind, UserFunctionKind::Regular)
+                        && function.self_bind.is_none() =>
+                {
+                    Some(Rc::downgrade(function))
+                }
+                _ => None,
+            },
+            None => None,
+        };
         let target = match target {
             Some(value) => match WeakValueCache::new(value) {
                 Some(weak) => Some(weak),
@@ -339,6 +427,7 @@ impl SuperMethodSite {
             class_version,
             epoch,
             target,
+            tramp_func,
         };
         match self {
             Self::Empty => {

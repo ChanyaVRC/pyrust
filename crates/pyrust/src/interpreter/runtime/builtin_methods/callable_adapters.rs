@@ -360,7 +360,7 @@ impl Interpreter {
         match builtin_name {
             "len" => Self::try_direct_builtin_len(argument),
             "id" if !self.audit_hooks_active => Some(argument.object_id()),
-            "abs" | "bool" | "ord" | "chr" => {
+            "abs" | "bool" | "ord" | "chr" | "callable" => {
                 Self::try_direct_unary_builtin_call_ext(builtin_name, argument)
             }
             _ => None,
@@ -377,7 +377,41 @@ impl Interpreter {
             "bool" => Self::try_direct_builtin_bool(argument),
             "ord" => Self::try_direct_builtin_ord_inline(argument),
             "chr" => Self::try_direct_builtin_chr_inline(argument),
+            "callable" => Some(Self::try_direct_builtin_callable(argument)),
             _ => None,
+        }
+    }
+
+    /// Zero-dispatch fast path for canonical 1-argument `callable(x)` (#4246).
+    ///
+    /// All non-`Opaque` `Value`s (`int`, `bool`, `None`, `float`, `str`,
+    /// `list`, `tuple`, `NotImplemented`, `Ellipsis`) are guaranteed
+    /// non-callable and return `False` in one tag check; `Opaque` values
+    /// delegate to the out-of-line helper mirroring `builtins/services.rs`
+    /// bit-for-bit (including class-MRO-only `__call__` lookup on instances).
+    #[inline(always)]
+    pub(super) fn try_direct_builtin_callable(argument: &Value) -> Value {
+        let Some(opaque) = argument.as_opaque() else {
+            return Value::bool_(false);
+        };
+        Self::try_direct_builtin_callable_opaque(argument, opaque)
+    }
+
+    #[inline(never)]
+    fn try_direct_builtin_callable_opaque(argument: &Value, opaque: &pyrust_core::Opaque) -> Value {
+        match opaque {
+            pyrust_core::Opaque::UserFunction(_)
+            | pyrust_core::Opaque::BoundMethod { .. }
+            | pyrust_core::Opaque::ClassBoundMethod { .. }
+            | pyrust_core::Opaque::PyClass(_) => Value::bool_(true),
+            pyrust_core::Opaque::BuiltinObject { .. } => {
+                Value::bool_(is_builtin_callable_adapter(argument))
+            }
+            pyrust_core::Opaque::PyInstance(inst) => {
+                let class = Rc::clone(&inst.borrow().class);
+                Value::bool_(lookup_class_attr(&class, "__call__").is_some())
+            }
+            _ => Value::bool_(false),
         }
     }
 
@@ -525,6 +559,9 @@ impl Interpreter {
             }
             Insn::UNARY_BUILTIN_CHR if builtin_name == "chr" => {
                 Self::try_direct_builtin_chr_inline(argument)
+            }
+            Insn::UNARY_BUILTIN_CALLABLE if builtin_name == "callable" => {
+                Some(Self::try_direct_builtin_callable(argument))
             }
             _ => None,
         }
