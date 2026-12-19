@@ -426,20 +426,25 @@ pub fn try_push_end(
     else {
         return Err(value);
     };
-    if storage.maxlen == Some(0) {
-        storage.bump_version();
-        return Ok(Some(value));
-    }
-    let evicted = if let Some(limit) = storage.maxlen
-        && storage.items.len() >= limit
-    {
-        if left {
-            storage.items.pop_back()
-        } else {
-            storage.items.pop_front()
+    // Single `maxlen` check: unbounded deques (`None`) skip eviction checks
+    // cleanly without duplicating `VecDeque::push_{back,front}` codegen (#4243).
+    let evicted = match storage.maxlen {
+        None => None,
+        Some(0) => {
+            storage.bump_version();
+            return Ok(Some(value));
         }
-    } else {
-        None
+        Some(limit) => {
+            if storage.items.len() >= limit {
+                if left {
+                    storage.items.pop_back()
+                } else {
+                    storage.items.pop_front()
+                }
+            } else {
+                None
+            }
+        }
     };
     if left {
         storage.items.push_front(value);

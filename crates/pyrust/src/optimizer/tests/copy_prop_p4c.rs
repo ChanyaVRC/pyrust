@@ -549,3 +549,240 @@ type MyAlias[T] = list[T]
     let optimized = optimize(compile_fn(src));
     assert!(!optimized.insns.is_empty());
 }
+
+#[test]
+fn copy_prop_g6_substitutes_1arg_call_method_args_base_and_preserves_multi_arg() {
+    let mut descs = Vec::new();
+    // 1-arg CallMethod: both `obj` and `args_base` are single standalone reads.
+    let insns_1arg = vec![
+        Insn::Move(5, 1),
+        Insn::Move(6, 2),
+        Insn::CallMethod {
+            dst: 7,
+            obj: 5,
+            name_idx: 0,
+            args_base: 6,
+            nargs: 1,
+        },
+        Insn::Return(7),
+    ];
+    let out_1arg = pass_copy_prop(insns_1arg, &mut descs, 3, &mut BytecodeCtx::new());
+    assert_eq!(
+        out_1arg[2],
+        Insn::CallMethod {
+            dst: 7,
+            obj: 1,
+            name_idx: 0,
+            args_base: 2,
+            nargs: 1,
+        },
+        "1-arg CallMethod must copy-propagate both obj and args_base"
+    );
+
+    // 0-arg CallMethod: `args_base` is unused and must stay untouched.
+    let insns_0arg = vec![
+        Insn::Move(5, 1),
+        Insn::Move(6, 2),
+        Insn::CallMethod {
+            dst: 7,
+            obj: 5,
+            name_idx: 0,
+            args_base: 6,
+            nargs: 0,
+        },
+        Insn::Return(7),
+    ];
+    let out_0arg = pass_copy_prop(insns_0arg, &mut descs, 3, &mut BytecodeCtx::new());
+    assert_eq!(
+        out_0arg[2],
+        Insn::CallMethod {
+            dst: 7,
+            obj: 1,
+            name_idx: 0,
+            args_base: 6,
+            nargs: 0,
+        },
+        "0-arg CallMethod must leave args_base untouched"
+    );
+
+    // 3-arg CallMethod: contiguous window `args_base..args_base+3` must stay untouched.
+    let insns_3arg = vec![
+        Insn::Move(5, 1),
+        Insn::Move(6, 2),
+        Insn::CallMethod {
+            dst: 10,
+            obj: 5,
+            name_idx: 0,
+            args_base: 6,
+            nargs: 3,
+        },
+        Insn::Return(10),
+    ];
+    let out_3arg = pass_copy_prop(insns_3arg, &mut descs, 3, &mut BytecodeCtx::new());
+    assert_eq!(
+        out_3arg[2],
+        Insn::CallMethod {
+            dst: 10,
+            obj: 1,
+            name_idx: 0,
+            args_base: 6,
+            nargs: 3,
+        },
+        "multi-arg CallMethod must keep args_base untouched"
+    );
+}
+
+#[test]
+fn copy_prop_g6_1arg_call_method_aliasing_and_kill_barriers() {
+    let mut descs = Vec::new();
+    // Aliasing: `x = o.f(x)` (`dst == canonical args_base`) and `xs.append(xs)` (`obj == args_base`).
+    let insns_alias = vec![
+        Insn::Move(4, 1), // r4 -> r1 (`x`)
+        Insn::CallMethod {
+            dst: 1, // writes `x`, must kill r4 -> r1 AFTER substituting args_base=1
+            obj: 0,
+            name_idx: 0,
+            args_base: 4,
+            nargs: 1,
+        },
+        // After CallMethod overwrites r1, r4 must NOT substitute to r1.
+        Insn::CallMethod {
+            dst: 5,
+            obj: 0,
+            name_idx: 0,
+            args_base: 4,
+            nargs: 1,
+        },
+        Insn::Return(5),
+    ];
+    let out_alias = pass_copy_prop(insns_alias, &mut descs, 2, &mut BytecodeCtx::new());
+    assert_eq!(
+        out_alias[1],
+        Insn::CallMethod {
+            dst: 1,
+            obj: 0,
+            name_idx: 0,
+            args_base: 1,
+            nargs: 1,
+        }
+    );
+    assert_eq!(
+        out_alias[2],
+        Insn::CallMethod {
+            dst: 5,
+            obj: 0,
+            name_idx: 0,
+            args_base: 4,
+            nargs: 1,
+        },
+        "dst write in CallMethod must kill stale alias before subsequent 1-arg CallMethod"
+    );
+
+    // Self-receiver argument aliasing: `xs.append(xs)` (`obj == args_base`).
+    let insns_self = vec![
+        Insn::Move(3, 0),
+        Insn::CallMethod {
+            dst: 4,
+            obj: 0,
+            name_idx: 0,
+            args_base: 3,
+            nargs: 1,
+        },
+        Insn::Return(4),
+    ];
+    let out_self = pass_copy_prop(insns_self, &mut descs, 1, &mut BytecodeCtx::new());
+    assert_eq!(
+        out_self[1],
+        Insn::CallMethod {
+            dst: 4,
+            obj: 0,
+            name_idx: 0,
+            args_base: 0,
+            nargs: 1,
+        }
+    );
+
+    // Redefining the source kills the 1-arg copy before CallMethod.
+    let insns_redef = vec![
+        Insn::Move(5, 1),
+        Insn::LoadNone(1),
+        Insn::CallMethod {
+            dst: 6,
+            obj: 0,
+            name_idx: 0,
+            args_base: 5,
+            nargs: 1,
+        },
+        Insn::Return(6),
+    ];
+    let out_redef = pass_copy_prop(insns_redef, &mut descs, 2, &mut BytecodeCtx::new());
+    assert!(matches!(
+        out_redef[2],
+        Insn::CallMethod {
+            args_base: 5,
+            nargs: 1,
+            ..
+        }
+    ));
+}
+
+#[test]
+fn copy_prop_g6_eliminates_1arg_call_method_staging_moves_end_to_end() {
+    let src = r#"
+def meth_chain(o, n):
+    total = 0
+    for i in range(n):
+        total = o.step(total)
+        total = o.bump(i)
+    return total
+
+def self_alias(xs):
+    xs.append(xs)
+    return xs
+
+def multi_arg(o, a, b, c):
+    return o.three(a, b, c)
+"#;
+    let optimized = optimize(compile_fn(src));
+    let meth_chain = optimized
+        .fn_protos
+        .iter()
+        .find(|p| p.name.as_ref() == "meth_chain")
+        .expect("meth_chain proto");
+    let call_methods: Vec<_> = meth_chain
+        .code
+        .insns
+        .iter()
+        .enumerate()
+        .filter_map(|(pc, insn)| match *insn {
+            Insn::CallMethod {
+                args_base,
+                nargs: 1,
+                ..
+            } => Some((pc, args_base)),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(
+        call_methods.len(),
+        2,
+        "expected two 1-arg CallMethod sites in meth_chain, got {:?}",
+        meth_chain.code.insns
+    );
+    assert!(
+        !meth_chain
+            .code
+            .insns
+            .iter()
+            .any(|insn| matches!(insn, Insn::Move(..))),
+        "expected all redundant staging Moves in meth_chain to be eliminated; insns={:?}",
+        meth_chain.code.insns
+    );
+    for (pc, args_base) in call_methods {
+        assert!(
+            args_base < meth_chain.code.num_locals,
+            "expected 1-arg CallMethod at pc {pc} to read local directly without temp staging Move; insns={:?}",
+            meth_chain.code.insns
+        );
+    }
+}

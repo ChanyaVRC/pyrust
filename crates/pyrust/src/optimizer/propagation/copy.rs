@@ -7,8 +7,10 @@ use crate::bytecode::{
     NO_METACLASS, SetItemKwCallDesc, push_desc,
 };
 use crate::optimizer::control_flow::BytecodeCtx;
-use crate::optimizer::effects::{debug_assert_no_late_stage_insns, may_invalidate_named_locals};
-use crate::optimizer::register_analysis::{for_each_write, kwcall_name_subst};
+use crate::optimizer::effects::{
+    debug_assert_no_late_stage_insns, is_terminator, may_invalidate_named_locals,
+};
+use crate::optimizer::register_analysis::{for_each_read, for_each_write, kwcall_name_subst};
 
 /// Eliminate `Move(dst, src)` instructions by substituting `src` for all reads
 /// of `dst` within the same basic block.
@@ -70,10 +72,13 @@ pub(in crate::optimizer) fn pass_copy_prop_tracked(
     };
 
     let mut copies: HashMap<u32, u32> = HashMap::new();
+    let mut prev_move: Option<(usize, u32, u32)> = None;
+    let mut call_method_1arg_moves: Vec<(usize, u32)> = Vec::new();
 
     for (i, slot) in insns.iter_mut().enumerate() {
         if i == 0 || is_target[i] {
             copies.clear();
+            prev_move = None;
         }
 
         if copies.is_empty() {
@@ -81,6 +86,13 @@ pub(in crate::optimizer) fn pass_copy_prop_tracked(
                 && dst != src
             {
                 copies.insert(*dst, *src);
+                prev_move = if *dst >= num_locals {
+                    Some((i, *dst, *src))
+                } else {
+                    None
+                };
+            } else {
+                prev_move = None;
             }
             continue;
         }
@@ -290,9 +302,12 @@ pub(in crate::optimizer) fn pass_copy_prop_tracked(
                 callee: s(&copies, callee),
                 name_idx,
             },
-            // Method / super-method / splat calls: substitute only standalone
-            // pure-read operands; contiguous argument windows (`args_base..`,
+            // Method / super-method / splat calls: substitute standalone
+            // pure-read operands; multi-arg contiguous windows (`nargs >= 2`,
             // `func..=func+argc`) and destination registers stay untouched.
+            // A 1-arg `CallMethod` reads a single standalone register at
+            // `args_base`, so propagating it eliminates the redundant staging
+            // `Move` before every 1-arg `obj.m(x)` call (#4243).
             // Descriptor-backed opcodes use copy-on-write (`push_desc`) so any
             // shared `DescIdx` never mutates a sibling instruction.
             Insn::CallMethod {
@@ -301,13 +316,30 @@ pub(in crate::optimizer) fn pass_copy_prop_tracked(
                 name_idx,
                 args_base,
                 nargs,
-            } => Insn::CallMethod {
-                dst,
-                obj: s(&copies, obj),
-                name_idx,
-                args_base,
-                nargs,
-            },
+            } => {
+                let new_obj = s(&copies, obj);
+                let new_args_base = if nargs == 1 {
+                    let sub = s(&copies, args_base);
+                    if sub != args_base
+                        && let Some((move_pc, move_dst, move_src)) = prev_move
+                        && move_pc + 1 == i
+                        && move_dst == args_base
+                        && move_src == sub
+                    {
+                        call_method_1arg_moves.push((move_pc, move_dst));
+                    }
+                    sub
+                } else {
+                    args_base
+                };
+                Insn::CallMethod {
+                    dst,
+                    obj: new_obj,
+                    name_idx,
+                    args_base: new_args_base,
+                    nargs,
+                }
+            }
             Insn::CallMethodKw(desc_idx) => {
                 let old = *descs[desc_idx as usize].as_call_method_kw();
                 let updated = CallMethodKwDesc {
@@ -490,6 +522,123 @@ pub(in crate::optimizer) fn pass_copy_prop_tracked(
         }
 
         *slot = insn;
+        prev_move = match &*slot {
+            Insn::Move(dst, src) if dst != src && *dst >= num_locals => Some((i, *dst, *src)),
+            _ => None,
+        };
     }
+
+    if !call_method_1arg_moves.is_empty() {
+        elide_dead_1arg_call_method_moves(
+            &mut insns,
+            descs,
+            num_locals,
+            is_target,
+            &call_method_1arg_moves,
+        );
+    }
+
     (insns, changed.get())
+}
+
+/// Turn dead staging `Move(tmp, src)` instructions immediately preceding a
+/// copy-propagated 1-arg `CallMethod` into trivial `Move(tmp, tmp)` NOPs for
+/// `pass_trivial_nop` (#4243).
+///
+/// Why this is needed beyond `pass_dead_store_elim`: DSE keeps `Move(tmp, src)`
+/// whenever `src < num_locals` is not locally proven initialized (e.g. loop
+/// variables or module globals after a call) so it never suppresses
+/// `UnboundLocalError`, which would otherwise leave a zombie temp write (extra
+/// instruction + extra strong reference visible to `sys.getrefcount` / GC).
+/// Because `insns[move_pc + 1]` is guaranteed to be a non-jump-target 1-arg
+/// `CallMethod` reading `src` immediately next via `vm_read`, eliding the
+/// staging `Move` preserves `UnboundLocalError` identically whenever `tmp` is
+/// provably never read on any path.
+fn elide_dead_1arg_call_method_moves(
+    insns: &mut [Insn],
+    descs: &[InsnDesc],
+    num_locals: u32,
+    is_target: &[bool],
+    candidates: &[(usize, u32)],
+) {
+    let max_cand = candidates
+        .iter()
+        .map(|&(_, r)| r)
+        .max()
+        .expect("candidates non-empty");
+    let span = (max_cand - num_locals) as usize + 1;
+    let mut defined = vec![false; span];
+    let mut escaping = vec![false; span];
+
+    for (idx, insn) in insns.iter().enumerate() {
+        if idx == 0 || is_target[idx] {
+            defined.fill(false);
+        }
+        for_each_read(insn, descs, |r| {
+            if r >= num_locals && r <= max_cand {
+                let slot = (r - num_locals) as usize;
+                if !defined[slot] {
+                    escaping[slot] = true;
+                }
+            }
+        });
+        match insn {
+            Insn::DeleteLocal(r, _, _) if *r >= num_locals && *r <= max_cand => {
+                defined[(*r - num_locals) as usize] = false;
+            }
+            Insn::MatchClassPositional(_) => {}
+            _ => {
+                for_each_write(insn, descs, |w| {
+                    if w >= num_locals && w <= max_cand {
+                        defined[(w - num_locals) as usize] = true;
+                    }
+                });
+            }
+        }
+        if is_terminator(insn) || matches!(insn, Insn::Jump(_)) {
+            defined.fill(false);
+        }
+    }
+
+    let mut to_elide: Vec<(usize, u32)> = Vec::new();
+    for &(move_pc, tmp) in candidates {
+        let slot = (tmp - num_locals) as usize;
+        if escaping[slot] {
+            continue;
+        }
+        let mut read_before_kill = false;
+        for (j, insn) in insns.iter().enumerate().skip(move_pc + 1) {
+            if is_target[j] {
+                break;
+            }
+            let mut reads_tmp = false;
+            for_each_read(insn, descs, |r| {
+                if r == tmp {
+                    reads_tmp = true;
+                }
+            });
+            if reads_tmp {
+                read_before_kill = true;
+                break;
+            }
+            let mut kills_tmp = false;
+            if !matches!(insn, Insn::MatchClassPositional(_)) {
+                for_each_write(insn, descs, |w| {
+                    if w == tmp {
+                        kills_tmp = true;
+                    }
+                });
+            }
+            if kills_tmp || is_terminator(insn) || matches!(insn, Insn::Jump(_)) {
+                break;
+            }
+        }
+        if !read_before_kill {
+            to_elide.push((move_pc, tmp));
+        }
+    }
+
+    for (move_pc, tmp) in to_elide {
+        insns[move_pc] = Insn::Move(tmp, tmp);
+    }
 }

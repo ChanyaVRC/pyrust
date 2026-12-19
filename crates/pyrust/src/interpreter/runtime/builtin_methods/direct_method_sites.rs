@@ -1987,6 +1987,147 @@ impl Interpreter {
         }
     }
 
+    /// Out-of-line 0-arg secondary handler for `Len*` and exact-`str` bound
+    /// methods so `try_call_direct_bound_method_fast_0arg_state_verified` stays
+    /// compact and register-lean for `deque.pop`/`popleft` and `list.pop`
+    /// (#4243).
+    #[inline(never)]
+    fn try_call_direct_bound_method_fast_0arg_other(
+        handle: DirectBoundMethod,
+        receiver: &Value,
+    ) -> Result<Option<Value>> {
+        if matches!(
+            handle,
+            DirectBoundMethod::ListAppend
+                | DirectBoundMethod::DictGet
+                | DirectBoundMethod::SetAdd
+                | DirectBoundMethod::DequeAppend
+                | DirectBoundMethod::DequeAppendLeft
+                | DirectBoundMethod::StrJoin
+                | DirectBoundMethod::StrStartsWith
+                | DirectBoundMethod::StrEndsWith
+                | DirectBoundMethod::StrReplace
+                | DirectBoundMethod::StrFind
+                | DirectBoundMethod::ColdContainer(_)
+                | DirectBoundMethod::Native
+                | DirectBoundMethod::GenSend
+        ) {
+            return Ok(None);
+        }
+        Self::try_call_direct_bound_method_fast_op(handle, receiver, &[])
+    }
+
+    /// Lean 0-arg bound-method fast lane operating on a verified
+    /// `BoundMethodState` cell under a single `RefCell` borrow without
+    /// `&[Value]` slice staging or a full 25-arm jump table (#4243).
+    ///
+    /// # Safety
+    /// Caller must guarantee (via a verified weak `BoundMethodState` cache
+    /// identity or `is_bound_method_ops`) that `state` holds `BoundMethodState`.
+    #[inline(always)]
+    pub(crate) unsafe fn try_call_direct_bound_method_fast_0arg_state_verified(
+        handle: DirectBoundMethod,
+        state: &std::cell::RefCell<Box<dyn std::any::Any>>,
+    ) -> Result<Option<Value>> {
+        // SAFETY: Caller guarantees `state` holds `BoundMethodState`.
+        unsafe {
+            pyrust_builtins::bound_method::with_bound_state_unchecked(state, |bound| match handle {
+                DirectBoundMethod::DequePop => {
+                    Self::try_call_direct_deque_pop(&bound.receiver, false)
+                }
+                DirectBoundMethod::DequePopLeft => {
+                    Self::try_call_direct_deque_pop(&bound.receiver, true)
+                }
+                DirectBoundMethod::ListPop => {
+                    Ok(bound.receiver.list_with_mut(|items| items.pop()).flatten())
+                }
+                _ => Self::try_call_direct_bound_method_fast_0arg_other(handle, &bound.receiver),
+            })
+        }
+    }
+
+    /// Out-of-line 1-arg secondary handler for `dict.get`, `deque.appendleft`,
+    /// and exact-`str` bound methods so
+    /// `try_call_direct_bound_method_fast_1arg_state_verified` stays compact
+    /// and register-lean for `list.append`, `deque.append`, and `set.add`
+    /// (#4243).
+    #[inline(never)]
+    fn try_call_direct_bound_method_fast_1arg_other(
+        handle: DirectBoundMethod,
+        receiver: &Value,
+        arg: &Value,
+    ) -> Result<Option<Value>> {
+        match handle {
+            DirectBoundMethod::DequeAppendLeft => {
+                Ok(Self::try_call_direct_deque_push(receiver, arg, true))
+            }
+            DirectBoundMethod::DictGet => Ok(try_pure_dict_get(receiver, arg, None)),
+            DirectBoundMethod::StrStrip
+            | DirectBoundMethod::StrSplit
+            | DirectBoundMethod::StrRSplit
+            | DirectBoundMethod::StrJoin
+            | DirectBoundMethod::StrStartsWith
+            | DirectBoundMethod::StrEndsWith
+            | DirectBoundMethod::StrFind => {
+                Self::try_call_direct_bound_str_fast_op(handle, receiver, std::slice::from_ref(arg))
+            }
+            _ => Ok(None),
+        }
+    }
+
+    /// Lean 1-arg bound-method fast lane operating on a verified
+    /// `BoundMethodState` cell under a single `RefCell` borrow without
+    /// `&[Value]` slice staging or a full 25-arm jump table (#4243).
+    ///
+    /// # Safety
+    /// Caller must guarantee (via a verified weak `BoundMethodState` cache
+    /// identity or `is_bound_method_ops`) that `state` holds `BoundMethodState`,
+    /// and `!arg.is_unset()`.
+    #[inline(always)]
+    pub(crate) unsafe fn try_call_direct_bound_method_fast_1arg_state_verified(
+        handle: DirectBoundMethod,
+        state: &std::cell::RefCell<Box<dyn std::any::Any>>,
+        arg: &Value,
+    ) -> Result<Option<Value>> {
+        debug_assert!(!arg.is_unset());
+        // SAFETY: Caller guarantees `state` holds `BoundMethodState`.
+        unsafe {
+            pyrust_builtins::bound_method::with_bound_state_unchecked(state, |bound| match handle {
+                DirectBoundMethod::ListAppend => Ok(bound
+                    .receiver
+                    .list_with_mut(|items| items.push(arg.clone()))
+                    .map(|()| Value::none())),
+                DirectBoundMethod::DequeAppend => Ok(Self::try_call_direct_deque_push(
+                    &bound.receiver,
+                    arg,
+                    false,
+                )),
+                DirectBoundMethod::SetAdd => {
+                    // Check inline `int` and `str` fast lanes first before
+                    // falling back to full `as_int()` / generic `PyKey`
+                    // conversion. A set holding an Object key (`Decimal(1)`,
+                    // user `__eq__`) takes the general deduplicating path
+                    // (#3714).
+                    let key = if let Some(i) = arg.as_inline_int() {
+                        PyKey::Int(i)
+                    } else if arg.is_str() {
+                        PyKey::Str(arg.clone())
+                    } else {
+                        return Ok(None);
+                    };
+                    Ok(bound
+                        .receiver
+                        .set_add_unless_crossing(key)?
+                        .is_none()
+                        .then(Value::none))
+                }
+                _ => {
+                    Self::try_call_direct_bound_method_fast_1arg_other(handle, &bound.receiver, arg)
+                }
+            })
+        }
+    }
+
     /// Zero-`TypeId`, zero-receiver-clone invocation of a register-window
     /// [`DirectNativeMethodFastFn`] on a verified `BoundMethodState` cell
     /// (#4200).
