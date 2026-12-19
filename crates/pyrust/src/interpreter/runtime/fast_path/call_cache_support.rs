@@ -926,19 +926,41 @@ impl Interpreter {
         };
         match hit {
             BoundCacheHit::Direct(handle) => {
-                let args_base = (func_reg + 1) as usize;
-                let args_end = args_base + usize::from(argc);
                 // SAFETY: `entry.state_ptr == state_ptr` (live `Weak` installed
                 // after `DirectBoundMethod::resolve`) or `matches_bound_method_value`
                 // (`is_bound_method_ops(ops)`) proved `state_ref` holds
                 // `BoundMethodState`.
-                if let Some(result) = unsafe {
-                    Self::try_call_direct_bound_method_fast_state_verified(
-                        handle,
-                        state_ref,
-                        &(**regs)[args_base..args_end],
-                    )
-                }? {
+                let fast_res = match argc {
+                    1 => {
+                        let a0 = &regs[(func_reg + 1) as usize];
+                        if a0.is_unset() {
+                            None
+                        } else {
+                            unsafe {
+                                Self::try_call_direct_bound_method_fast_1arg_state_verified(
+                                    handle, state_ref, a0,
+                                )
+                            }?
+                        }
+                    }
+                    0 => unsafe {
+                        Self::try_call_direct_bound_method_fast_0arg_state_verified(
+                            handle, state_ref,
+                        )
+                    }?,
+                    _ => {
+                        let args_base = (func_reg + 1) as usize;
+                        let args_end = args_base + usize::from(argc);
+                        unsafe {
+                            Self::try_call_direct_bound_method_fast_state_verified(
+                                handle,
+                                state_ref,
+                                &(**regs)[args_base..args_end],
+                            )
+                        }?
+                    }
+                };
+                if let Some(result) = fast_res {
                     return Ok(BoundObjectCallOutcome::Done(result));
                 }
                 self.exec_bound_builtin_method_slow_from_regs(
@@ -1803,12 +1825,85 @@ impl Interpreter {
         }
     }
 
+    #[inline(never)]
+    fn bound_method_entry_matches_poly(
+        handle: crate::interpreter::DirectBoundMethod,
+        function: &Value,
+        native: Option<&crate::interpreter::DirectBoundNativeRoute>,
+    ) -> bool {
+        handle.matches_bound_method_value(function, native)
+    }
+
+    #[inline(never)]
+    unsafe fn try_exec_bound_direct_call_reg_2arg(
+        handle: crate::interpreter::DirectBoundMethod,
+        state_ref: &std::cell::RefCell<Box<dyn std::any::Any>>,
+        regs: &RegSlice,
+        arg0: crate::bytecode::Reg,
+        arg1: crate::bytecode::Reg,
+    ) -> Result<Option<Value>> {
+        let a0 = &regs[arg0 as usize];
+        let a1 = &regs[arg1 as usize];
+        if a0.is_unset() || a1.is_unset() {
+            return Ok(None);
+        }
+        if arg1 == arg0 + 1 {
+            // SAFETY: Caller guarantees `state_ref` holds `BoundMethodState`.
+            unsafe {
+                Self::try_call_direct_bound_method_fast_state_verified(
+                    handle,
+                    state_ref,
+                    &(**regs)[arg0 as usize..=arg1 as usize],
+                )
+            }
+        } else {
+            let pair = [a0.clone(), a1.clone()];
+            // SAFETY: Caller guarantees `state_ref` holds `BoundMethodState`.
+            unsafe {
+                Self::try_call_direct_bound_method_fast_state_verified(handle, state_ref, &pair)
+            }
+        }
+    }
+
+    #[cold]
+    #[inline(never)]
+    #[allow(clippy::too_many_arguments)]
+    fn exec_bound_direct_call_reg_slow(
+        &mut self,
+        regs: &RegSlice,
+        num_locals: crate::bytecode::Reg,
+        func_reg: crate::bytecode::Reg,
+        arg0: crate::bytecode::Reg,
+        arg1: crate::bytecode::Reg,
+        argc: u8,
+        handle: crate::interpreter::DirectBoundMethod,
+        code: &crate::bytecode::FnCode,
+        call_site_pc: usize,
+    ) -> Result<BoundObjectCallOutcome> {
+        let mut args = smallvec::SmallVec::<[Value; 4]>::new();
+        if argc >= 1 {
+            args.push(vm_read(regs, arg0, num_locals)?);
+        }
+        if argc >= 2 {
+            args.push(vm_read(regs, arg1, num_locals)?);
+        }
+        let result = self.exec_bound_builtin_method_slow(
+            regs,
+            &regs[func_reg as usize],
+            args,
+            handle,
+            code,
+            call_site_pc,
+        )?;
+        Ok(BoundObjectCallOutcome::Done(result))
+    }
+
     /// Single-borrow warm hit dispatcher for `ValueKind::BuiltinObject` bound
-    /// methods at `Insn::CallReg` sites (`argc <= 2`, #4221).
+    /// methods at `Insn::CallReg` sites (`argc <= 2`, #4221, #4243).
     ///
     /// Eliminates `Move` refcount traffic and intermediate slice allocations
     /// on `add(x)` (`set.add`), `ap(x)` (`list.append` / `deque.append`),
-    /// `sio.readline()`, `g.send(x)`, etc.
+    /// `pp()` (`deque.pop`), `sio.readline()`, `g.send(x)`, etc.
     #[inline(never)]
     #[allow(clippy::too_many_arguments)]
     pub(super) fn try_exec_bound_object_call_reg(
@@ -1842,7 +1937,8 @@ impl Interpreter {
             match cache.get(call_site_pc) {
                 Some(CallBuiltinCacheEntry::BoundMethod(entry))
                     if entry.state_ptr.as_ptr() == state_ptr
-                        || entry.handle.matches_bound_method_value(
+                        || Self::bound_method_entry_matches_poly(
+                            entry.handle,
                             &regs[func_reg as usize],
                             entry.native.as_deref(),
                         ) =>
@@ -1859,8 +1955,8 @@ impl Interpreter {
                         }
                         Some(route) => {
                             // SAFETY: `entry.state_ptr == state_ptr` or
-                            // `matches_bound_method_value` proved `state_ref`
-                            // holds `BoundMethodState`.
+                            // `bound_method_entry_matches_poly` proved
+                            // `state_ref` holds `BoundMethodState`.
                             match unsafe { route.validate_no_clone_from_verified_state(state_ref) }
                             {
                                 Some(Some((registration, fast_method, publishes_vm_line))) => {
@@ -1881,69 +1977,50 @@ impl Interpreter {
         match hit {
             BoundCacheHit::Direct(handle) => {
                 let fast_res = match argc {
-                    0 => unsafe {
-                        Self::try_call_direct_bound_method_fast_state_verified(
-                            handle,
-                            state_ref,
-                            &[],
-                        )
-                    }?,
                     1 => {
                         let a0 = &regs[arg0 as usize];
                         if a0.is_unset() {
                             None
                         } else {
+                            // SAFETY: Verified `BoundMethodState` and initialized `a0`.
                             unsafe {
-                                Self::try_call_direct_bound_method_fast_state_verified(
-                                    handle,
-                                    state_ref,
-                                    std::slice::from_ref(a0),
+                                Self::try_call_direct_bound_method_fast_1arg_state_verified(
+                                    handle, state_ref, a0,
                                 )
                             }?
                         }
                     }
+                    0 => {
+                        // SAFETY: Verified `BoundMethodState`.
+                        unsafe {
+                            Self::try_call_direct_bound_method_fast_0arg_state_verified(
+                                handle, state_ref,
+                            )
+                        }?
+                    }
                     _ => {
-                        let a0 = &regs[arg0 as usize];
-                        let a1 = &regs[arg1 as usize];
-                        if a0.is_unset() || a1.is_unset() {
-                            None
-                        } else if arg1 == arg0 + 1 {
-                            unsafe {
-                                Self::try_call_direct_bound_method_fast_state_verified(
-                                    handle,
-                                    state_ref,
-                                    &(**regs)[arg0 as usize..=arg1 as usize],
-                                )
-                            }?
-                        } else {
-                            let pair = [a0.clone(), a1.clone()];
-                            unsafe {
-                                Self::try_call_direct_bound_method_fast_state_verified(
-                                    handle, state_ref, &pair,
-                                )
-                            }?
-                        }
+                        // SAFETY: Verified `BoundMethodState`.
+                        unsafe {
+                            Self::try_exec_bound_direct_call_reg_2arg(
+                                handle, state_ref, regs, arg0, arg1,
+                            )
+                        }?
                     }
                 };
                 if let Some(result) = fast_res {
                     return Ok(BoundObjectCallOutcome::Done(result));
                 }
-                let mut args = smallvec::SmallVec::<[Value; 4]>::new();
-                if argc >= 1 {
-                    args.push(vm_read(regs, arg0, num_locals)?);
-                }
-                if argc >= 2 {
-                    args.push(vm_read(regs, arg1, num_locals)?);
-                }
-                let result = self.exec_bound_builtin_method_slow(
+                self.exec_bound_direct_call_reg_slow(
                     regs,
-                    &regs[func_reg as usize],
-                    args,
+                    num_locals,
+                    func_reg,
+                    arg0,
+                    arg1,
+                    argc,
                     handle,
                     code,
                     call_site_pc,
-                )?;
-                Ok(BoundObjectCallOutcome::Done(result))
+                )
             }
             BoundCacheHit::Native {
                 registration,
