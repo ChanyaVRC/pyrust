@@ -372,6 +372,7 @@ impl Compiler {
             args_base: base + 2,
             nargs,
             name_idx,
+            fused_super_name_idx: None,
         }));
         self.emit(Insn::CallSuperMethod(desc_idx));
         self.set_lineno(saved_lineno);

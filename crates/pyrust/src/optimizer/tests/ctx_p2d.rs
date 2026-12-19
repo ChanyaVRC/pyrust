@@ -295,7 +295,7 @@ fn p2d_shared_fusion_common_escaping_temp_and_exc_compaction() {
     let out_bc = pass_builtin_call_fusion(
         builtin_insns,
         &mut b_locs,
-        &[],
+        &mut Vec::new(),
         &names,
         2,
         &mut b_exc,

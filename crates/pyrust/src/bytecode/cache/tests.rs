@@ -1186,7 +1186,13 @@ assert b.mixed() == 1
         let pc = code
             .insns
             .iter()
-            .position(|insn| matches!(insn, crate::bytecode::Insn::LoadSuperMethod { .. }))
+            .position(|insn| {
+                matches!(
+                    insn,
+                    crate::bytecode::Insn::LoadSuperMethod { .. }
+                        | crate::bytecode::Insn::CallSuperMethod(_)
+                )
+            })
             .expect("method body must contain a fused super call");
         code.super_method_cache.borrow().get(pc).cloned()
     };
@@ -1321,8 +1327,14 @@ assert ns["ec_res"] == 8
     let pc = code
         .insns
         .iter()
-        .position(|insn| matches!(insn, crate::bytecode::Insn::LoadSuperMethod { .. }))
-        .expect("Child.f must contain LoadSuperMethod");
+        .position(|insn| {
+            matches!(
+                insn,
+                crate::bytecode::Insn::LoadSuperMethod { .. }
+                    | crate::bytecode::Insn::CallSuperMethod(_)
+            )
+        })
+        .expect("Child.f must contain a fused super call");
     let site = code
         .super_method_cache
         .borrow()
@@ -1334,6 +1346,11 @@ assert ns["ec_res"] == 8
         site.has_live_class_memo(),
         "normal class method site must populate its live __class__ memo"
     );
+    assert_eq!(
+        site.live_tramp_func_count(),
+        1,
+        "Child.f plain super method must populate SuperMethodCacheEntry::tramp_func"
+    );
 
     let (_keepalive_d1, d1_code) = executed_method_code(&mut interp, "D1", "who");
     // SAFETY: `_keepalive_d1` keeps `D1.who`'s `FnCode` alive.
@@ -1341,8 +1358,14 @@ assert ns["ec_res"] == 8
     let d1_pc = d1_code
         .insns
         .iter()
-        .position(|insn| matches!(insn, crate::bytecode::Insn::LoadSuperMethod { .. }))
-        .expect("D1.who must contain LoadSuperMethod");
+        .position(|insn| {
+            matches!(
+                insn,
+                crate::bytecode::Insn::LoadSuperMethod { .. }
+                    | crate::bytecode::Insn::CallSuperMethod(_)
+            )
+        })
+        .expect("D1.who must contain a fused super call");
     let d1_site = d1_code
         .super_method_cache
         .borrow()
@@ -1354,6 +1377,107 @@ assert ns["ec_res"] == 8
         d1_site.has_live_class_memo(),
         "factory method site must refresh its live __class__ memo"
     );
+    assert_eq!(
+        d1_site.live_tramp_func_count(),
+        2,
+        "factory super methods must populate SuperMethodCacheEntry::tramp_func"
+    );
+}
+
+/// Issue #4246: fused `CallSuperMethod` caches `SuperMethodCacheEntry::tramp_func`,
+/// serves warm hits directly without `LoadSuperMethod`, invalidates cleanly on
+/// base-class method replacement and `__bases__` mutation, and keeps
+/// `size_of::<SuperMethodSite>() <= 16`.
+#[test]
+fn super_method_tramp_func_hit_and_invalidation_4246() {
+    use crate::bytecode::SuperMethodSite;
+
+    assert!(
+        std::mem::size_of::<SuperMethodSite>() <= 16,
+        "SuperMethodSite must stay <= 16 bytes (got {} B)",
+        std::mem::size_of::<SuperMethodSite>()
+    );
+
+    let mut interp = crate::interpreter::Interpreter::default();
+    interp
+        .exec_source(
+            r#"
+class GrandBase:
+    def f(self, x):
+        return x + 200
+
+class Base1(GrandBase):
+    def f(self, x):
+        return x + 10
+
+class Derived(Base1):
+    def f(self, x):
+        return super().f(x) + 1
+
+d = Derived()
+for _ in range(5):
+    assert d.f(3) == 14
+"#,
+            None,
+            None,
+        )
+        .expect("initial super tramp_func warmup must pass");
+
+    let (_keepalive, code) = executed_method_code(&mut interp, "Derived", "f");
+    // SAFETY: `_keepalive` keeps `Derived.f`'s `FnCode` alive.
+    let code = unsafe { &*code };
+    assert!(
+        !code
+            .insns
+            .iter()
+            .any(|insn| matches!(insn, crate::bytecode::Insn::LoadSuperMethod { .. })),
+        "Derived.f must fuse LoadGlobal+LoadSuperMethod+Move+CallSuperMethod into 1 insn"
+    );
+    let pc = code
+        .insns
+        .iter()
+        .position(|insn| matches!(insn, crate::bytecode::Insn::CallSuperMethod(_)))
+        .expect("Derived.f must contain fused CallSuperMethod");
+    let crate::bytecode::Insn::CallSuperMethod(desc_idx) = code.insns[pc] else {
+        unreachable!()
+    };
+    let desc = code.descs[desc_idx as usize].as_call_super_method();
+    assert!(desc.fused_super_name_idx.is_some());
+    let site_before = code
+        .super_method_cache
+        .borrow()
+        .get(pc)
+        .cloned()
+        .expect("Derived.f super site must be populated");
+    assert_eq!(site_before.cached_pairs(), Some((1, 0)));
+    assert_eq!(site_before.live_tramp_func_count(), 1);
+
+    // Mutate Base1.f and then delete Base1.f (falling through to GrandBase.f):
+    // class_epoch invalidates and refreshes tramp_func in place without adding extra ways.
+    interp
+        .exec_source(
+            r#"
+Base1.f = lambda self, x: x + 100
+for _ in range(4):
+    assert d.f(3) == 104
+
+del Base1.f
+for _ in range(4):
+    assert d.f(3) == 204
+"#,
+            None,
+            None,
+        )
+        .expect("super tramp_func invalidation script must pass");
+
+    let site_after = code
+        .super_method_cache
+        .borrow()
+        .get(pc)
+        .cloned()
+        .expect("Derived.f super site must stay populated after invalidation");
+    assert_eq!(site_after.cached_pairs(), Some((1, 0)));
+    assert_eq!(site_after.live_tramp_func_count(), 1);
 }
 
 /// Attribute-cache entry kind at the single `GetAttr` / `SetAttr` site of the

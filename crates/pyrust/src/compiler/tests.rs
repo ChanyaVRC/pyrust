@@ -1306,9 +1306,10 @@ class B(A):
         ("optimizer", crate::optimizer::optimize(raw.clone())),
     ] {
         let (loads, calls, plain_calls, method_calls) = super_call_shape(&code);
+        let expected_loads = if stage == "optimizer" { 0 } else { 3 };
         assert_eq!(
             (loads, calls),
-            (3, 3),
+            (expected_loads, 3),
             "{stage}: all three sites stay fused"
         );
         assert_eq!((plain_calls, method_calls), (0, 0), "{stage}");
@@ -1334,18 +1335,27 @@ class B(A):
                 }
                 Insn::CallSuperMethod(idx) => {
                     let call = method.descs[*idx as usize].as_call_super_method();
-                    let at = pending
-                        .iter()
-                        .position(|pair| *pair == (call.func, call.recv, call.name_idx))
-                        .unwrap_or_else(|| {
-                            panic!("{stage}: CallSuperMethod must consume a loaded pair: {call:?}")
+                    if stage == "optimizer" {
+                        let super_idx = call.fused_super_name_idx.unwrap_or_else(|| {
+                            panic!("{stage}: CallSuperMethod must be single-insn fused: {call:?}")
                         });
-                    pending.remove(at);
-                    assert!(
-                        (call.args_base..call.args_base + Reg::from(call.nargs))
-                            .all(|arg| arg != call.func && arg != call.recv),
-                        "{stage}: the argument window must not overlap the pair"
-                    );
+                        assert_eq!(method.names[super_idx as usize].as_str(), "super");
+                    } else {
+                        let at = pending
+                            .iter()
+                            .position(|pair| *pair == (call.func, call.recv, call.name_idx))
+                            .unwrap_or_else(|| {
+                                panic!(
+                                    "{stage}: CallSuperMethod must consume a loaded pair: {call:?}"
+                                )
+                            });
+                        pending.remove(at);
+                        assert!(
+                            (call.args_base..call.args_base + Reg::from(call.nargs))
+                                .all(|arg| arg != call.func && arg != call.recv),
+                            "{stage}: the argument window must not overlap the pair"
+                        );
+                    }
                 }
                 _ => {}
             }

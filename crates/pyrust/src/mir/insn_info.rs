@@ -406,13 +406,16 @@ macro_rules! dispatch_insn_operands {
                     recv,
                     args_base,
                     nargs,
+                    fused_super_name_idx,
                     ..
                 })) = $desc
                 else {
                     unreachable!("CallSuperMethod missing descriptor");
                 };
-                $v.read_reg(func);
-                $v.read_reg(recv);
+                if fused_super_name_idx.is_none() {
+                    $v.read_reg(func);
+                    $v.read_reg(recv);
+                }
                 $v.read_window(args_base, *nargs as u32);
                 $v.write_reg(d);
             }

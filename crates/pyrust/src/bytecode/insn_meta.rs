@@ -345,8 +345,10 @@ pub(crate) fn for_each_read(insn: &Insn, descs: &[InsnDesc], mut f: impl FnMut(R
         }
         Insn::CallSuperMethod(desc_idx) => {
             let desc = descs[*desc_idx as usize].as_call_super_method();
-            f(desc.func);
-            f(desc.recv);
+            if desc.fused_super_name_idx.is_none() {
+                f(desc.func);
+                f(desc.recv);
+            }
             for r in desc.args_base..(desc.args_base + desc.nargs as u32) {
                 f(r);
             }
@@ -1302,7 +1304,12 @@ pub(crate) fn for_each_desc_name_idx(desc: &InsnDesc, mut f: impl FnMut(u16)) {
     match desc {
         InsnDesc::CallMethodExpanded(d) => f(d.name_idx),
         InsnDesc::CallMethodKw(d) => f(d.name_idx),
-        InsnDesc::CallSuperMethod(d) => f(d.name_idx),
+        InsnDesc::CallSuperMethod(d) => {
+            f(d.name_idx);
+            if let Some(super_name_idx) = d.fused_super_name_idx {
+                f(super_name_idx);
+            }
+        }
         InsnDesc::MakeClass(d) => f(d.name_idx),
         InsnDesc::ListExtendCall(d) => {
             if let KwCallName::Method { name_idx, .. } = d.name {
@@ -2516,6 +2523,7 @@ mod tests {
                 args_base: 6,
                 nargs: 2,
                 name_idx: 0,
+                fused_super_name_idx: None,
             }),
             InsnDesc::CallMethodExpanded(CallMethodExpandedDesc {
                 dst: 0,
@@ -2576,6 +2584,15 @@ mod tests {
                 delta_const_idx: u16::MAX,
                 delta_imm: 1,
             }),
+            InsnDesc::CallSuperMethod(CallSuperMethodDesc {
+                dst: 0,
+                func: 2,
+                recv: 3,
+                args_base: 6,
+                nargs: 2,
+                name_idx: 0,
+                fused_super_name_idx: Some(1),
+            }),
         ];
 
         let cases: Vec<(Insn, Vec<Reg>)> = vec![
@@ -2631,6 +2648,7 @@ mod tests {
             (Insn::MatchClassPositional(13), vec![2, 6]),
             (Insn::CallInlineBinOp(14, 2), vec![1, 4, 9]),
             (Insn::DictGetAddStore(15), vec![2, 4, 11]),
+            (Insn::CallSuperMethod(16), vec![6, 7]),
             (
                 Insn::Concat {
                     dst: 0,

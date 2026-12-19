@@ -82,6 +82,8 @@ enum CallShape {
     Global(u16, Value),
     /// Fused global `issubclass(Cls, Base)` call inside `IsSubclassGlobal`.
     GlobalGlobal(u16, u16, u16),
+    /// Fused `super().name(...)` call inside `CallSuperMethod` (#4246).
+    FusedSuper(u16, String),
 }
 
 /// The step state a single step reads, copied out of the activation.
@@ -962,6 +964,27 @@ impl Interpreter {
                     let _ = self.load_global_cached(code, base_idx).ok()?;
                     Some((callable, Some(arg0)))
                 }),
+            CallShape::FusedSuper(super_name_idx, method_name) => self
+                .load_global_cached(code, super_name_idx)
+                .ok()
+                .and_then(|callee| {
+                    let pyrust_core::Opaque::PyClass(callee_class) = callee.as_opaque()? else {
+                        return None;
+                    };
+                    if !crate::interpreter::BuiltinTypeClass::Super.is_singleton(callee_class) {
+                        return None;
+                    }
+                    let receiver = crate::interpreter::resolve_zero_arg_super_first_arg(self)?;
+                    let instance = receiver.as_py_instance_rc()?;
+                    let (start_class, _) =
+                        crate::interpreter::resolve_zero_arg_super_class_uncached(self)?;
+                    let function = crate::interpreter::super_plain_method(
+                        &start_class,
+                        instance,
+                        &method_name,
+                    )?;
+                    Some((function, Some(receiver)))
+                }),
         };
         self.monitor_leave_callback(previous);
         let Some((callable, arg0)) = target else {
@@ -1074,14 +1097,18 @@ impl Interpreter {
             }
             Insn::CallSuperMethod(idx) => {
                 let desc = code.descs[*idx as usize].as_call_super_method();
-                let func = reg(desc.func)?;
-                let recv = reg(desc.recv)?;
-                let first = first_of(desc.args_base, usize::from(desc.nargs));
-                if recv.as_py_instance_rc().is_some() {
-                    // Resolved `super().name(...)`: the function and `self`.
-                    CallShape::Direct(func, Some(recv))
+                if let Some(super_name_idx) = desc.fused_super_name_idx {
+                    CallShape::FusedSuper(super_name_idx, name(desc.name_idx)?)
                 } else {
-                    CallShape::Method(func, name(desc.name_idx)?, first)
+                    let func = reg(desc.func)?;
+                    let recv = reg(desc.recv)?;
+                    let first = first_of(desc.args_base, usize::from(desc.nargs));
+                    if recv.as_py_instance_rc().is_some() {
+                        // Resolved `super().name(...)`: the function and `self`.
+                        CallShape::Direct(func, Some(recv))
+                    } else {
+                        CallShape::Method(func, name(desc.name_idx)?, first)
+                    }
                 }
             }
             Insn::DictGetAddStore(idx) => {

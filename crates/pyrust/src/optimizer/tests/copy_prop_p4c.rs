@@ -125,6 +125,7 @@ fn copy_prop_p4c_substitutes_call_super_method_func_and_recv_only() {
             args_base: 7,
             nargs: 2,
             name_idx: 0,
+            fused_super_name_idx: None,
         }),
     );
     let insns = vec![
@@ -148,6 +149,7 @@ fn copy_prop_p4c_substitutes_call_super_method_func_and_recv_only() {
             args_base: 7,
             nargs: 2,
             name_idx: 0,
+            fused_super_name_idx: None,
         }
     );
 }
@@ -369,6 +371,7 @@ fn copy_prop_p4c_shared_descriptor_does_not_corrupt_sibling() {
             args_base: 7,
             nargs: 0,
             name_idx: 0,
+            fused_super_name_idx: None,
         }),
     );
 

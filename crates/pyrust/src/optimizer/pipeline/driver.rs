@@ -303,7 +303,7 @@ pub(in crate::optimizer) fn optimize_fn_code_with_ctx(
     stream.insns = pass_builtin_call_fusion(
         stream.insns,
         &mut stream.locs,
-        &descs,
+        &mut descs,
         &names,
         num_locals,
         &mut exc_table,
