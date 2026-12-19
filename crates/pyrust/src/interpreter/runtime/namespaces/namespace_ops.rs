@@ -90,6 +90,38 @@ impl Interpreter {
         raise_if_missing: bool,
     ) -> Result<()> {
         let frame_kind = self.vm_frame_views.last().map(|view| view.kind());
+        // Function frames own their fast-local registers directly (no class
+        // namespace dict or module binding-order bookkeeping): skip `code.names`
+        // lookup when the slot is already bound or when `!raise_if_missing`.
+        if frame_kind == Some(FrameKind::Function) {
+            let slot = &mut regs[register as usize];
+            if !slot.is_unset() {
+                let deleted = std::mem::replace(slot, Value::unset());
+                if self.vm_hooks_flags & crate::interpreter::execution::VM_HOOK_FINALIZER_ARMED != 0
+                {
+                    drop_deleted_binding(self, deleted);
+                } else {
+                    drop(deleted);
+                }
+                return Ok(());
+            }
+            if !raise_if_missing {
+                return Ok(());
+            }
+            let name = code.names.get(name_index as usize).ok_or_else(|| {
+                PyError::runtime(format!(
+                    "bytecode error: name index {name_index} out of range (pool size {})",
+                    code.names.len()
+                ))
+            })?;
+            return Err(PyError::name_error(
+                "UnboundLocalError",
+                format!(
+                    "cannot access local variable '{name}' where it is not associated with a value"
+                ),
+                None,
+            ));
+        }
         let is_module_scope = frame_kind == Some(FrameKind::Script);
         let name = code.names.get(name_index as usize).ok_or_else(|| {
             PyError::runtime(format!(

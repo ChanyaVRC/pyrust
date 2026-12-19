@@ -528,6 +528,15 @@ impl Interpreter {
                 frame.yield_dst = saved.yield_dst;
                 frame.suspended_pc = saved.suspended_pc;
                 frame.refresh_fast_resumable();
+                if frame.fast_resumable.get() == 1
+                    && !frame
+                        .code
+                        .insns
+                        .iter()
+                        .any(|insn| matches!(insn, crate::bytecode::Insn::YieldFrom { .. }))
+                {
+                    frame.fast_resumable.set(2);
+                }
                 Ok(GenRunExit::Yielded(value))
             }
             Ok(FrameOutcome::Returned(ret_val)) => {
@@ -692,6 +701,19 @@ impl Interpreter {
         }
     }
 
+    /// Cold combined restore/clear for `iter_next_cache` when a loop-bearing
+    /// driven generator yields, keeping `vm_gen_drive_yield` compact inside
+    /// `run_bytecode_inner_impl`.
+    #[cold]
+    #[inline(never)]
+    fn vm_gen_drive_restore_iter_cache(handle: u32, iter_next_cache: &mut IterCacheBuf) {
+        if handle != NO_PARKED_ITER_CACHE {
+            Self::vm_gen_drive_unpark_iter_cache(handle, iter_next_cache);
+        } else {
+            iter_next_cache.clear();
+        }
+    }
+
     /// Single-borrow generator-drive entry (#2253, #4133): verify eligibility
     /// and check out the generator's `GeneratorFrame` under one
     /// `try_borrow_mut()`, swap `iters` in place (only when `num_iters != 0`),
@@ -720,20 +742,35 @@ impl Interpreter {
         if self.vm_hooks_flags & VM_HOOK_FRAME_EVENTS != 0 || !st.exc_handlers.is_empty() {
             return Ok(GenDriveEnter::Fallback(state_rc));
         }
-        // Single `try_borrow_mut()` checkout: check precomputed 1-byte
+        // Single `try_borrow_mut()` checkout: prove `*b` is this cell's
+        // `Box<GeneratorFrame>` via its stable `frame_ptr()` (avoiding a
+        // `<dyn Any>::type_id()` vtable call), check precomputed 1-byte
         // `fast_resumable` flag (skipping 6 eligibility checks on hot
         // suspended resumes), claim a recursion-depth slot via cached
         // `call_depth_cell`, replace with ZST `GenDriving`, and convert
         // `Box<dyn Any>` directly without a second `TypeId` downcast (#4167).
-        let (depth_guard, mut gframe) = {
+        let (depth_guard, mut gframe, was_fast_resumable) = {
             let Ok(mut b) = state_rc.try_borrow_mut() else {
                 return Ok(GenDriveEnter::Fallback(state_rc));
             };
-            let Some(frame) = b.downcast_mut::<GeneratorFrame>() else {
+            let Some(expected_ptr) = state_rc.frame_ptr() else {
                 drop(b);
                 return Ok(GenDriveEnter::Fallback(state_rc));
             };
-            if frame.fast_resumable.get() == 0 {
+            let raw_data: *const () = (&**b as *const dyn std::any::Any).cast();
+            if !std::ptr::eq(raw_data, expected_ptr.as_ptr()) {
+                drop(b);
+                return Ok(GenDriveEnter::Fallback(state_rc));
+            }
+            debug_assert!(b.is::<GeneratorFrame>());
+            // SAFETY: `Value::generator_frame` records the heap address of the
+            // `Box<GeneratorFrame>` stored in `state`, and the only other value
+            // ever swapped into `state` is ZST `Box<GenDriving>` (whose data
+            // pointer is `NonNull::dangling()`, never equal to `expected_ptr`).
+            let frame: &mut GeneratorFrame =
+                unsafe { &mut *(&mut **b as *mut dyn std::any::Any as *mut GeneratorFrame) };
+            let fr = frame.fast_resumable.get();
+            if fr == 0 {
                 if frame.is_coroutine {
                     drop(b);
                     return Ok(GenDriveEnter::Fallback(state_rc));
@@ -763,6 +800,15 @@ impl Interpreter {
                     frame.code.insns.get(frame.pc),
                     Some(crate::bytecode::Insn::YieldFrom { .. })
                 ));
+                if fr == 2 {
+                    debug_assert!(
+                        !frame
+                            .code
+                            .insns
+                            .iter()
+                            .any(|insn| matches!(insn, crate::bytecode::Insn::YieldFrom { .. }))
+                    );
+                }
             }
             // SAFETY: `st.call_depth_cell` was obtained from `call_depth_cell()`
             // on the current OS thread at `run_bytecode_inner_impl` entry.
@@ -774,17 +820,24 @@ impl Interpreter {
             };
             let taken = std::mem::replace(&mut *b, Box::new(GenDriving) as Box<dyn std::any::Any>);
             drop(b);
-            // SAFETY: `b.downcast_mut::<GeneratorFrame>()` above just proved
-            // that `taken` is a `Box<GeneratorFrame>`, eliminating a second
-            // `<dyn Any>::type_id()` vtable call (#4167).
+            // SAFETY: `raw_data == expected_ptr` above proved `taken` is the
+            // cell's `Box<GeneratorFrame>`, eliminating `<dyn Any>::type_id()`.
             let gframe = unsafe { Box::from_raw(Box::into_raw(taken) as *mut GeneratorFrame) };
-            (depth_guard, gframe)
+            (depth_guard, gframe, fr != 0)
         };
-        // Deliver the sent value (`None` for `for`/`next()`, caller's argument
-        // for `g.send(v)`) to a suspended generator (skipped for fresh `pc == 0`).
-        if gframe.pc != 0 {
-            let yd = gframe.yield_dst as usize;
-            gframe.regs[yd] = sent.unwrap_or_else(Value::none);
+        // Deliver the sent value to a suspended generator (skipped for fresh
+        // `pc == 0`). `Insn::Yield` already populated `regs[yield_dst]` with
+        // `Value::none()` before suspending, so when `sent` is `None` (`for` /
+        // `next()`) on a fast-resumable frame (no materialized `gi_frame`), skip
+        // the redundant `Value::none()` overwrite.
+        if let Some(sent_val) = sent {
+            if was_fast_resumable || gframe.pc != 0 {
+                gframe.regs[gframe.yield_dst as usize] = sent_val;
+            }
+        } else if !was_fast_resumable && gframe.pc != 0 {
+            gframe.regs[gframe.yield_dst as usize] = Value::none();
+        } else if gframe.pc != 0 {
+            debug_assert!(gframe.regs[gframe.yield_dst as usize].is_none());
         }
         let gen_regs_ptr = unsafe { std::ptr::NonNull::new_unchecked(gframe.regs.as_mut_ptr()) };
         let gen_regs_len = gframe.regs.len();
@@ -924,12 +977,19 @@ impl Interpreter {
     /// glue; any other view is dropped as usual.
     #[inline(always)]
     fn vm_gen_drive_pop_frame_view(&mut self) {
-        if let Some(view) = self.vm_frame_views.pop() {
-            if view.gen_frame().is_some() {
-                std::mem::forget(view);
-            } else {
-                drop(view);
+        let len = self.vm_frame_views.len();
+        if len != 0 {
+            // SAFETY: `len - 1` is the initialized top frame view. A generator
+            // view owns nothing (raw register, cell, and frame pointers), so
+            // shrinking `len` skips copying the 48 B struct out only to forget it.
+            unsafe {
+                let top = &*self.vm_frame_views.as_ptr().add(len - 1);
+                if top.gen_frame().is_some() {
+                    self.vm_frame_views.set_len(len - 1);
+                    return;
+                }
             }
+            self.vm_frame_views.pop();
         }
     }
 
@@ -1472,6 +1532,73 @@ impl Interpreter {
             parked_catch_frames,
         );
         Ok(h)
+    }
+
+    /// Direct in-frame `KeyError` catch for an exception-table handler `h`
+    /// with no active trace/monitoring hooks and no escaped comprehension span:
+    /// materializes `KeyError(key)` directly (skipping `materialize_pyerror`'s
+    /// full dispatch and redundant `exc_table` lookup), re-arms the frame's
+    /// parked lazy-PC traceback placeholder in place via
+    /// `try_rearm_fresh_catch_traceback`, and installs handler state.
+    #[allow(clippy::too_many_arguments)]
+    #[inline]
+    fn handle_vm_key_error_inframe(
+        &mut self,
+        key: Value,
+        h: usize,
+        exc_table: &[u32],
+        exc_ctx_frame_base: usize,
+        exc_saved_active_frame_base: usize,
+        catch_loc: crate::interpreter::introspection::CatchLocation<'_>,
+    ) -> usize {
+        let raise_site_context = self.cold.raise_context_attached.take();
+        self.reraise_is_bare = false;
+        self.cold.reraised_with_traceback = None;
+        let class = crate::interpreter::lookup_key_error_class();
+        let exc_val = if crate::interpreter::is_builtin_exc_chain_unmodified(&class) {
+            let (exception, pending) =
+                crate::interpreter::instantiate_base_layout_exception_returning_pending(
+                    class,
+                    std::slice::from_ref(&key),
+                );
+            if pending {
+                self.arm_gc_hook();
+            }
+            exception
+        } else {
+            crate::interpreter::instantiate_exception_with_arg(class, key)
+        };
+        if !self.handled_exc_stack.is_empty() {
+            self.attach_catch_site_context(&exc_val, raise_site_context);
+        }
+        self.cold.catch_takes_captured_frames = true;
+        self.cold.catch_parked_frames = false;
+        let tb = match self.try_rearm_fresh_catch_traceback(catch_loc) {
+            Some(tb) => tb,
+            None => {
+                let tb = self.build_deferred_traceback_loc(catch_loc);
+                if std::mem::take(&mut self.cold.catch_takes_captured_frames) {
+                    pyrust_core::reset_captured_error_frames();
+                }
+                tb
+            }
+        };
+        if let Some(instance) = exc_val.as_py_instance_rc() {
+            let mut borrow = instance.borrow_mut();
+            if let Some(slot) = borrow.attrs.get_slot_mut("__traceback__") {
+                *slot = tb;
+            } else {
+                borrow.attrs.insert_slot("__traceback__", tb);
+            }
+        }
+        self.handle_vm_raised_inframe(
+            exc_val,
+            h,
+            exc_table,
+            exc_ctx_frame_base,
+            exc_saved_active_frame_base,
+        );
+        h
     }
 
     /// Install an already-prepared in-frame caught exception on the handler
