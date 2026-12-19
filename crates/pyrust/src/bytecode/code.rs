@@ -95,6 +95,7 @@ impl LinenoTable {
 
     /// Expand back into a dense per-instruction `Vec<u32>` of length `len`
     /// (used only during bytecode optimization / source-mapping remaps).
+    #[cfg(test)]
     pub(crate) fn to_dense(&self, len: usize) -> Vec<u32> {
         let mut out = vec![0u32; len];
         if self.0.is_empty() {
@@ -203,6 +204,7 @@ impl ColTable {
 
     /// Expand back into a dense per-instruction `Vec<CaretSpan>` of length
     /// `len` (used only during bytecode optimization / source-mapping remaps).
+    #[cfg(test)]
     pub(crate) fn to_dense(&self, len: usize) -> Vec<crate::ast::CaretSpan> {
         let mut out = vec![(0, 0, 0, 0); len];
         match self {

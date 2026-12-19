@@ -31,7 +31,9 @@ pub use sccp::mir_sccp;
 
 use smallvec::SmallVec;
 
-use super::ir::{BlockId, MirFn, infer_mir_types};
+use crate::bytecode::Insn;
+
+use super::ir::{BlockId, MirBlock, MirFn, MirOp, infer_mir_types};
 use super::verify::DominatorTree;
 
 /// Mutation summary returned by a MIR pass to drive fine-grained analysis
@@ -77,11 +79,29 @@ impl MirPipelineCtx {
 
     /// Create a context whose [`MirFn::val_types`] are already up to date
     /// (for example immediately after [`super::ssa::lower_fncode_to_mir`]).
+    #[cfg_attr(not(test), allow(dead_code))]
     pub fn with_valid_types() -> Self {
         Self {
             types_valid: true,
             ..Self::default()
         }
+    }
+
+    /// Create a context whose [`MirFn::val_types`] are already up to date and
+    /// pre-seeded with an optional valid [`DominatorTree`] from SSA lowering.
+    pub(crate) fn with_valid_types_and_dom(dom: Option<DominatorTree>) -> Self {
+        Self {
+            types_valid: true,
+            dom,
+            ..Self::default()
+        }
+    }
+
+    /// Take the cached [`DominatorTree`] if still valid after MIR passes so
+    /// bytecode lowering can reuse it without recomputing `DominatorTree::compute`.
+    #[inline]
+    pub(crate) fn take_dom(&mut self) -> Option<DominatorTree> {
+        self.dom.take()
     }
 
     /// Ensure [`MirFn::val_types`] is up to date, running [`infer_mir_types`]
@@ -253,16 +273,74 @@ pub fn run_mir_passes(func: &mut MirFn) {
     run_mir_passes_with_ctx(func, &mut ctx);
 }
 
+#[inline]
+fn is_single_straight_block(func: &MirFn) -> bool {
+    func.blocks.len() == 1
+        && func.blocks[0].params.is_empty()
+        && func.blocks[0].term.successors().is_empty()
+}
+
+/// True when `func` contains at least one instruction that `mir_const_fold`
+/// can rewrite (`BinOp`, `UnaryOp`, `BuildTuple`, or `CallMethod`).
+#[inline]
+fn has_const_foldable_op(func: &MirFn) -> bool {
+    func.blocks.iter().any(|block| {
+        block.instrs.iter().any(|inst| {
+            matches!(
+                inst.op,
+                MirOp::BinOp { .. }
+                    | MirOp::UnaryOp { .. }
+                    | MirOp::BuildTuple(_)
+                    | MirOp::SideEffectInsn {
+                        insn: Insn::CallMethod { .. },
+                        ..
+                    }
+            )
+        })
+    })
+}
+
+/// True when `block` contains at least one instruction that `mir_dce`'s
+/// `is_pure_removable_op` can ever delete.
+#[inline]
+fn has_dce_removable_op(block: &MirBlock) -> bool {
+    block.instrs.iter().any(|inst| {
+        inst.def.is_some()
+            && matches!(
+                inst.op,
+                MirOp::Const(_)
+                    | MirOp::Copy(_)
+                    | MirOp::BuildTuple(_)
+                    | MirOp::BuildList(_)
+                    | MirOp::BinOp {
+                        is_inplace: false,
+                        ..
+                    }
+                    | MirOp::UnaryOp { .. }
+            )
+    })
+}
+
 /// Run the full SSA MIR optimization pipeline on `func` with an explicit
 /// [`MirPipelineCtx`] that caches type validity and CFG analyses across passes.
 pub fn run_mir_passes_with_ctx(func: &mut MirFn, ctx: &mut MirPipelineCtx) {
-    // 1. SCCP
-    let sccp_change = sccp::run_sccp(func);
-    ctx.apply_change(sccp_change);
-    ctx.mark_cfg_pruned();
+    // 1. SCCP: on a single-block function with zero block parameters and zero
+    //    outgoing CFG edges (no branches, no back-edges, no unreachable blocks),
+    //    every SSA def precedes all its uses in linear order, so `ConstFold`
+    //    performs the exact same constant folding without building SCCP's
+    //    use-def vectors, lattice, or worklists.
+    let single_straight = if is_single_straight_block(func) {
+        ctx.mark_cfg_pruned();
+        true
+    } else {
+        let sccp_change = sccp::run_sccp(func);
+        ctx.apply_change(sccp_change);
+        ctx.mark_cfg_pruned();
+        is_single_straight_block(func)
+    };
 
     // 2. ConstFold #1
-    let cf1_changed = const_fold::run_const_fold_with_ctx(func, ctx);
+    let cf1_changed = has_const_foldable_op(func) && const_fold::run_const_fold_with_ctx(func, ctx);
     if cf1_changed {
         ctx.invalidate_values();
     }
@@ -281,6 +359,7 @@ pub fn run_mir_passes_with_ctx(func: &mut MirFn, ctx: &mut MirPipelineCtx) {
 
     // 5. ConstFold #2 (only if an intervening pass or ConstFold #1 mutated IR)
     if (cf1_changed || cp1_changed || reassoc_changed)
+        && has_const_foldable_op(func)
         && const_fold::run_const_fold_with_ctx(func, ctx)
     {
         ctx.invalidate_values();
@@ -316,15 +395,26 @@ pub fn run_mir_passes_with_ctx(func: &mut MirFn, ctx: &mut MirPipelineCtx) {
         }
     }
 
-    // 10. ConstBranchElim
-    let branch_elim_changed = branch_elim::run_const_branch_elim(func, ctx);
-    if branch_elim_changed {
-        ctx.invalidate_cfg();
-        ctx.mark_cfg_pruned();
-    }
+    // 10. ConstBranchElim (provable no-op on a single-block straight-line CFG)
+    let branch_elim_changed = if single_straight {
+        false
+    } else {
+        let changed = branch_elim::run_const_branch_elim(func, ctx);
+        if changed {
+            ctx.invalidate_cfg();
+            ctx.mark_cfg_pruned();
+        }
+        changed
+    };
 
     // 11. DCE #1 (maintains val_types validity for surviving values)
-    let (dce1_cfg_changed, dce1_converged) = dce::run_dce(func, ctx);
+    let (dce1_cfg_changed, dce1_converged) =
+        if single_straight && ctx.is_cfg_pruned() && !has_dce_removable_op(&func.blocks[0]) {
+            ctx.ensure_types(func);
+            (false, true)
+        } else {
+            dce::run_dce(func, ctx)
+        };
 
     // 12. CopyProp #4 (only if CFG edges were removed or prior CopyProp hit cap)
     let cp4_changed = if branch_elim_changed || dce1_cfg_changed || !cp_converged {

@@ -33,6 +33,7 @@ pub use lower_ast::{
 };
 #[allow(unused_imports)]
 pub use lower_bytecode::lower_mir_to_fncode;
+pub(crate) use lower_bytecode::{MirLoweredStream, lower_mir_to_fncode_owned, lower_mir_to_stream};
 #[allow(unused_imports)]
 pub use passes::{
     MirPipelineCtx, mir_algebraic_simplify, mir_const_branch_elim, mir_const_fold, mir_copy_prop,
@@ -46,11 +47,13 @@ pub use ssa::lower_fncode_to_mir;
 pub use verify::verify_mir;
 
 use crate::bytecode::FnCode;
+use ssa::lower_fncode_to_mir_owned_with_dom;
 
-/// Run the full SSA MIR optimization pipeline on `code`:
-/// `FnCode -> SSA MirFn -> verify -> 8 SSA MIR passes -> verify -> FnCode`.
-pub fn optimize_fncode_via_mir(code: FnCode) -> FnCode {
-    let mut mir = lower_fncode_to_mir(&code);
+/// Run the owned SSA MIR optimization pipeline (`FnCode -> MirFn -> passes ->
+/// (MirFn, Option<DominatorTree>)`) with zero metadata clones and cached
+/// `DominatorTree` reuse.
+fn run_owned_mir_pipeline(code: FnCode) -> (MirFn, Option<verify::DominatorTree>) {
+    let (mut mir, dom) = lower_fncode_to_mir_owned_with_dom(code);
     #[cfg(debug_assertions)]
     verify_mir(&mir).unwrap_or_else(|err| {
         panic!(
@@ -59,7 +62,7 @@ pub fn optimize_fncode_via_mir(code: FnCode) -> FnCode {
             format_mir_fn(&mir)
         )
     });
-    let mut ctx = MirPipelineCtx::with_valid_types();
+    let mut ctx = MirPipelineCtx::with_valid_types_and_dom(dom);
     run_mir_passes_with_ctx(&mut mir, &mut ctx);
     #[cfg(debug_assertions)]
     verify_mir(&mir).unwrap_or_else(|err| {
@@ -69,5 +72,26 @@ pub fn optimize_fncode_via_mir(code: FnCode) -> FnCode {
             format_mir_fn(&mir)
         )
     });
-    lower_mir_to_fncode(&mir)
+    let dom = ctx.take_dom();
+    (mir, dom)
+}
+
+/// Run the full SSA MIR optimization pipeline on `code`:
+/// `FnCode -> SSA MirFn -> verify -> 8 SSA MIR passes -> verify -> FnCode`.
+#[cfg_attr(not(test), allow(dead_code))]
+pub fn optimize_fncode_via_mir(code: FnCode) -> FnCode {
+    let (mir, dom) = run_owned_mir_pipeline(code);
+    lower_mir_to_fncode_owned(mir, dom)
+}
+
+/// Owned zero-clone MIR-to-stream pipeline for the bytecode optimizer driver:
+/// `FnCode -> SSA MirFn -> verify -> 8 SSA MIR passes -> verify -> MirLoweredStream`.
+///
+/// Moves all metadata fields without double-cloning, hands dense normalized
+/// `linenos`/`cols` directly to `BytecodeStream` (skipping `LinenoTable` /
+/// `ColTable` round-trip compression), and defers `intern_const_pool` to the
+/// driver's final `FnCode` assembly after constant-pool compaction (#4239).
+pub(crate) fn optimize_fncode_via_mir_to_stream(code: FnCode) -> MirLoweredStream {
+    let (mir, dom) = run_owned_mir_pipeline(code);
+    lower_mir_to_stream(mir, dom)
 }
