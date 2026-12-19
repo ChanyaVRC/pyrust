@@ -138,25 +138,30 @@ impl Interpreter {
                     }
                 };
             }
+            macro_rules! tramp_finish_err {
+                ($err:expr, $mode:expr) => {{
+                    match self.vm_tramp_finish_error(
+                        $err,
+                        $mode,
+                        &frame_base_env,
+                        &mut unwind_state!(),
+                    ) {
+                        UnwindOutcome::Resume(__h) | UnwindOutcome::Continue(__h) => {
+                            pc = __h;
+                            continue 'vm;
+                        }
+                        UnwindOutcome::Escape(__err) => return Err(__err),
+                    }
+                }};
+            }
             macro_rules! tramp_finish {
                 ($res:expr) => {
                     match $res {
                         Ok(TrampEnter::Entered) => continue 'vm,
                         Ok(TrampEnter::Fallback(__v)) => __v,
-                        Ok(TrampEnter::UnwindErr(__err)) => {
-                            // A recursion limit hit entering a call made from
-                            // inside a `try:` is the caller's to catch (#3571).
-                            if vm_exc_table_covers(code, pc.wrapping_sub(1)) {
-                                vm_try!(Err::<(), _>(__err));
-                                unreachable!()
-                            }
-                            tramp_unwind_err!(__err)
-                        }
-                        Ok(TrampEnter::VmErr(__err)) => {
-                            vm_try!(Err::<(), _>(__err));
-                            unreachable!()
-                        }
-                        Err(__err) => tramp_unwind_err!(__err),
+                        Ok(TrampEnter::UnwindErr(__err)) => tramp_finish_err!(__err, 1),
+                        Ok(TrampEnter::VmErr(__err)) => tramp_finish_err!(__err, 2),
+                        Err(__err) => tramp_finish_err!(__err, 0),
                     }
                 };
             }
@@ -888,60 +893,73 @@ impl Interpreter {
                     arg1,
                     argc,
                 } => {
-                    if self.vm_hooks_flags & VM_HOOK_FRAME_EVENTS == 0
-                        && let Some(pyrust_core::Opaque::BuiltinObject { state, .. }) = regs
-                            [usize::from(*func)]
-                        .as_some()
-                        .and_then(Value::as_opaque)
-                    {
-                        let state_ptr = Rc::as_ptr(state);
-                        match vm_try!(self.try_exec_bound_object_call_reg(
-                            &regs,
-                            num_locals,
-                            u32::from(*func),
-                            u32::from(*arg0),
-                            u32::from(*arg1),
-                            *argc,
-                            state_ptr,
-                            code,
-                            pc - 1,
-                        )) {
-                            super::fast_path::BoundObjectCallOutcome::Done(value) => {
-                                regs[usize::from(*dst)] = value;
+                    let func_reg = u32::from(*func);
+                    if self.vm_hooks_flags & VM_HOOK_FRAME_EVENTS == 0 {
+                        match regs[usize::from(*func)]
+                            .as_some()
+                            .and_then(Value::as_opaque)
+                        {
+                            Some(pyrust_core::Opaque::UserFunction(f))
+                                if f.trampoline_arity.get()
+                                    < pyrust_core::UserFunction::TRAMPOLINE_PLAIN_LIMIT =>
+                            {
+                                let f = Rc::clone(f);
+                                let ops = u64::from(*dst)
+                                    | (u64::from(*arg0) << 16)
+                                    | (u64::from(*arg1) << 32)
+                                    | (u64::from(*argc) << 48);
+                                tramp_finish!(self.vm_tramp_try_call_reg_user_fn(
+                                    ops,
+                                    func_reg,
+                                    f,
+                                    &mut unwind_state!(),
+                                ));
                                 continue 'vm;
                             }
-                            super::fast_path::BoundObjectCallOutcome::GenSend => {
-                                let mut st = unwind_state!();
-                                if vm_try!(self.vm_try_enter_bound_send_drive(
-                                    u32::from(*dst),
+                            Some(pyrust_core::Opaque::BuiltinObject { state, .. }) => {
+                                let state_ptr = Rc::as_ptr(state);
+                                match vm_try!(self.try_exec_bound_object_call_reg(
+                                    &regs,
+                                    num_locals,
+                                    func_reg,
                                     u32::from(*arg0),
+                                    u32::from(*arg1),
+                                    *argc,
                                     state_ptr,
-                                    &mut st,
+                                    code,
+                                    pc - 1,
                                 )) {
-                                    continue 'vm;
+                                    super::fast_path::BoundObjectCallOutcome::Done(value) => {
+                                        regs[usize::from(*dst)] = value;
+                                        continue 'vm;
+                                    }
+                                    super::fast_path::BoundObjectCallOutcome::GenSend => {
+                                        let ops = u64::from(*dst)
+                                            | (u64::from(*arg0) << 16)
+                                            | (u64::from(*arg1) << 32)
+                                            | (u64::from(*argc) << 48)
+                                            | (1u64 << 56);
+                                        tramp_finish!(self.vm_exec_call_reg(
+                                            ops,
+                                            func_reg,
+                                            &mut type_call_cache,
+                                            &mut unwind_state!(),
+                                        ));
+                                        continue 'vm;
+                                    }
+                                    super::fast_path::BoundObjectCallOutcome::Miss => {}
                                 }
                             }
-                            super::fast_path::BoundObjectCallOutcome::Miss => {}
+                            _ => {}
                         }
-                        regs[usize::from(*dst)] = vm_try!(self.call_reg_cached_slow(
-                            &regs,
-                            num_locals,
-                            u32::from(*func),
-                            u32::from(*arg0),
-                            u32::from(*arg1),
-                            *argc,
-                            code,
-                            pc - 1,
-                        ));
-                        continue 'vm;
                     }
+                    let ops = u64::from(*dst)
+                        | (u64::from(*arg0) << 16)
+                        | (u64::from(*arg1) << 32)
+                        | (u64::from(*argc) << 48);
                     tramp_finish!(self.vm_exec_call_reg(
-                        code,
-                        u32::from(*dst),
-                        u32::from(*func),
-                        u32::from(*arg0),
-                        u32::from(*arg1),
-                        *argc,
+                        ops,
+                        func_reg,
                         &mut type_call_cache,
                         &mut unwind_state!(),
                     ));
@@ -2192,24 +2210,164 @@ impl Interpreter {
         self.vm_tramp_try_plain_class_init(func_reg, argc, &class, plan, st)
     }
 
+    /// Direct 1-hop trampoline entry for fused [`crate::bytecode::Insn::CallReg`]
+    /// targeting a plain `UserFunction` (`trampoline_arity < TRAMPOLINE_PLAIN_LIMIT`)
+    /// when `VM_HOOK_FRAME_EVENTS` is clear (#4241).
+    ///
+    /// `ops` packs `(dst: u16, arg0: u16, arg1: u16, argc: u8)` into a single
+    /// register-sized word so `run_bytecode_inner_impl` avoids spilling call-reg
+    /// operands onto the VM stack frame. On gate rejection (active exception
+    /// handlers, arity mismatch, `code_rebound`, or trampoline arena full),
+    /// delegates directly to [`Self::vm_exec_call_reg_slow`].
+    #[inline(never)]
+    fn vm_tramp_try_call_reg_user_fn(
+        &mut self,
+        ops: u64,
+        func_reg: u32,
+        func: Rc<pyrust_core::UserFunction>,
+        st: &mut UnwindState,
+    ) -> Result<TrampEnter<()>> {
+        debug_assert_eq!(self.vm_hooks_flags & VM_HOOK_FRAME_EVENTS, 0);
+        let dst = (ops & 0xFFFF) as u32;
+        let arg0 = ((ops >> 16) & 0xFFFF) as u32;
+        let arg1 = ((ops >> 32) & 0xFFFF) as u32;
+        let argc = ((ops >> 48) & 0xFF) as u8;
+        let Some((callee_code, base)) = vm_tramp_check_gate(
+            &func,
+            st.exc_handlers,
+            argc as usize,
+            0,
+            &mut self.tramp_arena,
+        ) else {
+            drop(func);
+            let caller_code_ptr = *st.code_ptr;
+            // SAFETY: `caller_code_ptr` borrows the caller's live immutable
+            // `FnCode` (root `code` or active frame owner on `self.tramp_stack`),
+            // which remains live across `vm_exec_call_reg_slow`.
+            let caller_code = unsafe { &*caller_code_ptr };
+            return self.vm_exec_call_reg_slow(caller_code, dst, func_reg, arg0, arg1, argc, st);
+        };
+        let num_regs = callee_code.num_regs as usize;
+        let callee_num_locals = callee_code.num_locals;
+        let callee_num_iters = callee_code.num_iters;
+        let callee_is_class_method = callee_code.is_class_method;
+        let callee_code_ptr: *const crate::bytecode::FnCode = callee_code;
+        let regs_slice: &[Value] = st.regs;
+        if argc >= 1 {
+            if regs_slice[arg0 as usize].is_unset() {
+                let Err(err) = vm_read(st.regs, arg0, *st.num_locals) else {
+                    unreachable!();
+                };
+                return Ok(TrampEnter::VmErr(err));
+            }
+            if argc >= 2 && regs_slice[arg1 as usize].is_unset() {
+                let Err(err) = vm_read(st.regs, arg1, *st.num_locals) else {
+                    unreachable!();
+                };
+                return Ok(TrampEnter::VmErr(err));
+            }
+        }
+        // SAFETY: `st.call_depth_cell` was obtained from `call_depth_cell()` on
+        // the current OS thread at `run_bytecode_inner_impl` entry.
+        let Some(depth_guard) =
+            (unsafe { CallDepthGuard::try_enter_with(st.call_depth_cell, max_call_depth(self)) })
+        else {
+            return Ok(TrampEnter::UnwindErr(self.recursion_limit_error()?));
+        };
+        let nparams = argc as usize;
+        let arity = func.trampoline_arity.get() as usize;
+        debug_assert_eq!(self.tramp_arena.len(), base);
+        // SAFETY: `vm_tramp_check_gate` verified `base + num_regs <= capacity`,
+        // `arity <= num_regs`, and `param_binds[0..arity] == Reg(0..arity)`;
+        // `arg0` (and `arg1` when `argc >= 2`) were bounds-checked above.
+        unsafe {
+            let dst_ptr = self.tramp_arena.as_mut_ptr().add(base);
+            if argc >= 1 {
+                dst_ptr.write(regs_slice.get_unchecked(arg0 as usize).clone());
+                if argc >= 2 {
+                    dst_ptr
+                        .add(1)
+                        .write(regs_slice.get_unchecked(arg1 as usize).clone());
+                }
+            }
+            if nparams < arity {
+                vm_tramp_write_omitted_defaults_uninit(dst_ptr, &func, nparams, arity);
+            }
+            for i in arity..num_regs {
+                dst_ptr.add(i).write(Value::unset());
+            }
+            self.tramp_arena.set_len(base + num_regs);
+        }
+        if let Some(slot) = func.self_bind {
+            self.tramp_arena[base + slot as usize] = Value::user_function(Rc::clone(&func));
+        }
+        self.vm_tramp_commit_frame(
+            dst,
+            base,
+            num_regs,
+            callee_code_ptr,
+            callee_num_locals,
+            callee_num_iters,
+            callee_is_class_method,
+            func,
+            depth_guard,
+            None,
+            st,
+        );
+        Ok(TrampEnter::Entered)
+    }
+
+    /// Cold error-unwinding path shared by all `tramp_finish!` sites in
+    /// `run_bytecode_inner_impl` (#4241).
+    ///
+    /// `mode`: `0` = `Err(e)` (`tramp_unwind_err!`), `1` = `Ok(UnwindErr(e))`
+    /// (checks static exc table, else `tramp_unwind_err!`), `2` = `Ok(VmErr(e))`
+    /// (`vm_try!`).
+    #[cold]
+    #[inline(never)]
+    fn vm_tramp_finish_error(
+        &mut self,
+        err: PyError,
+        mode: u8,
+        frame_base_env: &EnvRef,
+        st: &mut UnwindState,
+    ) -> UnwindOutcome {
+        let code_ptr = *st.code_ptr;
+        // SAFETY: `code_ptr` points to the active frame's live immutable
+        // `FnCode` (root `code` or active frame owner on `self.tramp_stack`).
+        let code = unsafe { &*code_ptr };
+        if mode == 2 || (mode == 1 && vm_exc_table_covers(code, st.pc.wrapping_sub(1))) {
+            self.vm_handle_or_unwind_error(err, code, frame_base_env, st)
+        } else {
+            let outcome = self.vm_unwind_error(err, st);
+            if matches!(outcome, UnwindOutcome::Resume(_)) {
+                self.vm_resume_frame_base_env(frame_base_env);
+            }
+            outcome
+        }
+    }
+
     /// Out-of-line dispatcher for fused [`crate::bytecode::Insn::CallReg`]
     /// (`argc <= 2`, #4221): executes local-bound calls directly from arbitrary
     /// `(func, arg0, arg1)` registers into `dst` with zero intermediate `Move`s,
     /// preserving exact left-to-right `UnboundLocalError` checks, aliasing
     /// (`dst == func | arg0 | arg1`), call-site caching, and hook parity.
     #[inline(never)]
-    #[allow(clippy::too_many_arguments)]
     fn vm_exec_call_reg(
         &mut self,
-        code: &crate::bytecode::FnCode,
-        dst: u32,
+        ops: u64,
         func_reg: u32,
-        arg0: u32,
-        arg1: u32,
-        argc: u8,
         type_call_cache: &mut *const (),
         st: &mut UnwindState,
     ) -> Result<TrampEnter<()>> {
+        let dst = (ops & 0xFFFF) as u32;
+        let arg0 = ((ops >> 16) & 0xFFFF) as u32;
+        let arg1 = ((ops >> 32) & 0xFFFF) as u32;
+        let argc = ((ops >> 48) & 0xFF) as u8;
+        let caller_code_ptr = *st.code_ptr;
+        // SAFETY: `caller_code_ptr` borrows the caller's live immutable `FnCode`
+        // (root `code` or active frame owner on `self.tramp_stack`).
+        let code = unsafe { &*caller_code_ptr };
         if st.regs[func_reg as usize].is_unset() {
             let Err(err) = vm_read(st.regs, func_reg, *st.num_locals) else {
                 unreachable!();
@@ -2221,6 +2379,7 @@ impl Interpreter {
             BoundMethod,
             Builtin(&'static str),
             PyClass(usize),
+            BuiltinObject(*const std::cell::RefCell<Box<dyn std::any::Any>>),
             Other,
         }
         let callee = match st.regs[func_reg as usize].kind() {
@@ -2229,6 +2388,11 @@ impl Interpreter {
             ValueKind::BuiltinFunction(name) => CallRegFastCallee::Builtin(name),
             ValueKind::PyClass(class) if self.vm_hooks_flags & VM_HOOK_PROFILE == 0 => {
                 CallRegFastCallee::PyClass(Rc::as_ptr(class) as usize)
+            }
+            ValueKind::BuiltinObject { state, .. }
+                if self.vm_hooks_flags & VM_HOOK_FRAME_EVENTS == 0 =>
+            {
+                CallRegFastCallee::BuiltinObject(Rc::as_ptr(state))
             }
             _ => CallRegFastCallee::Other,
         };
@@ -2262,12 +2426,10 @@ impl Interpreter {
             CallRegFastCallee::User(f) => {
                 let raw_arity = f.trampoline_arity.get();
                 if raw_arity < pyrust_core::UserFunction::TRAMPOLINE_PLAIN_LIMIT {
-                    match self.vm_exec_call_reg_user_fn(dst, arg0, arg1, argc, f, st)? {
-                        TrampEnter::Fallback(_) => {}
-                        TrampEnter::Entered => return Ok(TrampEnter::Entered),
-                        TrampEnter::VmErr(e) => return Ok(TrampEnter::VmErr(e)),
-                        TrampEnter::UnwindErr(e) => return Ok(TrampEnter::UnwindErr(e)),
-                    }
+                    // Plain `UserFunction` with `VM_HOOK_FRAME_EVENTS == 0`
+                    // already took the 1-hop `vm_tramp_try_call_reg_user_fn`
+                    // path in `Insn::CallReg`; reaching here means frame-event
+                    // hooks are active, so fall through to the slow path.
                 } else if raw_arity != pyrust_core::UserFunction::TRAMPOLINE_INELIGIBLE
                     && raw_arity
                         & (pyrust_core::UserFunction::TRAMPOLINE_VARARGS_FLAG
@@ -2377,6 +2539,15 @@ impl Interpreter {
                     Err(err) => return Ok(TrampEnter::VmErr(err)),
                 }
             }
+            CallRegFastCallee::BuiltinObject(state_ptr) => {
+                if (ops >> 56) != 0 {
+                    match self.vm_try_enter_bound_send_drive(dst, arg0, state_ptr, st) {
+                        Ok(true) => return Ok(TrampEnter::Entered),
+                        Ok(false) => {}
+                        Err(err) => return Ok(TrampEnter::VmErr(err)),
+                    }
+                }
+            }
             CallRegFastCallee::Other => {}
         }
         self.vm_exec_call_reg_slow(code, dst, func_reg, arg0, arg1, argc, st)
@@ -2465,91 +2636,6 @@ impl Interpreter {
             callee_num_iters,
             callee_is_class_method,
             f,
-            depth_guard,
-            None,
-            st,
-        );
-        Ok(TrampEnter::Entered)
-    }
-
-    #[inline(always)]
-    #[allow(clippy::too_many_arguments)]
-    fn vm_exec_call_reg_user_fn(
-        &mut self,
-        dst: u32,
-        arg0: u32,
-        arg1: u32,
-        argc: u8,
-        func: Rc<pyrust_core::UserFunction>,
-        st: &mut UnwindState,
-    ) -> Result<TrampEnter<Rc<pyrust_core::UserFunction>>> {
-        if self.vm_hooks_flags & VM_HOOK_FRAME_EVENTS != 0 {
-            return Ok(TrampEnter::Fallback(func));
-        }
-        let Some((callee_code, base)) = vm_tramp_check_gate(
-            &func,
-            st.exc_handlers,
-            argc as usize,
-            0,
-            &mut self.tramp_arena,
-        ) else {
-            return Ok(TrampEnter::Fallback(func));
-        };
-        let num_regs = callee_code.num_regs as usize;
-        let callee_num_locals = callee_code.num_locals;
-        let callee_num_iters = callee_code.num_iters;
-        let callee_is_class_method = callee_code.is_class_method;
-        let callee_code_ptr: *const crate::bytecode::FnCode = callee_code;
-        if argc >= 1 {
-            if st.regs[arg0 as usize].is_unset() {
-                let Err(err) = vm_read(st.regs, arg0, *st.num_locals) else {
-                    unreachable!();
-                };
-                return Ok(TrampEnter::VmErr(err));
-            }
-            if argc >= 2 && st.regs[arg1 as usize].is_unset() {
-                let Err(err) = vm_read(st.regs, arg1, *st.num_locals) else {
-                    unreachable!();
-                };
-                return Ok(TrampEnter::VmErr(err));
-            }
-        }
-        let Some(depth_guard) =
-            (unsafe { CallDepthGuard::try_enter_with(st.call_depth_cell, max_call_depth(self)) })
-        else {
-            return Ok(TrampEnter::UnwindErr(self.recursion_limit_error()?));
-        };
-        let nparams = argc as usize;
-        let arity = func.trampoline_arity.get() as usize;
-        debug_assert_eq!(self.tramp_arena.len(), base);
-        unsafe {
-            let dst_ptr = self.tramp_arena.as_mut_ptr().add(base);
-            if argc >= 1 {
-                dst_ptr.write(st.regs[arg0 as usize].clone());
-                if argc >= 2 {
-                    dst_ptr.add(1).write(st.regs[arg1 as usize].clone());
-                }
-            }
-            if nparams < arity {
-                vm_tramp_write_omitted_defaults_uninit(dst_ptr, &func, nparams, arity);
-            }
-            for i in arity..num_regs {
-                dst_ptr.add(i).write(Value::unset());
-            }
-            self.tramp_arena.set_len(base + num_regs);
-        }
-        if let Some(slot) = func.self_bind {
-            self.tramp_arena[base + slot as usize] = Value::user_function(Rc::clone(&func));
-        }
-        self.vm_tramp_commit_frame(
-            dst,
-            base,
-            num_regs,
-            callee_code_ptr,
-            callee_num_locals,
-            callee_num_iters,
-            callee_is_class_method,
-            func,
             depth_guard,
             None,
             st,

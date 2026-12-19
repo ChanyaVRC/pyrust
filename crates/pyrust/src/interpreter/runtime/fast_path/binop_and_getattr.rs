@@ -62,26 +62,38 @@ fn property_precompiled_fn_code(f: &pyrust_core::UserFunction) -> Option<&crate:
 
 /// Probe `fget`'s own `attr_cache[0]` for a validated `InstanceAttr` /
 /// `SlotAttr` / `PolyAttr` read against the already-borrowed receiver `inst`
-/// (#4228).
+/// (#4228, #4241).
 ///
-/// `inst_class_version` and `current_epoch` have already been validated against
-/// `class_epoch()` and `!= u64::MAX` by the outer `PropertyGet` stamp check, so
-/// exact equality against the inner cache entry's `(class_version, epoch)` is
-/// equivalent to a full `class_cache_stamp_matches` check without a second
-/// `inst.class.borrow()` or TLS epoch load.
-#[inline(always)]
+/// `entry`'s `(class_ptr, class_version, epoch)` have already been validated
+/// against `inst` and `class_epoch()` (`!= u64::MAX`) by `try_property_get_hit`,
+/// so exact equality against the inner cache entry's stamp is equivalent to a
+/// full `class_cache_stamp_matches` check without a second `inst.class.borrow()`
+/// or TLS epoch load.
+///
+/// Kept `#[inline(never)]` so the ~1.5–2 KB inner-cache probe stays out of
+/// `run_bytecode_inner_impl` (#4241), and returns `Value::unset()` on miss so
+/// all 4 arguments and the 8-byte return value stay in registers on x64.
+#[inline(never)]
 fn try_inline_property_self_attr(
     inst: &pyrust_core::PyInstance,
-    inst_class_ptr: *const std::cell::RefCell<pyrust_core::PyClass>,
-    inst_class_version: u64,
-    current_epoch: u64,
+    entry: &crate::bytecode::PropertyGetCacheEntry,
     fget: &pyrust_core::UserFunction,
     inner_name_idx: u16,
-) -> Option<Value> {
+) -> Value {
     use crate::bytecode::{AttrCacheEntry, PolyAttrStorage, SlotAttrStorage};
-    let fget_code = property_precompiled_fn_code(fget)?;
-    let inner_cache = fget_code.attr_cache.try_borrow().ok()?;
-    let value = match inner_cache.get(0)? {
+    let inst_class_ptr = entry.class_ptr.as_ptr();
+    let inst_class_version = entry.class_version;
+    let current_epoch = entry.epoch;
+    let Some(fget_code) = property_precompiled_fn_code(fget) else {
+        return Value::unset();
+    };
+    let Ok(inner_cache) = fget_code.attr_cache.try_borrow() else {
+        return Value::unset();
+    };
+    let Some(first_entry) = inner_cache.get(0) else {
+        return Value::unset();
+    };
+    match first_entry {
         AttrCacheEntry::InstanceAttr {
             class_ptr,
             class_version,
@@ -92,42 +104,181 @@ fn try_inline_property_self_attr(
                 || inst_class_version != *class_version
                 || current_epoch != *epoch
             {
-                return None;
+                return Value::unset();
             }
-            let name = fget_code.names.get(inner_name_idx as usize)?;
-            inst.attrs.get_hinted(name.as_str(), index_hint).cloned()?
+            let Some(name) = fget_code.names.get(inner_name_idx as usize) else {
+                return Value::unset();
+            };
+            inst.attrs
+                .get_hinted(name.as_str(), index_hint)
+                .cloned()
+                .unwrap_or_else(Value::unset)
         }
         AttrCacheEntry::SlotAttr(slot_entry) => {
             if inst_class_ptr != slot_entry.class_ptr.as_ptr()
                 || inst_class_version != slot_entry.class_version
                 || current_epoch != slot_entry.epoch
             {
-                return None;
+                return Value::unset();
             }
             match &slot_entry.storage {
-                SlotAttrStorage::Member(slot_id) => {
-                    inst.attrs.get_member_slot(*slot_id).cloned()?
+                SlotAttrStorage::Member(slot_id) => inst
+                    .attrs
+                    .get_member_slot(*slot_id)
+                    .cloned()
+                    .unwrap_or_else(Value::unset),
+                SlotAttrStorage::Native(slot) => {
+                    native_slot_cache_read(&inst.attrs, slot).unwrap_or_else(Value::unset)
                 }
-                SlotAttrStorage::Native(slot) => native_slot_cache_read(&inst.attrs, slot)?,
             }
         }
         AttrCacheEntry::PolyAttr(poly) => {
-            let shape = poly.shape_for(inst_class_ptr)?;
+            let Some(shape) = poly.shape_for(inst_class_ptr) else {
+                return Value::unset();
+            };
             if inst_class_version != shape.class_version || current_epoch != shape.epoch {
-                return None;
+                return Value::unset();
             }
             match &shape.storage {
                 PolyAttrStorage::Dict(index_hint) => {
-                    let name = fget_code.names.get(inner_name_idx as usize)?;
-                    inst.attrs.get_hinted(name.as_str(), index_hint).cloned()?
+                    let Some(name) = fget_code.names.get(inner_name_idx as usize) else {
+                        return Value::unset();
+                    };
+                    inst.attrs
+                        .get_hinted(name.as_str(), index_hint)
+                        .cloned()
+                        .unwrap_or_else(Value::unset)
                 }
-                PolyAttrStorage::Slot(slot_id) => inst.attrs.get_member_slot(*slot_id).cloned()?,
-                PolyAttrStorage::Native(slot) => native_slot_cache_read(&inst.attrs, slot)?,
+                PolyAttrStorage::Slot(slot_id) => inst
+                    .attrs
+                    .get_member_slot(*slot_id)
+                    .cloned()
+                    .unwrap_or_else(Value::unset),
+                PolyAttrStorage::Native(slot) => {
+                    native_slot_cache_read(&inst.attrs, slot).unwrap_or_else(Value::unset)
+                }
             }
         }
-        _ => return None,
+        _ => Value::unset(),
+    }
+}
+
+/// Cold helper for binding non-regular cached class-attribute functions
+/// (`ClassMethod`, `StaticMethod`, `Builtin`) out of `run_bytecode_inner_impl`
+/// (#4241). Returns `Value::unset()` on miss so the return value stays in `rax`
+/// without allocating an `Option<Value>` `sret` stack slot in the VM loop.
+#[cold]
+#[inline(never)]
+fn bind_class_attr_special_fn(
+    unbound_val: Value,
+    class_ptr: &std::rc::Weak<std::cell::RefCell<pyrust_core::PyClass>>,
+    inst_rc: &Rc<std::cell::RefCell<pyrust_core::PyInstance>>,
+) -> Value {
+    use pyrust_core::UserFunctionKind;
+    let Some(pyrust_core::Opaque::UserFunction(f)) =
+        unbound_val.as_some().and_then(Value::as_opaque)
+    else {
+        return unbound_val;
     };
-    (!value.is_unset()).then_some(value)
+    match f.kind {
+        UserFunctionKind::ClassMethod => {
+            let f = Rc::clone(f);
+            drop(unbound_val);
+            class_ptr.upgrade().map_or_else(Value::unset, |class_rc| {
+                Value::class_bound_method(f, class_rc)
+            })
+        }
+        UserFunctionKind::StaticMethod => {
+            let res = if let Some(inner) = f.wrapped_func.as_ref() {
+                Value::user_function(Rc::clone(inner))
+            } else {
+                Value::with_function_kind(Rc::clone(f), UserFunctionKind::Regular)
+            };
+            drop(unbound_val);
+            res
+        }
+        UserFunctionKind::Builtin(_) => {
+            bind_builtin_attribute(unbound_val, Rc::clone(inst_rc)).unwrap_or_else(Value::unset)
+        }
+        UserFunctionKind::Regular => unreachable!("Regular functions bind inline"),
+    }
+}
+
+/// Out-of-line probe for `AttrCacheEntry::NativePropertyGet` (#4015, #4241):
+/// validates the class stamp and checks that the property still holds the
+/// observed getter, keeping `PropertyState` downcast code out of
+/// `run_bytecode_inner_impl`.
+#[inline(never)]
+fn try_native_property_get_hit(
+    entry: &crate::bytecode::AttrCacheEntry,
+    obj_val: &Value,
+) -> Option<crate::builtin_registry::BuiltinDispatchFn> {
+    let crate::bytecode::AttrCacheEntry::NativePropertyGet(entry) = entry else {
+        return None;
+    };
+    let inst_rc = obj_val.as_py_instance_rc()?;
+    let hit = {
+        let inst = inst_rc.borrow();
+        Rc::as_ptr(&inst.class) == entry.class_ptr.as_ptr()
+            && pyrust_core::class_cache_stamp_matches(
+                inst.class.borrow().mutation_version.get(),
+                entry.class_version,
+                entry.epoch,
+            )
+    };
+    hit.then(|| entry.current_dispatch()).flatten()
+}
+
+/// Out-of-line probe for `AttrCacheEntry::TupleItem` (`namedtuple` field
+/// descriptor reads), keeping cold descriptor code and stack slots out of
+/// `run_bytecode_inner_impl` (#4241). Returns `Value::unset()` on miss.
+#[inline(never)]
+fn try_tuple_item_attr_hit(entry: &crate::bytecode::TupleItemCacheEntry, obj_val: &Value) -> Value {
+    let Some(inst_rc) = obj_val.as_py_instance_rc() else {
+        return Value::unset();
+    };
+    let inst = inst_rc.borrow();
+    if Rc::as_ptr(&inst.class) == entry.class_ptr.as_ptr()
+        && pyrust_core::class_cache_stamp_matches(
+            inst.class.borrow().mutation_version.get(),
+            entry.class_version,
+            entry.epoch,
+        )
+    {
+        inst.attrs
+            .builtin_data()
+            .and_then(Value::as_tuple)
+            .and_then(|items| items.get(entry.index))
+            .cloned()
+            .unwrap_or_else(Value::unset)
+    } else {
+        Value::unset()
+    }
+}
+
+/// Out-of-line probe for `AttrCacheEntry::NativeClassMethod`, keeping cold
+/// classmethod binding code and `Option<Value>` `sret` slots out of
+/// `run_bytecode_inner_impl` (#4241). Returns `Value::unset()` on miss.
+#[inline(never)]
+fn try_native_class_method_attr_hit(
+    entry: &crate::bytecode::NativeClassMethodCacheEntry,
+    obj_val: &Value,
+) -> Value {
+    let Some(pyrust_core::Opaque::PyClass(class)) = obj_val.as_some().and_then(Value::as_opaque)
+    else {
+        return Value::unset();
+    };
+    if Rc::as_ptr(class) == entry.class_ptr.as_ptr()
+        && pyrust_core::class_cache_stamp_matches(
+            class.borrow().mutation_version.get(),
+            entry.class_version,
+            entry.epoch,
+        )
+    {
+        bind_cached_native_class_method(&entry.plan, Rc::clone(class)).unwrap_or_else(Value::unset)
+    } else {
+        Value::unset()
+    }
 }
 
 /// Validate a cached plain `@property` read (#3382 / #3825 / #4228) against
@@ -150,8 +301,7 @@ fn try_property_get_hit(
     let obj_val = &regs[obj as usize];
     let inst_rc = obj_val.as_py_instance_rc()?;
     let inst = inst_rc.borrow();
-    let inst_class_ptr = Rc::as_ptr(&inst.class);
-    if inst_class_ptr != entry.class_ptr.as_ptr() {
+    if Rc::as_ptr(&inst.class) != entry.class_ptr.as_ptr() {
         return None;
     }
     let inst_class_version = inst.class.borrow().mutation_version.get();
@@ -167,14 +317,8 @@ fn try_property_get_hit(
     {
         match entry.inline_getter {
             InlinePropGetter::SelfAttr { inner_name_idx } => {
-                if let Some(val) = try_inline_property_self_attr(
-                    &inst,
-                    inst_class_ptr,
-                    inst_class_version,
-                    entry.epoch,
-                    &fget,
-                    inner_name_idx,
-                ) {
+                let val = try_inline_property_self_attr(&inst, entry, &fget, inner_name_idx);
+                if !val.is_unset() {
                     return Some(PropertyGetHit::Inline(val));
                 }
             }
@@ -768,6 +912,70 @@ impl Interpreter {
                         AttrFastResult::Miss
                     }
                 }
+                // Class attribute read on an instance (`inst.attr` where `attr`
+                // resolves on the class rather than the instance __dict__):
+                // kept ahead of colder descriptor arms (`TupleItem`,
+                // `NativeClassMethod`, `ModuleAttr`) and upgrades `entry.value`
+                // once so plain non-function class attrs resolve in a single
+                // `WeakValueCache` probe (#4241).
+                Some(AttrCacheEntry::ClassAttr(entry)) => {
+                    let obj_val = &regs[obj as usize];
+                    if let Some(inst_rc) = obj_val.as_py_instance_rc() {
+                        let hit = {
+                            let inst = inst_rc.borrow();
+                            // If name_idx is somehow out of range (bytecode
+                            // invariant violation), treat as a shadow present —
+                            // forces slow path.
+                            Rc::as_ptr(&inst.class) == entry.class_ptr.as_ptr()
+                                && (inst.attrs.is_empty()
+                                    || code
+                                        .names
+                                        .get(name_idx as usize)
+                                        .is_some_and(|n| !inst.attrs.contains_key(n.as_str())))
+                                && pyrust_core::class_cache_stamp_matches(
+                                    inst.class.borrow().mutation_version.get(),
+                                    entry.class_version,
+                                    entry.epoch,
+                                )
+                        };
+                        if hit {
+                            match entry.value.upgrade() {
+                                Some(unbound_val) => {
+                                    if let Some(pyrust_core::Opaque::UserFunction(f)) =
+                                        unbound_val.as_some().and_then(Value::as_opaque)
+                                    {
+                                        if matches!(f.kind, UserFunctionKind::Regular) {
+                                            let f = Rc::clone(f);
+                                            drop(unbound_val);
+                                            AttrFastResult::Hit(Value::bound_method_from_value(
+                                                f,
+                                                obj_val.clone(),
+                                            ))
+                                        } else {
+                                            let bound = bind_class_attr_special_fn(
+                                                unbound_val,
+                                                &entry.class_ptr,
+                                                inst_rc,
+                                            );
+                                            if bound.is_unset() {
+                                                AttrFastResult::Miss
+                                            } else {
+                                                AttrFastResult::Hit(bound)
+                                            }
+                                        }
+                                    } else {
+                                        AttrFastResult::Hit(unbound_val)
+                                    }
+                                }
+                                None => AttrFastResult::Miss,
+                            }
+                        } else {
+                            AttrFastResult::Miss
+                        }
+                    } else {
+                        AttrFastResult::Miss
+                    }
+                }
                 // Two-class instance-dict / slot read (#3674): select the
                 // receiver class's shape and apply exactly the `InstanceAttr`
                 // / `SlotAttr` read it mirrors, under the same guards.
@@ -813,153 +1021,35 @@ impl Interpreter {
                         None => AttrFastResult::Miss,
                     }
                 }
-                // Native `#[getter]` property read (#4015): the `PropertyGet`
-                // class guards plus the property still holding the `fget`
-                // observed at fill.  The slow path brackets the getter with
-                // `c_call` / `c_return` profile events, so while any frame-event
-                // hook (trace, profile, `sys.monitoring`) is armed it runs
-                // instead and the event stream stays exact.
-                Some(AttrCacheEntry::NativePropertyGet(entry)) => {
-                    match regs[obj as usize].as_py_instance_rc() {
-                        Some(inst_rc) if self.vm_hooks_flags & VM_HOOK_FRAME_EVENTS == 0 => {
-                            let hit = {
-                                let inst = inst_rc.borrow();
-                                Rc::as_ptr(&inst.class) == entry.class_ptr.as_ptr()
-                                    && pyrust_core::class_cache_stamp_matches(
-                                        inst.class.borrow().mutation_version.get(),
-                                        entry.class_version,
-                                        entry.epoch,
-                                    )
-                            };
-                            match hit.then(|| entry.current_dispatch()).flatten() {
-                                Some(dispatch) => AttrFastResult::NativeProperty(
-                                    dispatch,
-                                    regs[obj as usize].clone(),
-                                ),
-                                None => AttrFastResult::Miss,
-                            }
-                        }
-                        _ => AttrFastResult::Miss,
-                    }
-                }
-                // Tuple item descriptor read (`namedtuple` fields): a data
-                // descriptor whose `__get__` is `instance[index]` on the tuple
-                // storage.  A non-tuple receiver or an out-of-range index
-                // misses, and the slow path raises.
-                Some(AttrCacheEntry::TupleItem(entry)) => {
-                    if let Some(inst_rc) = regs[obj as usize].as_py_instance_rc() {
-                        let inst = inst_rc.borrow();
-                        let item = if Rc::as_ptr(&inst.class) == entry.class_ptr.as_ptr()
-                            && pyrust_core::class_cache_stamp_matches(
-                                inst.class.borrow().mutation_version.get(),
-                                entry.class_version,
-                                entry.epoch,
-                            ) {
-                            inst.attrs
-                                .builtin_data()
-                                .and_then(Value::as_tuple)
-                                .and_then(|items| items.get(entry.index))
-                                .cloned()
-                        } else {
-                            None
-                        };
-                        item.map_or(AttrFastResult::Miss, AttrFastResult::Hit)
+                // Native `#[getter]` property read (#4015): probe outlined so
+                // cold `PropertyState` downcast code stays out of
+                // `run_bytecode_inner_impl` (#4241).
+                Some(entry @ AttrCacheEntry::NativePropertyGet(_)) => {
+                    if self.vm_hooks_flags & VM_HOOK_FRAME_EVENTS == 0
+                        && let Some(dispatch) =
+                            try_native_property_get_hit(entry, &regs[obj as usize])
+                    {
+                        AttrFastResult::NativeProperty(dispatch, regs[obj as usize].clone())
                     } else {
                         AttrFastResult::Miss
+                    }
+                }
+                // Tuple item descriptor read (`namedtuple` fields): outlined so
+                // cold descriptor checks stay out of `run_bytecode_inner_impl`.
+                Some(AttrCacheEntry::TupleItem(entry)) => {
+                    let val = try_tuple_item_attr_hit(entry, &regs[obj as usize]);
+                    if val.is_unset() {
+                        AttrFastResult::Miss
+                    } else {
+                        AttrFastResult::Hit(val)
                     }
                 }
                 Some(AttrCacheEntry::NativeClassMethod(entry)) => {
-                    if let Some(pyrust_core::Opaque::PyClass(class)) =
-                        regs[obj as usize].as_some().and_then(Value::as_opaque)
-                        && Rc::as_ptr(class) == entry.class_ptr.as_ptr()
-                    {
-                        let stamp_ok = pyrust_core::class_cache_stamp_matches(
-                            class.borrow().mutation_version.get(),
-                            entry.class_version,
-                            entry.epoch,
-                        );
-                        if stamp_ok {
-                            bind_cached_native_class_method(&entry.plan, Rc::clone(class))
-                                .map_or(AttrFastResult::Miss, AttrFastResult::Hit)
-                        } else {
-                            AttrFastResult::Miss
-                        }
-                    } else {
+                    let val = try_native_class_method_attr_hit(entry, &regs[obj as usize]);
+                    if val.is_unset() {
                         AttrFastResult::Miss
-                    }
-                }
-                Some(AttrCacheEntry::ClassAttr(entry)) => {
-                    // Check: object is a PyInstance, same class, no instance
-                    // shadow, class not mutated, and the global class-mutation
-                    // epoch unchanged (catches base-class mutations that don't
-                    // bump the leaf class version).
-                    let obj_val = &regs[obj as usize];
-                    if let Some(inst_rc) = obj_val.as_py_instance_rc() {
-                        let inst = inst_rc.borrow();
-                        // If name_idx is somehow out of range (bytecode
-                        // invariant violation), treat as a shadow present —
-                        // forces slow path.
-                        let hit = Rc::as_ptr(&inst.class) == entry.class_ptr.as_ptr()
-                            && (inst.attrs.is_empty()
-                                || code
-                                    .names
-                                    .get(name_idx as usize)
-                                    .is_some_and(|n| !inst.attrs.contains_key(n.as_str())))
-                            && pyrust_core::class_cache_stamp_matches(
-                                inst.class.borrow().mutation_version.get(),
-                                entry.class_version,
-                                entry.epoch,
-                            );
-                        if hit {
-                            // Rebind the unbound class attr to this instance —
-                            // same logic as get_attr's regular path, but avoids
-                            // the MRO walk. Upgrade regular Python functions
-                            // directly to their Rc backing and reuse the live
-                            // `obj_val` receiver handle via
-                            // `Value::bound_method_from_value` (zero extra
-                            // `POOL_OPAQUE` allocation, zero unused `Rc::clone`).
-                            let unbound = &entry.value;
-                            let bound = match unbound.upgrade_user_function() {
-                                Some(f) => match f.kind {
-                                    UserFunctionKind::Regular => {
-                                        drop(inst);
-                                        Some(Value::bound_method_from_value(f, obj_val.clone()))
-                                    }
-                                    UserFunctionKind::ClassMethod => {
-                                        let class_rc = Rc::clone(&inst.class);
-                                        drop(inst);
-                                        Some(Value::class_bound_method(f, class_rc))
-                                    }
-                                    UserFunctionKind::StaticMethod => {
-                                        drop(inst);
-                                        Some(if let Some(inner) = f.wrapped_func.as_ref() {
-                                            Value::user_function(Rc::clone(inner))
-                                        } else {
-                                            Value::with_function_kind(
-                                                f,
-                                                pyrust_core::UserFunctionKind::Regular,
-                                            )
-                                        })
-                                    }
-                                    UserFunctionKind::Builtin(_) => {
-                                        let inst_rc_clone = Rc::clone(inst_rc);
-                                        drop(inst);
-                                        unbound
-                                            .upgrade()
-                                            .and_then(|u| bind_builtin_attribute(u, inst_rc_clone))
-                                    }
-                                },
-                                None => {
-                                    drop(inst);
-                                    unbound.upgrade()
-                                }
-                            };
-                            bound.map_or(AttrFastResult::Miss, AttrFastResult::Hit)
-                        } else {
-                            AttrFastResult::Miss
-                        }
                     } else {
-                        AttrFastResult::Miss
+                        AttrFastResult::Hit(val)
                     }
                 }
                 // Module attribute read (#4119): `mod.name` on a native or
