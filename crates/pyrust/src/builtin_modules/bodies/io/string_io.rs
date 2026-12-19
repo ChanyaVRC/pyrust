@@ -116,7 +116,44 @@ pub(super) fn register_fast_init() {
         DirectNativeMethod::install_fast_method("io.StringIO.readline", readline_fast);
         DirectNativeMethod::install_fast_method("io.StringIO.write", write_fast);
         DirectNativeMethod::install_fast_method("io.StringIO.getvalue", getvalue_fast);
+        DirectNativeMethod::install_fast_method("io.StringIO.seek", seek_fast);
+        DirectNativeMethod::install_fast_method("io.StringIO.tell", tell_fast);
     });
+}
+
+fn seek_fast(_interp: &mut Interpreter, this: &Value, args: &[Value]) -> Result<Option<Value>> {
+    let Some(inst) = this.as_py_instance_rc() else {
+        return Ok(None);
+    };
+    let new_pos = match args {
+        [pos] => {
+            let Some(offset) = pos.as_inline_int() else {
+                return Ok(None);
+            };
+            if offset < 0 {
+                return Ok(None);
+            }
+            string_buffer::seek_set_open_fast(inst, offset)
+        }
+        [pos, whence] => {
+            let (Some(offset), Some(w)) = (pos.as_inline_int(), whence.as_inline_int()) else {
+                return Ok(None);
+            };
+            string_buffer::seek_open_fast(inst, offset, w)
+        }
+        _ => return Ok(None),
+    };
+    Ok(new_pos.map(Value::int))
+}
+
+fn tell_fast(_interp: &mut Interpreter, this: &Value, args: &[Value]) -> Result<Option<Value>> {
+    if !args.is_empty() {
+        return Ok(None);
+    }
+    let Some(inst) = this.as_py_instance_rc() else {
+        return Ok(None);
+    };
+    Ok(string_buffer::tell_open_fast(inst).map(Value::int))
 }
 
 fn readline_fast(_interp: &mut Interpreter, this: &Value, args: &[Value]) -> Result<Option<Value>> {
@@ -289,7 +326,13 @@ pub(super) fn getvalue(args: &[ExpandedCallArg], fn_name: &str) -> Result<Value>
 }
 
 pub(super) fn seek(args: &[ExpandedCallArg], fn_name: &str) -> Result<Value> {
-    let inst = open_self(args, fn_name)?;
+    let inst = expect_self(args, fn_name)?;
+    if args.iter().skip(1).any(|arg| arg.name.is_some()) {
+        return Err(PyError::named(
+            "TypeError",
+            "StringIO.seek() takes no keyword arguments".to_string(),
+        ));
+    }
     let (offset, whence) = parse_seek_args(args, fn_name)?;
     Ok(Value::int(string_buffer::seek(
         &inst, offset, whence, fn_name,

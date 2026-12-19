@@ -787,6 +787,94 @@ pub(super) fn write(inst: &Rc<RefCell<PyInstance>>, text: &str) -> Result<usize>
     })?
 }
 
+/// Single-borrow open-state fast path for `io.StringIO.tell()`.
+/// Returns `None` for uninitialized or closed streams so the slow path runs.
+#[inline]
+pub(super) fn tell_open_fast(inst: &Rc<RefCell<PyInstance>>) -> Option<i64> {
+    let inst_borrow = inst.try_borrow().ok()?;
+    let state = inst_borrow.attrs.native_state_inline_ops()?;
+    if !is_ops(state.ops) {
+        return None;
+    }
+    // SAFETY: `is_ops(state.ops)` verifies private `STRINGIO_STATE_OPS`,
+    // which is only ever constructed with `StringIoState`.
+    let st = unsafe { state.cell_unchecked::<StringIoState>() }
+        .try_borrow()
+        .ok()?;
+    if st.closed {
+        return None;
+    }
+    Some(st.pos)
+}
+
+/// Single-borrow open-state fast path for `io.StringIO.seek(offset)` (`SEEK_SET`).
+/// Caller guarantees `offset >= 0`.
+#[inline]
+pub(super) fn seek_set_open_fast(inst: &Rc<RefCell<PyInstance>>, offset: i64) -> Option<i64> {
+    debug_assert!(offset >= 0);
+    let inst_borrow = inst.try_borrow().ok()?;
+    let state = inst_borrow.attrs.native_state_inline_ops()?;
+    if !is_ops(state.ops) {
+        return None;
+    }
+    // SAFETY: `is_ops(state.ops)` verifies private `STRINGIO_STATE_OPS`,
+    // which is only ever constructed with `StringIoState`.
+    let mut st = unsafe { state.cell_unchecked::<StringIoState>() }
+        .try_borrow_mut()
+        .ok()?;
+    if st.closed {
+        return None;
+    }
+    st.pos = offset;
+    Some(offset)
+}
+
+/// Single-borrow open-state fast path for `io.StringIO.seek(offset, whence)`.
+/// Returns `None` for uninitialized, closed, negative `SEEK_SET`, nonzero
+/// `SEEK_CUR`/`SEEK_END` (`OSError`), invalid `whence`, or overflow so the
+/// slow path raises exact CPython 3.12.3 errors.
+#[inline]
+pub(super) fn seek_open_fast(
+    inst: &Rc<RefCell<PyInstance>>,
+    offset: i64,
+    whence: i64,
+) -> Option<i64> {
+    match whence {
+        0 => {
+            if offset < 0 {
+                return None;
+            }
+            seek_set_open_fast(inst, offset)
+        }
+        1 | 2 => {
+            if offset != 0 {
+                return None;
+            }
+            let inst_borrow = inst.try_borrow().ok()?;
+            let state = inst_borrow.attrs.native_state_inline_ops()?;
+            if !is_ops(state.ops) {
+                return None;
+            }
+            // SAFETY: `is_ops(state.ops)` verifies private `STRINGIO_STATE_OPS`,
+            // which is only ever constructed with `StringIoState`.
+            let mut st = unsafe { state.cell_unchecked::<StringIoState>() }
+                .try_borrow_mut()
+                .ok()?;
+            if st.closed {
+                return None;
+            }
+            let new_pos = if whence == 1 {
+                st.pos
+            } else {
+                i64::try_from(st.char_len).ok()?
+            };
+            st.pos = new_pos;
+            Some(new_pos)
+        }
+        _ => None,
+    }
+}
+
 /// `StringIO.seek`, with `_io_StringIO_seek_impl`'s check order and wording
 /// (CPython reports a nonzero `whence=2` offset as "cur-relative" too).
 pub(super) fn seek(
@@ -1271,5 +1359,54 @@ mod tests {
         };
         assert_eq!(Some(name), STRINGIO_STATE_OPS.loop_step_next_name);
         assert!(STRINGIO_STATE_OPS.loop_step.is_some());
+    }
+
+    #[test]
+    fn stringio_seek_and_tell_open_fast_semantics() {
+        use crate::value::PyClass;
+
+        let cls = Rc::new(RefCell::new(PyClass::new(
+            "StringIO",
+            "StringIO",
+            None,
+            indexmap::IndexMap::new(),
+        )));
+
+        // Uninitialized instance bails out cleanly.
+        let (uninit, _) = Value::py_instance_aux_tracked(Rc::clone(&cls));
+        let uninit_rc = uninit.as_py_instance_rc().unwrap();
+        assert_eq!(tell_open_fast(uninit_rc), None);
+        assert_eq!(seek_set_open_fast(uninit_rc, 0), None);
+        assert_eq!(seek_open_fast(uninit_rc, 0, 1), None);
+
+        // Unicode buffer: char_len counts codepoints, not UTF-8 bytes.
+        let (sio, _) = Value::py_instance_aux_tracked(Rc::clone(&cls));
+        let rc = sio.as_py_instance_rc().unwrap();
+        initialize(rc, "a\u{e9}\u{1F600}z", Newline::Lf).unwrap();
+
+        assert_eq!(tell_open_fast(rc), Some(0));
+        assert_eq!(seek_set_open_fast(rc, 2), Some(2));
+        assert_eq!(tell_open_fast(rc), Some(2));
+        assert_eq!(seek_open_fast(rc, 0, 1), Some(2));
+        assert_eq!(seek_open_fast(rc, 0, 2), Some(4));
+        assert_eq!(tell_open_fast(rc), Some(4));
+        assert_eq!(seek_set_open_fast(rc, 100), Some(100));
+        assert_eq!(tell_open_fast(rc), Some(100));
+
+        // Nonzero cur/end, negative SEEK_SET, and invalid whence bail out.
+        assert_eq!(seek_open_fast(rc, -1, 0), None);
+        assert_eq!(seek_open_fast(rc, 1, 1), None);
+        assert_eq!(seek_open_fast(rc, -1, 1), None);
+        assert_eq!(seek_open_fast(rc, 1, 2), None);
+        assert_eq!(seek_open_fast(rc, -1, 2), None);
+        assert_eq!(seek_open_fast(rc, 0, 3), None);
+        assert_eq!(seek_open_fast(rc, 0, -1), None);
+        assert_eq!(tell_open_fast(rc), Some(100));
+
+        // Closed stream bails out cleanly.
+        close(rc);
+        assert_eq!(tell_open_fast(rc), None);
+        assert_eq!(seek_set_open_fast(rc, 0), None);
+        assert_eq!(seek_open_fast(rc, 0, 1), None);
     }
 }

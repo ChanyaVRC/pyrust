@@ -851,6 +851,108 @@ pub(super) fn write(inst: &Rc<RefCell<PyInstance>>, data: &[u8]) -> Result<usize
     }
 }
 
+/// Compute `max(0, base + offset)` for non-negative `base` (`0 <= base <= i64::MAX`),
+/// returning `None` only on positive `i64` overflow (`base + offset > i64::MAX`),
+/// matching CPython 3.12.3 `_io_BytesIO_seek_impl`.
+#[inline]
+fn add_clamped_seek(base: i64, offset: i64) -> Option<i64> {
+    debug_assert!(base >= 0);
+    if offset >= 0 {
+        base.checked_add(offset)
+    } else {
+        // Since `base >= 0` and `offset < 0`, `base + offset` cannot overflow
+        // `i64` in either direction (`i64::MIN <= base + offset <= i64::MAX - 1`).
+        Some((base + offset).max(0))
+    }
+}
+
+/// Single-borrow open-state fast path for `io.BytesIO.tell()`.
+/// Returns `None` for uninitialized or closed streams so the slow path runs.
+#[inline]
+pub(super) fn tell_open_fast(inst: &Rc<RefCell<PyInstance>>) -> Option<i64> {
+    let inst_borrow = inst.try_borrow().ok()?;
+    let state = inst_borrow.attrs.native_state_inline_ops()?;
+    if !is_ops(state.ops) {
+        return None;
+    }
+    // SAFETY: `is_ops(state.ops)` verifies private `BYTESIO_STATE_OPS`,
+    // which is only ever constructed with `BytesIoState`.
+    let st = unsafe { state.cell_unchecked::<BytesIoState>() }
+        .try_borrow()
+        .ok()?;
+    if st.closed {
+        return None;
+    }
+    Some(st.pos)
+}
+
+/// Single-borrow open-state fast path for `io.BytesIO.seek(offset)` (`SEEK_SET`).
+/// Caller guarantees `offset >= 0`. Does not touch or materialize `st.backing`.
+#[inline]
+pub(super) fn seek_set_open_fast(inst: &Rc<RefCell<PyInstance>>, offset: i64) -> Option<i64> {
+    debug_assert!(offset >= 0);
+    let inst_borrow = inst.try_borrow().ok()?;
+    let state = inst_borrow.attrs.native_state_inline_ops()?;
+    if !is_ops(state.ops) {
+        return None;
+    }
+    // SAFETY: `is_ops(state.ops)` verifies private `BYTESIO_STATE_OPS`,
+    // which is only ever constructed with `BytesIoState`.
+    let mut st = unsafe { state.cell_unchecked::<BytesIoState>() }
+        .try_borrow_mut()
+        .ok()?;
+    if st.closed {
+        return None;
+    }
+    st.pos = offset;
+    Some(offset)
+}
+
+/// Single-borrow open-state fast path for `io.BytesIO.seek(offset, whence)`.
+/// Returns `None` for uninitialized, closed, negative `SEEK_SET`, invalid
+/// `whence`, or positive `i64` overflow so the slow path raises exact errors.
+/// Matches CPython 3.12.3 `SEEK_CUR`/`SEEK_END` clamping to 0 without
+/// materializing `BytesBacking::Borrowed`.
+#[inline]
+pub(super) fn seek_open_fast(
+    inst: &Rc<RefCell<PyInstance>>,
+    offset: i64,
+    whence: i64,
+) -> Option<i64> {
+    match whence {
+        0 => {
+            if offset < 0 {
+                return None;
+            }
+            seek_set_open_fast(inst, offset)
+        }
+        1 | 2 => {
+            let inst_borrow = inst.try_borrow().ok()?;
+            let state = inst_borrow.attrs.native_state_inline_ops()?;
+            if !is_ops(state.ops) {
+                return None;
+            }
+            // SAFETY: `is_ops(state.ops)` verifies private `BYTESIO_STATE_OPS`,
+            // which is only ever constructed with `BytesIoState`.
+            let mut st = unsafe { state.cell_unchecked::<BytesIoState>() }
+                .try_borrow_mut()
+                .ok()?;
+            if st.closed {
+                return None;
+            }
+            let base = if whence == 1 {
+                st.pos
+            } else {
+                i64::try_from(st.backing.len()).ok()?
+            };
+            let new_pos = add_clamped_seek(base, offset)?;
+            st.pos = new_pos;
+            Some(new_pos)
+        }
+        _ => None,
+    }
+}
+
 pub(super) fn seek(
     inst: &Rc<RefCell<PyInstance>>,
     offset: i64,
@@ -861,29 +963,34 @@ pub(super) fn seek(
         if st.closed {
             return Err(closed_error_dot());
         }
-        let buffer_len = i64::try_from(st.backing.len())
-            .map_err(|_| PyError::named("OverflowError", "new position too large".to_string()))?;
         let new_pos = match whence {
-            0 => offset,
-            1 => st.pos.checked_add(offset).ok_or_else(|| {
+            0 => {
+                if offset < 0 {
+                    return Err(PyError::named(
+                        "ValueError",
+                        format!("negative seek value {offset}"),
+                    ));
+                }
+                offset
+            }
+            1 => add_clamped_seek(st.pos, offset).ok_or_else(|| {
                 PyError::named("OverflowError", "new position too large".to_string())
             })?,
-            2 => buffer_len.checked_add(offset).ok_or_else(|| {
-                PyError::named("OverflowError", "new position too large".to_string())
-            })?,
+            2 => {
+                let buffer_len = i64::try_from(st.backing.len()).map_err(|_| {
+                    PyError::named("OverflowError", "new position too large".to_string())
+                })?;
+                add_clamped_seek(buffer_len, offset).ok_or_else(|| {
+                    PyError::named("OverflowError", "new position too large".to_string())
+                })?
+            }
             _ => {
                 return Err(PyError::named(
                     "ValueError",
-                    format!("{fn_name}(): invalid whence value {whence}"),
+                    format!("invalid whence ({whence}, should be 0, 1 or 2)"),
                 ));
             }
         };
-        if new_pos < 0 {
-            return Err(PyError::named(
-                "ValueError",
-                format!("{fn_name}(): negative seek position {new_pos}"),
-            ));
-        }
         st.pos = new_pos;
         Ok(new_pos)
     })?
@@ -1066,6 +1173,8 @@ mod loop_step_tests {
             ("readline", "io.StringIO.readline"),
             ("write", "io.StringIO.write"),
             ("getvalue", "io.StringIO.getvalue"),
+            ("seek", "io.StringIO.seek"),
+            ("tell", "io.StringIO.tell"),
         ] {
             let attr = crate::interpreter::lookup_class_attr(sio_class, method).expect(method);
             assert!(
@@ -1078,6 +1187,8 @@ mod loop_step_tests {
             ("write", "io.BytesIO.write"),
             ("getvalue", "io.BytesIO.getvalue"),
             ("readinto", "io.BytesIO.readinto"),
+            ("seek", "io.BytesIO.seek"),
+            ("tell", "io.BytesIO.tell"),
         ] {
             let attr = crate::interpreter::lookup_class_attr(class, method).expect(method);
             assert!(
@@ -1352,5 +1463,59 @@ mod loop_step_tests {
         assert!(err1.class_name_is("ValueError"));
         let err2 = read_into_open(rc, &shared_buf, 0, 2, "readinto").unwrap_err();
         assert!(err2.class_name_is("ValueError"));
+    }
+
+    #[test]
+    fn bytesio_seek_and_tell_open_fast_preserve_cow_and_clamp() {
+        use super::{seek_open_fast, seek_set_open_fast, tell_open_fast};
+
+        let cls = Rc::new(RefCell::new(PyClass::new(
+            "BytesIO",
+            "BytesIO",
+            None,
+            indexmap::IndexMap::new(),
+        )));
+
+        // Uninitialized instance bails out cleanly.
+        let (uninit, _) = Value::py_instance_aux_tracked(Rc::clone(&cls));
+        let uninit_rc = uninit.as_py_instance_rc().unwrap();
+        assert_eq!(tell_open_fast(uninit_rc), None);
+        assert_eq!(seek_set_open_fast(uninit_rc, 0), None);
+        assert_eq!(seek_open_fast(uninit_rc, 0, 1), None);
+
+        // Borrowed COW backing: seek/tell never materialize the borrowed bytes.
+        let original = Value::bytes(vec![b'k'; 2048]);
+        let (bio, _) = Value::py_instance_aux_tracked(Rc::clone(&cls));
+        let rc = bio.as_py_instance_rc().unwrap();
+        initialize_borrowed(rc, original.clone());
+
+        assert_eq!(tell_open_fast(rc), Some(0));
+        assert_eq!(seek_set_open_fast(rc, 100), Some(100));
+        assert_eq!(tell_open_fast(rc), Some(100));
+        assert_eq!(seek_open_fast(rc, -25, 1), Some(75));
+        assert_eq!(seek_open_fast(rc, -500, 1), Some(0));
+        assert_eq!(seek_open_fast(rc, -8, 2), Some(2040));
+        assert_eq!(seek_open_fast(rc, -5000, 2), Some(0));
+        assert_eq!(seek_open_fast(rc, 50, 2), Some(2098));
+        assert_eq!(tell_open_fast(rc), Some(2098));
+        assert_eq!(seek_open_fast(rc, i64::MIN, 1), Some(0));
+
+        // Negative SEEK_SET, invalid whence, and positive overflow bail out.
+        assert_eq!(seek_open_fast(rc, -1, 0), None);
+        assert_eq!(seek_open_fast(rc, 0, 3), None);
+        assert_eq!(seek_open_fast(rc, 0, -1), None);
+        assert_eq!(seek_set_open_fast(rc, 10), Some(10));
+        assert_eq!(seek_open_fast(rc, i64::MAX, 1), None);
+        assert_eq!(seek_open_fast(rc, i64::MAX, 2), None);
+        assert_eq!(tell_open_fast(rc), Some(10));
+
+        // Still borrowed (identical Value object on getvalue).
+        assert!(contents(rc, "getvalue").unwrap().is_identical_to(&original));
+
+        // Closed stream bails out cleanly.
+        close(rc).unwrap();
+        assert_eq!(tell_open_fast(rc), None);
+        assert_eq!(seek_set_open_fast(rc, 0), None);
+        assert_eq!(seek_open_fast(rc, 0, 1), None);
     }
 }
