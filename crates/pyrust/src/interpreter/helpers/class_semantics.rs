@@ -23,6 +23,8 @@ const ISINSTANCE_PLAIN_RECEIVER_KNOWN: u8 = 1 << 2;
 const ISINSTANCE_PLAIN_RECEIVER: u8 = 1 << 3;
 const ISSUBCLASS_PLAIN_TARGET_KNOWN: u8 = 1 << 4;
 const ISSUBCLASS_PLAIN_TARGET: u8 = 1 << 5;
+const CLASS_HAS_CALL_KNOWN: u8 = 1 << 6;
+const CLASS_HAS_CALL: u8 = 1 << 7;
 const ISINSTANCE_FAST_MAX_TUPLE_DEPTH: u8 = 8;
 
 /// Merge one `(known, value)` bit pair into `PyClass::isinstance_plan_cache`,
@@ -118,6 +120,46 @@ fn class_is_plain_isinstance_receiver_slow(class: &Rc<RefCell<PyClass>>) -> bool
     };
     merge_isinstance_plan_bits(class, ISINSTANCE_PLAIN_RECEIVER_KNOWN, value_bits);
     is_plain
+}
+
+/// Whether `class`'s MRO defines `"__call__"` — i.e., whether instances of
+/// `class` satisfy Python's `callable(inst)` predicate (issue #4249).
+///
+/// Cached directly in bits 6–7 of `PyClass::isinstance_plan_cache` under the
+/// class's `(mutation_version, class_epoch)` stamp, preserving sibling bits
+/// `0..=5` and refusing to cache when `mutation_version == u64::MAX` or the
+/// global class epoch is saturated.
+#[inline]
+pub(crate) fn class_has_call_attr(class: &Rc<RefCell<PyClass>>) -> bool {
+    {
+        let borrowed = class.borrow();
+        let version = borrowed.mutation_version.get();
+        if let Some((cached_version, cached_epoch, bits)) = borrowed.isinstance_plan_cache.get()
+            && (bits & CLASS_HAS_CALL_KNOWN) != 0
+            && pyrust_core::class_cache_stamp_matches(version, cached_version, cached_epoch)
+        {
+            return (bits & CLASS_HAS_CALL) != 0;
+        }
+    }
+    class_has_call_attr_slow(class)
+}
+
+/// Zero-`Rc::clone` helper for `callable(inst)` on a borrowed `PyInstance`
+/// (issue #4249). Checks bits 6–7 of `inst.class`'s `isinstance_plan_cache`
+/// without cloning the class `Rc` or walking the MRO `IndexMap` on cache hits.
+#[inline]
+pub(crate) fn instance_class_has_call_attr(inst: &Rc<RefCell<PyInstance>>) -> bool {
+    let inst_borrowed = inst.borrow();
+    class_has_call_attr(&inst_borrowed.class)
+}
+
+#[cold]
+#[inline(never)]
+fn class_has_call_attr_slow(class: &Rc<RefCell<PyClass>>) -> bool {
+    let has_call = lookup_class_attr(class, "__call__").is_some();
+    let value_bits = if has_call { CLASS_HAS_CALL } else { 0 };
+    merge_isinstance_plan_bits(class, CLASS_HAS_CALL_KNOWN, value_bits);
+    has_call
 }
 
 #[inline]
@@ -1390,5 +1432,104 @@ mod isinstance_fast_tests {
         record_issubclass_plain_target(&sat, true);
         assert_eq!(sat.borrow().isinstance_plan_cache.get(), None);
         assert!(!issubclass_plan_has_plain_target(&sat.borrow()));
+    }
+
+    #[test]
+    fn class_has_call_attr_caches_invalidates_and_preserves_sibling_bits() {
+        let base = make_class("CallBase", None);
+        let child = make_class("CallChild", Some(Rc::clone(&base)));
+        let inst_rc = Rc::new(RefCell::new(PyInstance {
+            class: Rc::clone(&child),
+            attrs: InstanceAttrs::default(),
+        }));
+
+        // Stamp bits 0..=5 first so we verify bits 6..=7 merge without clobbering.
+        assert!(class_is_plain_isinstance_receiver(&child));
+        record_isinstance_plain_target(&child, true);
+        record_issubclass_plain_target(&child, true);
+
+        assert!(!class_has_call_attr(&child));
+        assert!(!instance_class_has_call_attr(&inst_rc));
+        let (_, _, bits) = child.borrow().isinstance_plan_cache.get().unwrap();
+        assert_eq!(
+            bits,
+            ISINSTANCE_PLAIN_TARGET_KNOWN
+                | ISINSTANCE_PLAIN_TARGET
+                | ISINSTANCE_PLAIN_RECEIVER_KNOWN
+                | ISINSTANCE_PLAIN_RECEIVER
+                | ISSUBCLASS_PLAIN_TARGET_KNOWN
+                | ISSUBCLASS_PLAIN_TARGET
+                | CLASS_HAS_CALL_KNOWN
+        );
+        assert!(class_is_plain_isinstance_receiver(&child));
+        assert!(isinstance_plan_has_plain_target(&child.borrow()));
+        assert!(issubclass_plan_has_plain_target(&child.borrow()));
+
+        // Instance-level `__call__` MUST NOT affect `instance_class_has_call_attr`.
+        inst_rc.borrow_mut().attrs.insert("__call__", Value::none());
+        assert!(!instance_class_has_call_attr(&inst_rc));
+
+        // Adding `__call__` on ancestor + bumping epoch invalidates `child`'s cache.
+        base.borrow_mut()
+            .attrs
+            .insert("__call__".to_string(), Value::none());
+        base.borrow().bump_mutation_version();
+        pyrust_core::bump_class_epoch();
+
+        assert!(class_has_call_attr(&child));
+        assert!(instance_class_has_call_attr(&inst_rc));
+        let (_, _, bits) = child.borrow().isinstance_plan_cache.get().unwrap();
+        assert_eq!(bits, CLASS_HAS_CALL_KNOWN | CLASS_HAS_CALL);
+
+        // Recording sibling bits after `CLASS_HAS_CALL` preserves bits 6..=7.
+        record_isinstance_plain_target(&child, true);
+        record_issubclass_plain_target(&child, false);
+        assert!(class_is_plain_isinstance_receiver(&child));
+        let (_, _, bits) = child.borrow().isinstance_plan_cache.get().unwrap();
+        assert_eq!(
+            bits,
+            ISINSTANCE_PLAIN_TARGET_KNOWN
+                | ISINSTANCE_PLAIN_TARGET
+                | ISINSTANCE_PLAIN_RECEIVER_KNOWN
+                | ISINSTANCE_PLAIN_RECEIVER
+                | ISSUBCLASS_PLAIN_TARGET_KNOWN
+                | CLASS_HAS_CALL_KNOWN
+                | CLASS_HAS_CALL
+        );
+        assert!(class_has_call_attr(&child));
+
+        // Deleting `__call__` on ancestor + bumping epoch reverts to false.
+        base.borrow_mut().attrs.shift_remove("__call__");
+        base.borrow().bump_mutation_version();
+        pyrust_core::bump_class_epoch();
+        assert!(!class_has_call_attr(&child));
+        assert!(!instance_class_has_call_attr(&inst_rc));
+
+        // Reassigning `child.base` to a callable base + bumping version & epoch
+        // immediately reflects the new MRO.
+        let call_base = make_class("CallBase2", None);
+        call_base
+            .borrow_mut()
+            .attrs
+            .insert("__call__".to_string(), Value::none());
+        {
+            let mut c = child.borrow_mut();
+            c.base = Some(Rc::clone(&call_base));
+            c.bump_mutation_version();
+        }
+        pyrust_core::bump_class_epoch();
+        assert!(class_has_call_attr(&child));
+        assert!(instance_class_has_call_attr(&inst_rc));
+
+        // Saturated `mutation_version == u64::MAX` must never populate cache.
+        let sat = make_class("CallSaturated", None);
+        sat.borrow().mutation_version.set(u64::MAX);
+        assert!(!class_has_call_attr(&sat));
+        assert_eq!(sat.borrow().isinstance_plan_cache.get(), None);
+        sat.borrow_mut()
+            .attrs
+            .insert("__call__".to_string(), Value::none());
+        assert!(class_has_call_attr(&sat));
+        assert_eq!(sat.borrow().isinstance_plan_cache.get(), None);
     }
 }

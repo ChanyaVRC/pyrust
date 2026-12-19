@@ -950,6 +950,18 @@ impl Interpreter {
                                     super::fast_path::BoundObjectCallOutcome::Miss => {}
                                 }
                             }
+                            Some(pyrust_core::Opaque::PyClass(class)) if *argc == 1 => {
+                                let class_ptr = Rc::as_ptr(class) as usize;
+                                let result = Self::try_call_reg_unary_type_fast(
+                                    &mut type_call_cache,
+                                    class_ptr,
+                                    &regs[usize::from(*arg0)],
+                                );
+                                if !result.is_unset() {
+                                    regs[usize::from(*dst)] = result;
+                                    continue 'vm;
+                                }
+                            }
                             _ => {}
                         }
                     }

@@ -408,8 +408,7 @@ impl Interpreter {
                 Value::bool_(is_builtin_callable_adapter(argument))
             }
             pyrust_core::Opaque::PyInstance(inst) => {
-                let class = Rc::clone(&inst.borrow().class);
-                Value::bool_(lookup_class_attr(&class, "__call__").is_some())
+                Value::bool_(crate::interpreter::instance_class_has_call_attr(inst))
             }
             _ => Value::bool_(false),
         }
@@ -533,8 +532,12 @@ impl Interpreter {
 
     /// Dispatch a fused `CallGlobalUnary` builtin-function hit by its
     /// optimizer-assigned `expected_tag` and live global-cache `builtin_name`
-    /// (#4163). Keeps concrete Python builtin names confined to
+    /// (#4163, #4249). Keeps concrete Python builtin names confined to
     /// `builtin_methods`.
+    ///
+    /// Hoists `UNARY_BUILTIN_LEN` first and handles `UNARY_BUILTIN_CALLABLE`
+    /// (tag 10) outside the compact `0..=5` match so LLVM does not emit a
+    /// sparse 11-entry jump table in `exec_call_global_unary_insn`.
     #[inline(always)]
     pub(super) fn try_direct_tagged_unary_builtin_call(
         &self,
@@ -544,12 +547,18 @@ impl Interpreter {
     ) -> Option<Value> {
         use crate::bytecode::Insn;
 
+        if expected_tag == Insn::UNARY_BUILTIN_LEN {
+            return (builtin_name == "len")
+                .then(|| Self::try_direct_builtin_len(argument))
+                .flatten();
+        }
+        if expected_tag == Insn::UNARY_BUILTIN_CALLABLE {
+            return (builtin_name == "callable")
+                .then(|| Self::try_direct_builtin_callable(argument));
+        }
         match expected_tag {
             Insn::UNARY_BUILTIN_ABS if builtin_name == "abs" => {
                 Self::try_direct_builtin_abs(argument)
-            }
-            Insn::UNARY_BUILTIN_LEN if builtin_name == "len" => {
-                Self::try_direct_builtin_len(argument)
             }
             Insn::UNARY_BUILTIN_ID if builtin_name == "id" && !self.audit_hooks_active => {
                 Some(argument.object_id())
@@ -559,9 +568,6 @@ impl Interpreter {
             }
             Insn::UNARY_BUILTIN_CHR if builtin_name == "chr" => {
                 Self::try_direct_builtin_chr_inline(argument)
-            }
-            Insn::UNARY_BUILTIN_CALLABLE if builtin_name == "callable" => {
-                Some(Self::try_direct_builtin_callable(argument))
             }
             _ => None,
         }
@@ -710,6 +716,26 @@ impl Interpreter {
         None
     }
 
+    /// Out-of-line 1-arg `PyClass` fast path for `Insn::CallReg` (issue #4249).
+    ///
+    /// Returns an owned `Value` in a register (with `Value::unset()` as the
+    /// miss sentinel) so `run_bytecode_inner_impl` avoids both an
+    /// `Option<Value>` sret stack slot and the 14-field `UnwindState` spill
+    /// into `vm_exec_call_reg` for local `ty = type; ty(x)` / `s = str; s(x)` /
+    /// `b = bool; b(x)` calls.
+    #[inline(never)]
+    pub(crate) fn try_call_reg_unary_type_fast(
+        cache_ptr: &mut *const (),
+        class_ptr: usize,
+        argument: &Value,
+    ) -> Value {
+        if argument.is_unset() {
+            return Value::unset();
+        }
+        Self::try_direct_unary_type_call_cached(cache_ptr, class_ptr, argument)
+            .unwrap_or_else(Value::unset)
+    }
+
     /// Stateless wrapper around [`Self::try_direct_unary_type_call_cached`] for
     /// unit tests verifying strict canonical `type` pointer identity (#4029).
     #[cfg(test)]
@@ -718,16 +744,23 @@ impl Interpreter {
         Self::try_direct_unary_type_call_cached(&mut cache_ptr, class_ptr, argument)
     }
 
-    #[inline]
+    #[inline(always)]
     pub(super) fn try_direct_builtin_len(argument: &Value) -> Option<Value> {
-        // Check `list` first via its dedicated tag accessor so the hottest
-        // container shape avoids materialising a full `ValueKind`.
+        // Inline only the 3-instruction `TAG_LIST` check so `len(list)` stays
+        // in `exec_call_global_unary_insn` without an out-of-line prolog (#4249).
         if let Some(length) = argument.list_len() {
             return Some(Value::int(length as i64));
         }
+        Self::try_direct_builtin_len_nonlist(argument)
+    }
+
+    #[inline(never)]
+    fn try_direct_builtin_len_nonlist(argument: &Value) -> Option<Value> {
+        if argument.is_str() {
+            return Some(Value::int(argument.str_codepoint_len() as i64));
+        }
         match argument.kind() {
             ValueKind::Tuple(items) => Some(Value::int(items.len() as i64)),
-            ValueKind::Str(_) => Some(Value::int(argument.str_codepoint_len() as i64)),
             ValueKind::Bytes(rc) => Some(Value::int(rc.len() as i64)),
             ValueKind::Dict(items) => Some(Value::int(items.len() as i64)),
             ValueKind::Set(items) => Some(Value::int(items.len() as i64)),
