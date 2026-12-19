@@ -647,8 +647,7 @@ pyrust_module! {
                 crate::interpreter::is_builtin_callable_adapter(value)
             }
             ValueKind::PyInstance(inst) => {
-                let class = Rc::clone(&inst.borrow().class);
-                lookup_class_attr(&class, "__call__").is_some()
+                crate::interpreter::instance_class_has_call_attr(inst)
             }
             _ => false,
         };
