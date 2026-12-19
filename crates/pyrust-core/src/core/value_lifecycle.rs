@@ -183,7 +183,12 @@ unsafe fn recycle_opaque_body(slot_ptr: *mut OpaqueSlot) {
             pool_dict_recycle(body);
             return;
         }
-        Opaque::SmallBytes { .. } => {
+        Opaque::SmallBytes { .. } | Opaque::Range { .. } => {
+            return;
+        }
+        Opaque::SmallTuple2 { items: [a, b], .. }
+            if !Value::bits_need_drop(a.0) && !Value::bits_need_drop(b.0) =>
+        {
             return;
         }
         Opaque::Set(rc)

@@ -274,7 +274,27 @@ impl PySet {
         if self.entries.capacity() < items.len() {
             self.entries.reserve(items.len());
         }
-        for (idx, item) in items.iter().enumerate() {
+        // Pure inline-int prefix fast loop (#4233): when `items` starts with
+        // inline `int`s (e.g. `set(list(range(n)))`), passing `PyKey::Int(v)`
+        // directly lets LLVM constant-fold `PyKey::hash` to
+        // `int_key_bucket_hash(v)`, drop per-element `PyKey` Drop glue, and
+        // avoid str/bool/None tag checks. Any non-inline-int (`bool`, `str`,
+        // `float`, `BigInt`, custom `__hash__`/`__eq__`, etc.) bails seamlessly
+        // into the general primitive loop below.
+        let mut idx = 0usize;
+        if items[0].as_inline_int().is_some() {
+            for item in items {
+                let Some(v) = item.as_inline_int() else {
+                    break;
+                };
+                self.entries.insert(PyKey::Int(v));
+                idx += 1;
+            }
+            if idx == items.len() {
+                return None;
+            }
+        }
+        for (offset, item) in items[idx..].iter().enumerate() {
             let key = if let Some(v) = item.as_inline_int() {
                 PyKey::Int(v)
             } else if item.is_str() {
@@ -284,7 +304,7 @@ impl PySet {
             } else if item.is_none() {
                 PyKey::None
             } else {
-                return Some(idx);
+                return Some(idx + offset);
             };
             self.entries.insert(key);
         }
