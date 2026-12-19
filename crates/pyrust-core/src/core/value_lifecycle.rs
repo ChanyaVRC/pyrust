@@ -292,6 +292,12 @@ fn extend_unset_reserve(vec: &mut Vec<Value>, additional: usize) {
     vec.reserve(additional);
 }
 
+#[cold]
+#[inline(never)]
+fn drop_bits_cold(bits: u64) {
+    drop(Value::from_bits(bits));
+}
+
 /// Drop `first_heap` and then scan `(first_heap + 1)..end`, dropping every
 /// remaining heap-tagged slot in ascending index order.
 ///
@@ -375,6 +381,36 @@ impl Value {
     #[inline(always)]
     fn bits_need_drop(bits: u64) -> bool {
         bits >= TAG_STR_BITS && !(top16(bits) == TAG_STR && str_is_inline_bits(bits))
+    }
+
+    /// Overwrite `self` with the canonical Python `bool` `b` (#4248).
+    ///
+    /// Writes the tagged `bool` bits first so `self` holds a valid primitive
+    /// before any destructor runs, skips `Drop::drop` entirely when the
+    /// previous slot held a primitive or inline string, and routes heap-owned
+    /// values to a cold out-of-line helper.
+    #[inline(always)]
+    pub fn set_bool(&mut self, b: bool) {
+        let old = self.0;
+        self.0 = TAG_BOOL_BITS | u64::from(b);
+        if Self::bits_need_drop(old) {
+            drop_bits_cold(old);
+        }
+    }
+
+    /// Clone `self`, copying primitive and inline-string NaN-box bits inline
+    /// and delegating heap-owned values to [`Clone::clone`] (#4248).
+    ///
+    /// Guarantees hot argument-copy loops (e.g. `vm_tramp_try_user_fn`) never
+    /// suffer an out-of-line `Value::clone` call on immediate/inline values
+    /// even when LLVM declines to inline the full 5-arm `Clone` body.
+    #[inline(always)]
+    pub fn clone_inline_fast(&self) -> Self {
+        if !Self::bits_need_drop(self.0) {
+            Value::from_bits(self.0)
+        } else {
+            self.clone()
+        }
     }
 
     /// Append `n` `Value::unset()` slots to `vec` without per-slot `Clone`.
