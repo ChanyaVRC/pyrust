@@ -3,7 +3,7 @@
 //! CPython 3.12.3 (Unicode 15.0).
 
 use pyrust_builtins::string::{is_python_alnum, is_python_decimal, is_python_space_cp};
-use pyrust_builtins::unicode_data::is_assigned_after_15_0;
+use pyrust_builtins::unicode_data::{to_lower_first, to_upper_first};
 
 /// `sre_lower_ascii`.
 #[inline]
@@ -37,38 +37,28 @@ pub(crate) fn ascii_iscased(ch: u32) -> bool {
     ch < 128 && (ch as u8).is_ascii_alphabetic()
 }
 
-/// A case mapping of the Unicode 15.0 database: mappings from or to a code
-/// point assigned later do not exist for CPython 3.12.
-#[inline]
-fn mapped(from: char, to: Option<char>) -> u32 {
-    match to {
-        Some(to) if !is_assigned_after_15_0(from) && !is_assigned_after_15_0(to) => to as u32,
-        _ => from as u32,
-    }
-}
-
 /// `sre_lower_unicode` (`_PyUnicode_ToLowercase`): the first code point of
-/// the full lowercase mapping.
+/// the Unicode 15.0 full lowercase mapping.
 #[inline]
 pub(crate) fn lower_unicode(ch: u32) -> u32 {
     if ch < 128 {
         return lower_ascii(ch);
     }
     match char::from_u32(ch) {
-        Some(c) => mapped(c, c.to_lowercase().next()),
+        Some(c) => to_lower_first(c) as u32,
         None => ch,
     }
 }
 
 /// `sre_upper_unicode` (`_PyUnicode_ToUppercase`): the first code point of
-/// the full uppercase mapping.
+/// the Unicode 15.0 full uppercase mapping.
 #[inline]
 pub(super) fn upper_unicode(ch: u32) -> u32 {
     if ch < 128 {
         return upper_locale(ch);
     }
     match char::from_u32(ch) {
-        Some(c) => mapped(c, c.to_uppercase().next()),
+        Some(c) => to_upper_first(c) as u32,
         None => ch,
     }
 }

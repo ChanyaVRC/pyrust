@@ -20,7 +20,6 @@ use indexmap::{IndexMap, IndexSet};
 use num_bigint::BigInt;
 use num_traits::{FromPrimitive, ToPrimitive, Zero};
 use rustc_hash::FxBuildHasher;
-use unicode_properties::{GeneralCategory, UnicodeGeneralCategory};
 
 use crate::cycle_guards::{EqGuard, ReprGuard};
 use crate::environment::{EnvRef, Environment, NameSet};

@@ -137,27 +137,10 @@ fn escape_str(s: &str, quote: char) -> String {
 /// undefined behaviour via `char::from_u32_unchecked`.
 #[inline]
 pub fn cp_is_printable(n: u32) -> bool {
-    if n == 0x20 {
-        return true; // ASCII space is printable
+    if n < 0x80 {
+        return (0x20..0x7F).contains(&n);
     }
-    // Lone surrogates (Cs category) are never printable.
-    if (0xD800..=0xDFFF).contains(&n) {
-        return false;
-    }
-    // For non-surrogate codepoints in the valid Unicode scalar range, delegate
-    // to the char-based general_category lookup.
-    match char::from_u32(n) {
-        None => false, // out of Unicode range → not printable
-        Some(c) => !matches!(
-            c.general_category(),
-            GeneralCategory::Control
-                | GeneralCategory::Format
-                | GeneralCategory::Surrogate
-                | GeneralCategory::PrivateUse
-                | GeneralCategory::Unassigned
-                | GeneralCategory::SpaceSeparator
-                | GeneralCategory::LineSeparator
-                | GeneralCategory::ParagraphSeparator
-        ),
-    }
+    // Lone surrogates (0xD800..=0xDFFF), out-of-range values, and any
+    // non-printable or post-15.0 codepoints are absent from the table.
+    is_printable_non_ascii(n)
 }

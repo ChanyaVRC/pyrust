@@ -1,8 +1,9 @@
 fn capitalize(s: &str) -> String {
     // CPython titlecases the first character (so Lt digraphs become their
     // titlecase form, e.g. "ǆabc".capitalize() == "ǅabc"), then lowercases the
-    // remainder.  Lone surrogates have no case mapping and are copied through,
-    // so only the surrogate-free runs reach the `char` APIs (#3315).
+    // remainder with Greek `Final_Sigma` context.  Lone surrogates have no case
+    // mapping and are copied through, so only the surrogate-free runs reach the
+    // `char` APIs (#3315).
     let mut out = String::with_capacity(s.len());
     let mut first = true;
     for seg in str_segments(s) {
@@ -10,11 +11,13 @@ fn capitalize(s: &str) -> String {
             // A leading surrogate is "titlecased" to itself.
             StrSegment::Surrogate { raw, .. } => out.push_str(raw),
             StrSegment::Text(text) => {
-                let mut chars = text.chars();
-                if first && let Some(c) = chars.next() {
+                let mut iter = text.char_indices();
+                if first && let Some((_, c)) = iter.next() {
                     push_titlecase(&mut out, c);
                 }
-                out.extend(chars.flat_map(char::to_lowercase));
+                for (idx, c) in iter {
+                    push_lowercase_in_context(text, idx, c, &mut out);
+                }
             }
         }
         first = false;

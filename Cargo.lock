@@ -1059,7 +1059,6 @@ dependencies = [
  "rustc-hash",
  "ryu",
  "smallvec",
- "unicode-properties",
 ]
 
 [[package]]
