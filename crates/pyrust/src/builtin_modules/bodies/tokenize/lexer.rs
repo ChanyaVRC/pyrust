@@ -146,6 +146,7 @@ struct MultilineAccum {
     is_fstring_middle: bool,
     quote: String,
     is_triple: bool,
+    is_raw: bool,
     start_line: u32,
     start_col: u32,
     start_byte_col: u32,
@@ -760,8 +761,21 @@ impl StatefulLexer {
                     }
 
                     // Operators and delimiters.  The C tokenizer also accepts
-                    // `<>` (`NOTEQUAL`, for `barry_as_FLUFL`).
-                    let operator = if self.exact && c == '<' && chars.get(pos + 1) == Some(&'>') {
+                    // `<>` (`NOTEQUAL`, for `barry_as_FLUFL`).  At top level
+                    // inside an f-string expression, `:` opens the format spec
+                    // even when immediately followed by `=` (e.g. `f"{x:=10}"`),
+                    // so it must not be lexed as `:=` (`COLONEQUAL`).
+                    let in_fstring_top_level = matches!(
+                        self.modes.last(),
+                        Some(LexMode::Code {
+                            is_fstring_expr: true,
+                            paren_depth: 0,
+                            brace_depth: 0,
+                        })
+                    );
+                    let operator = if in_fstring_top_level && c == ':' {
+                        Some((1, TOK_COLON))
+                    } else if self.exact && c == '<' && chars.get(pos + 1) == Some(&'>') {
                         Some((2, TOK_NOTEQUAL))
                     } else {
                         match_operator(&chars, pos)
@@ -1142,6 +1156,7 @@ impl StatefulLexer {
                 is_fstring_middle: false,
                 quote: quote.to_string(),
                 is_triple,
+                is_raw: false,
                 start_line: lnum,
                 start_col: str_start as u32,
                 start_byte_col: char_to_byte[str_start],
@@ -1390,16 +1405,35 @@ impl StatefulLexer {
                     && chars[pos + 1] == 'N'
                     && chars.get(pos + 2) == Some(&'{')
                 {
-                    // `\N{...}` unicode escape: consume up to closing `}` so `{` isn't treated as expression!
+                    // `\N{...}` unicode escape: consume up to closing `}` so `{` isn't
+                    // treated as an expression, then flush `FSTRING_MIDDLE` at `}` to
+                    // match CPython 3.12's tokenizer chunking.
                     buf.push(c);
                     pos += 1;
+                    let mut closed = false;
                     while pos < chars.len() {
                         let nc = chars[pos];
                         buf.push(nc);
                         pos += 1;
                         if nc == '}' {
+                            closed = true;
                             break;
                         }
+                    }
+                    if closed {
+                        out.push(LexToken {
+                            tok_type: TOK_FSTRING_MIDDLE,
+                            exact_type: TOK_FSTRING_MIDDLE,
+                            string: buf,
+                            start_line: lnum,
+                            start_col: start as u32,
+                            start_byte_col: char_to_byte[start],
+                            end_line: lnum,
+                            end_col: pos as u32,
+                            end_byte_col: char_to_byte[pos],
+                            line: line.to_string(),
+                        });
+                        return Ok(pos);
                     }
                     continue;
                 }
@@ -1413,6 +1447,7 @@ impl StatefulLexer {
                             is_fstring_middle: true,
                             quote: quote.to_string(),
                             is_triple,
+                            is_raw,
                             start_line: lnum,
                             start_col: start as u32,
                             start_byte_col: char_to_byte[start],
@@ -1428,6 +1463,7 @@ impl StatefulLexer {
                             is_fstring_middle: true,
                             quote: quote.to_string(),
                             is_triple,
+                            is_raw,
                             start_line: lnum,
                             start_col: start as u32,
                             start_byte_col: char_to_byte[start],
@@ -1470,6 +1506,7 @@ impl StatefulLexer {
                     is_fstring_middle: true,
                     quote: quote.to_string(),
                     is_triple,
+                    is_raw,
                     start_line: lnum,
                     start_col: start as u32,
                     start_byte_col: char_to_byte[start],
@@ -1601,13 +1638,30 @@ impl StatefulLexer {
                 if !is_raw && chars[pos + 1] == 'N' && chars.get(pos + 2) == Some(&'{') {
                     buf.push(c);
                     pos += 1;
+                    let mut closed = false;
                     while pos < chars.len() {
                         let nc = chars[pos];
                         buf.push(nc);
                         pos += 1;
                         if nc == '}' {
+                            closed = true;
                             break;
                         }
+                    }
+                    if closed {
+                        out.push(LexToken {
+                            tok_type: TOK_FSTRING_MIDDLE,
+                            exact_type: TOK_FSTRING_MIDDLE,
+                            string: buf,
+                            start_line: lnum,
+                            start_col: start as u32,
+                            start_byte_col: char_to_byte[start],
+                            end_line: lnum,
+                            end_col: pos as u32,
+                            end_byte_col: char_to_byte[pos],
+                            line: line.to_string(),
+                        });
+                        return Ok(pos);
                     }
                     continue;
                 }
@@ -1638,6 +1692,7 @@ impl StatefulLexer {
                     is_fstring_middle: true,
                     quote: String::new(), // empty quote signals format spec continuation
                     is_triple,
+                    is_raw,
                     start_line: lnum,
                     start_col: start as u32,
                     start_byte_col: char_to_byte[start],
@@ -1742,6 +1797,37 @@ impl StatefulLexer {
                 break;
             }
             if c == '\\' && pos + 1 < chars.len() {
+                if !accum.is_raw && chars[pos + 1] == 'N' && chars.get(pos + 2) == Some(&'{') {
+                    accum.content.push(c);
+                    pos += 1;
+                    let mut closed = false;
+                    while pos < chars.len() {
+                        let nc = chars[pos];
+                        accum.content.push(nc);
+                        pos += 1;
+                        if nc == '}' {
+                            closed = true;
+                            break;
+                        }
+                    }
+                    if closed {
+                        accum.lines_accum.push_str(line);
+                        out.push(LexToken {
+                            tok_type: TOK_FSTRING_MIDDLE,
+                            exact_type: TOK_FSTRING_MIDDLE,
+                            string: accum.content,
+                            start_line: accum.start_line,
+                            start_col: accum.start_col,
+                            start_byte_col: accum.start_byte_col,
+                            end_line: lnum,
+                            end_col: pos as u32,
+                            end_byte_col: char_to_byte[pos],
+                            line: accum.lines_accum,
+                        });
+                        return Ok(Some(pos));
+                    }
+                    continue;
+                }
                 if chars[pos + 1] == '\r' && chars.get(pos + 2) == Some(&'\n') {
                     accum.content.push_str("\\\r\n");
                     accum.lines_accum.push_str(line);
@@ -1790,6 +1876,14 @@ impl StatefulLexer {
 
         accum.lines_accum.push_str(line);
         if !accum.content.is_empty() {
+            if is_format_spec
+                && let Some(LexMode::FStringFormatSpec {
+                    just_emitted_middle,
+                    ..
+                }) = self.modes.last_mut()
+            {
+                *just_emitted_middle = true;
+            }
             out.push(LexToken {
                 tok_type: TOK_FSTRING_MIDDLE,
                 exact_type: TOK_FSTRING_MIDDLE,

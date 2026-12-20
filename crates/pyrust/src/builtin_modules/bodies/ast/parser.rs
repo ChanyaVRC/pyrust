@@ -3716,18 +3716,34 @@ impl<'a> AstParser<'a> {
                 }
             }
             let mut spec_values: Vec<Value> = Vec::new();
+            let mut pending_str: Option<(String, Span)> = None;
             for (node, p_sp, maybe_str) in spec_parts {
                 if let Some(s) = maybe_str {
                     if !s.is_empty() {
-                        spec_values.push(self.classes.make(
-                            "Constant",
-                            &[("value", Value::string(s)), ("kind", Value::none())],
-                            Some(p_sp),
-                        ));
+                        if let Some((ref mut buf, ref mut span)) = pending_str {
+                            buf.push_str(&s);
+                            *span = span.merge(p_sp);
+                        } else {
+                            pending_str = Some((s, p_sp));
+                        }
                     }
                 } else {
+                    if let Some((buf, span)) = pending_str.take() {
+                        spec_values.push(self.classes.make(
+                            "Constant",
+                            &[("value", Value::string(buf)), ("kind", Value::none())],
+                            Some(span),
+                        ));
+                    }
                     spec_values.push(node);
                 }
+            }
+            if let Some((buf, span)) = pending_str.take() {
+                spec_values.push(self.classes.make(
+                    "Constant",
+                    &[("value", Value::string(buf)), ("kind", Value::none())],
+                    Some(span),
+                ));
             }
             let spec_sp = colon_sp.merge(spec_end);
             format_spec = self.classes.make(

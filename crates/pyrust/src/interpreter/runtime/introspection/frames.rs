@@ -26,6 +26,55 @@ pub(super) fn frame_builtins_for_globals(globals: &Value) -> Value {
     }
 }
 
+/// Synthesise a Python `code` object for a module (`<module>`) or class body
+/// frame from its compiled `FnCode`.
+pub(super) fn build_synthesized_code_from_fncode(
+    name: String,
+    fallback_filename: String,
+    fncode: &crate::bytecode::FnCode,
+    raw_code: Option<Rc<dyn std::any::Any>>,
+) -> Value {
+    let firstlineno = fncode.first_lineno as i64;
+    let (lines, positions) = build_code_lines_and_positions(fncode, firstlineno);
+    let linetable = code_obj::encode_linetable(&lines, firstlineno);
+    let co_filename = if !fncode.filename.is_empty() {
+        fncode.filename.to_string()
+    } else {
+        fallback_filename
+    };
+    code_obj::CodeBuild {
+        qualname: name.clone(),
+        name,
+        argcount: 0,
+        posonlyargcount: 0,
+        kwonlyargcount: 0,
+        nlocals: 0,
+        stacksize: fncode.num_regs as i64,
+        varnames: Vec::new(),
+        flags: 0,
+        filename: co_filename,
+        firstlineno,
+        consts: crate::bytecode::python_visible_consts(&fncode.consts)
+            .cloned()
+            .collect(),
+        names: fncode
+            .names
+            .iter()
+            .map(|n| Value::string(n.as_str()))
+            .collect(),
+        freevars: Vec::new(),
+        cellvars: Vec::new(),
+        code_bytes: Vec::new(),
+        linetable,
+        exceptiontable: Vec::new(),
+        lines,
+        positions,
+        raw_code,
+        exec_meta: None,
+    }
+    .build()
+}
+
 fn clamp_lasti_for_code(code: &Value, lasti: i64) -> i64 {
     if lasti < 0 {
         return lasti;
@@ -1704,50 +1753,21 @@ impl Interpreter {
                 .unwrap_or_else(|| "<unknown>".to_string());
             ("<module>".to_string(), filename)
         };
-        if let Some(code_ptr) = active_code.map(std::ptr::from_ref).or(saved_code_ptr) {
+        let script_code = view.script_code();
+        if let Some(code_ptr) = active_code
+            .map(std::ptr::from_ref)
+            .or(saved_code_ptr)
+            .or_else(|| script_code.map(Rc::as_ptr))
+        {
             // SAFETY: `code_ptr` points either to the active `FnCode`
-            // passed by the caller or at the suspended caller's live
-            // `FnCode` on `tramp_stack` / `gen_drive_stack`.
+            // passed by the caller, at the suspended caller's live
+            // `FnCode` on `tramp_stack` / `gen_drive_stack`, or at the
+            // script frame's owned `Rc<FnCode>`.
             let fncode = unsafe { &*code_ptr };
-            let firstlineno = fncode.first_lineno as i64;
-            let (lines, positions) = build_code_lines_and_positions(fncode, firstlineno);
-            let linetable = code_obj::encode_linetable(&lines, firstlineno);
-            let co_filename = if !fncode.filename.is_empty() {
-                fncode.filename.to_string()
-            } else {
-                filename
-            };
-            code_obj::CodeBuild {
-                qualname: name.clone(),
-                name,
-                argcount: 0,
-                posonlyargcount: 0,
-                kwonlyargcount: 0,
-                nlocals: 0,
-                stacksize: fncode.num_regs as i64,
-                varnames: Vec::new(),
-                flags: 0,
-                filename: co_filename,
-                firstlineno,
-                consts: crate::bytecode::python_visible_consts(&fncode.consts)
-                    .cloned()
-                    .collect(),
-                names: fncode
-                    .names
-                    .iter()
-                    .map(|n| Value::string(n.as_str()))
-                    .collect(),
-                freevars: Vec::new(),
-                cellvars: Vec::new(),
-                code_bytes: Vec::new(),
-                linetable,
-                exceptiontable: Vec::new(),
-                lines,
-                positions,
-                raw_code: None,
-                exec_meta: None,
-            }
-            .build()
+            let raw_code = script_code
+                .filter(|rc| std::ptr::eq(Rc::as_ptr(rc), code_ptr))
+                .map(|rc| Rc::clone(rc) as Rc<dyn std::any::Any>);
+            build_synthesized_code_from_fncode(name, filename, fncode, raw_code)
         } else {
             code_obj::code_with_loc(name, 0, Vec::new(), filename, 0)
         }

@@ -130,7 +130,7 @@ impl Interpreter {
             regs_len,
             no_fast_locals,
             Rc::clone(&self.env),
-            std::sync::Arc::clone(&code.code.filename),
+            Rc::clone(&code.code),
         ));
         let regs_slice = unsafe { RegSlice::from_raw(regs_ptr.as_ptr(), regs_len) };
         // `SETUP_ANNOTATIONS` is the module code's first instruction.
@@ -200,7 +200,7 @@ impl Interpreter {
             regs_len,
             Rc::clone(&local_index),
             Rc::clone(&self.env),
-            std::sync::Arc::clone(&code.filename),
+            Rc::clone(&code),
         ));
         let regs_slice = unsafe { RegSlice::from_raw(regs_ptr.as_ptr(), regs_len) };
         let vm_result = self.run_script_bytecode_with_hooks(&code, regs_slice, cells_slice);
@@ -353,7 +353,7 @@ impl Interpreter {
             regs_len,
             Rc::clone(&local_index),
             Rc::clone(&self.env),
-            std::sync::Arc::clone(&code.filename),
+            Rc::clone(&code),
         ));
         let regs_slice = unsafe { RegSlice::from_raw(regs_ptr.as_ptr(), regs_len) };
         let namespace_mirror_guard =
@@ -404,7 +404,7 @@ impl Interpreter {
             regs_len,
             Rc::clone(&local_index),
             Rc::clone(&self.env),
-            std::sync::Arc::clone(&code.filename),
+            Rc::clone(code),
         ));
         let regs_slice = unsafe { RegSlice::from_raw(regs_ptr.as_ptr(), regs_len) };
         let namespace_mirror_guard =
@@ -466,7 +466,7 @@ impl Interpreter {
                     regs_len,
                     Rc::clone(&local_index),
                     Rc::clone(&self.env),
-                    std::sync::Arc::clone(&code.filename),
+                    Rc::clone(&code),
                 ));
                 let regs_slice = unsafe { RegSlice::from_raw(regs_ptr.as_ptr(), regs_len) };
                 let namespace_mirror_guard =
@@ -508,7 +508,7 @@ impl Interpreter {
                     regs_len,
                     Rc::clone(&local_index),
                     Rc::clone(&self.env),
-                    std::sync::Arc::clone(&code.filename),
+                    Rc::clone(&code),
                 ));
                 let regs_slice = unsafe { RegSlice::from_raw(regs_ptr.as_ptr(), regs_len) };
                 let namespace_mirror_guard =
