@@ -88,7 +88,7 @@ fn min_max_primitive_slice(items: &[Value], is_max: bool) -> Option<Result<Value
             }
             // The interpreter-free comparator cannot see a PyInstance nested
             // inside a list/tuple.  Retry only that TypeError through
-            // `min_max_compare`; semantic failures such as RecursionError
+            // `min_max_take`; semantic failures such as RecursionError
             // must propagate without a second comparison pass.
             Err(error) => {
                 if matches!(error.kind(), pyrust_core::PyErrorKind::Named(class, _) if class.as_ref() == "TypeError")
@@ -102,20 +102,38 @@ fn min_max_primitive_slice(items: &[Value], is_max: bool) -> Option<Result<Value
     Some(Ok(best.clone()))
 }
 
-fn min_max_compare(
+/// Whether `candidate` replaces `best`: `candidate > best` for `max`,
+/// `candidate < best` for `min`.
+///
+/// A user-class operand gets CPython's single `PyObject_RichCompareBool(item,
+/// best, op)` (forward dunder, then the reflected one on `NotImplemented`);
+/// the three-way comparator would add a second `best OP item` probe and
+/// double-count user `__lt__` / `__gt__` calls.  Comparison protocol
+/// ownership otherwise stays in the runtime: its first branch is still the
+/// interpreter-free primitive comparator.
+fn min_max_take(
     interp: &mut crate::Interpreter,
     candidate: &Value,
     best: &Value,
     is_max: bool,
-) -> Result<std::cmp::Ordering> {
-    // Comparison protocol ownership stays in the runtime.  Its first branch
-    // is still the interpreter-free primitive comparator; only a failed
-    // concrete sequence comparison enters user-dispatching lexicography.
-    if is_max {
-        interp.richcmp_order_gt(candidate, best)
-    } else {
-        interp.richcmp_order(candidate, best)
+) -> Result<bool> {
+    if matches!(candidate.kind(), ValueKind::PyInstance(_))
+        || matches!(best.kind(), ValueKind::PyInstance(_))
+    {
+        let op = if is_max { BinaryOp::Gt } else { BinaryOp::Lt };
+        let result = interp.eval_binary(candidate.clone(), op, best.clone())?;
+        return interp.truthy_value(&result);
     }
+    let ordering = if is_max {
+        interp.richcmp_order_gt(candidate, best)?
+    } else {
+        interp.richcmp_order(candidate, best)?
+    };
+    Ok(if is_max {
+        ordering == std::cmp::Ordering::Greater
+    } else {
+        ordering == std::cmp::Ordering::Less
+    })
 }
 
 fn min_max_sequence_fast(value: &Value, is_max: bool) -> Option<Result<Value>> {
@@ -159,7 +177,7 @@ fn min_max_positional(
             // CPython: `PyObject_RichCompareBool(item, best, op)` — exactly one
             // `item OP best` rich comparison (forward dunder, then the
             // reflected one on `NotImplemented`) and a truthiness test.  The
-            // three-way `min_max_compare` would add a second `best OP item`
+            // three-way comparator would add a second `best OP item`
             // probe whenever the first answer is false.
             let op = if is_max { BinaryOp::Gt } else { BinaryOp::Lt };
             let result = interp.eval_binary(candidate.clone(), op, best.clone())?;
@@ -254,10 +272,7 @@ fn min_max_impl(
                     value: candidate_value.clone(),
                 }],
             )?;
-            let ordering = min_max_compare(interp, &candidate_key, &best_key, is_max)?;
-            if (is_max && ordering == std::cmp::Ordering::Greater)
-                || (!is_max && ordering == std::cmp::Ordering::Less)
-            {
+            if min_max_take(interp, &candidate_key, &best_key, is_max)? {
                 best_key = candidate_key;
                 best_value = candidate_value;
             }
@@ -297,15 +312,9 @@ fn min_max_impl(
                 if result_error.is_some() {
                     return best;
                 }
-                let comparison = min_max_compare(interp, &candidate.0, &best.0, is_max);
-                match comparison {
-                    Ok(ordering)
-                        if (is_max && ordering == std::cmp::Ordering::Greater)
-                            || (!is_max && ordering == std::cmp::Ordering::Less) =>
-                    {
-                        candidate
-                    }
-                    Ok(_) => best,
+                match min_max_take(interp, &candidate.0, &best.0, is_max) {
+                    Ok(true) => candidate,
+                    Ok(false) => best,
                     Err(error) => {
                         result_error = Some(error);
                         best
@@ -325,15 +334,9 @@ fn min_max_impl(
                 if result_error.is_some() {
                     return best;
                 }
-                let comparison = min_max_compare(interp, &candidate, &best, is_max);
-                match comparison {
-                    Ok(ordering)
-                        if (is_max && ordering == std::cmp::Ordering::Greater)
-                            || (!is_max && ordering == std::cmp::Ordering::Less) =>
-                    {
-                        candidate
-                    }
-                    Ok(_) => best,
+                match min_max_take(interp, &candidate, &best, is_max) {
+                    Ok(true) => candidate,
+                    Ok(false) => best,
                     Err(error) => {
                         result_error = Some(error);
                         best

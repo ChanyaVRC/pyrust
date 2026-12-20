@@ -383,12 +383,47 @@ pub(super) fn flush(args: &[ExpandedCallArg], fn_name: &str) -> Result<Value> {
 }
 
 /// CPython's `StringIO.__next__` closed-file error omits the trailing period.
-pub(super) fn next(args: &[ExpandedCallArg], fn_name: &str) -> Result<Value> {
+///
+/// Only the exact type reads its buffer directly (`stringio_iternext`); a
+/// subclass is iterated through `self.readline()` so an overriding
+/// `readline` is honoured.
+pub(super) fn next(
+    interp: &mut Interpreter,
+    args: &[ExpandedCallArg],
+    fn_name: &str,
+) -> Result<Value> {
     let inst = expect_self(args, fn_name)?;
+    if !is_exact_stringio(&inst) {
+        let line =
+            crate::builtin_modules::bz2::support::method(interp, &args[0].value, "readline", &[])?;
+        let Some(text) = str_text(&line) else {
+            return Err(PyError::named(
+                "OSError",
+                format!(
+                    "readline() should have returned a str object, not '{}'",
+                    crate::interpreter::error_type_name_str(&line)
+                ),
+            ));
+        };
+        if text.is_empty() {
+            return Err(PyError::named("StopIteration", String::new()));
+        }
+        return Ok(line);
+    }
     match string_buffer::next_line(&inst, fn_name)? {
         Some(line) => Ok(line),
         None => Err(PyError::named("StopIteration", String::new())),
     }
+}
+
+/// `Py_IS_TYPE(self, &PyStringIO_Type)`: the class built for `io.StringIO`
+/// itself rather than a user subclass.
+pub(crate) fn is_exact_stringio(inst: &Rc<RefCell<PyInstance>>) -> bool {
+    inst.try_borrow().is_ok_and(|inst| {
+        inst.class
+            .try_borrow()
+            .is_ok_and(|class| class.error_name == Some("_io.StringIO"))
+    })
 }
 
 // ── Attributes ───────────────────────────────────────────────────────────────

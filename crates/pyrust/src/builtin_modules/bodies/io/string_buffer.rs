@@ -352,7 +352,7 @@ fn reserve(buf: &mut String, capacity: usize) -> Result<()> {
         .map_err(|_| PyError::named("MemoryError", String::new()))
 }
 
-static STRINGIO_STATE_OPS: InlineNativeStateOps = InlineNativeStateOps {
+pub(super) static STRINGIO_STATE_OPS: InlineNativeStateOps = InlineNativeStateOps {
     is_internal_storage: true,
     copy_storage: Some(stringio_copy_storage),
     loop_step: Some(stringio_loop_step),

@@ -1045,7 +1045,13 @@ fn native_step_class_stamp(
     class: &Rc<RefCell<PyClass>>,
     expected: &'static str,
 ) -> Option<(u64, u64)> {
-    let class_version = class.try_borrow().ok()?.mutation_version.get();
+    let class_version = {
+        let class = class.try_borrow().ok()?;
+        if !crate::builtin_modules::io::loop_step_admits_class(expected, &class) {
+            return None;
+        }
+        class.mutation_version.get()
+    };
     let next = lookup_class_attr(class, "__next__")?;
     let ValueKind::BuiltinFunction(name) = next.kind() else {
         return None;
