@@ -135,33 +135,15 @@ impl Interpreter {
             // `NameError`, every other error propagates. Never cacheable.
             _ => {
                 let provider = builtins_value.clone();
-                let key = Value::string(name);
-                match crate::builtin_modules::operator::getitem_value(self, provider, key) {
-                    Ok(value) => Ok(GlobalResolution {
+                match self.load_name_from_mapping_locals(&provider, name)? {
+                    Some(value) => Ok(GlobalResolution {
                         value,
                         cache: GlobalResolutionCache::None,
                     }),
-                    Err(err) if is_key_error(&err) => Err(undefined_name(name)),
-                    Err(err) => Err(err),
+                    None => Err(undefined_name(name)),
                 }
             }
         }
-    }
-}
-
-/// Whether `err` is a `KeyError` (or a subclass of it).
-fn is_key_error(err: &PyError) -> bool {
-    use crate::interpreter::class_is_builtin_exception_subclass as is_subclass;
-    match err.kind() {
-        pyrust_core::PyErrorKind::KeyError(_) => true,
-        pyrust_core::PyErrorKind::Named(class, _) => class.as_ref() == "KeyError",
-        pyrust_core::PyErrorKind::Class(class, _) => is_subclass(class, "KeyError"),
-        pyrust_core::PyErrorKind::Raised(exc) => match exc.kind() {
-            ValueKind::PyInstance(inst) => is_subclass(&inst.borrow().class, "KeyError"),
-            ValueKind::PyClass(class) => is_subclass(class, "KeyError"),
-            _ => false,
-        },
-        _ => false,
     }
 }
 
