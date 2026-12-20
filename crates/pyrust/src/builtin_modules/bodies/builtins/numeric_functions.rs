@@ -474,8 +474,9 @@ pyrust_module! {
                     Some(inv) => {
                         // inv is in [0, |modulus|).  Adjust for negative modulus:
                         // Python semantics: result has the same sign as modulus.
+                        // Widen to i128 so `modulus == i64::MIN` cannot overflow.
                         let result = if modulus < 0 && inv != 0 {
-                            inv - modulus.unsigned_abs() as i64
+                            ((inv as i128) + (modulus as i128)) as i64
                         } else {
                             inv
                         };

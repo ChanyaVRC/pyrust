@@ -99,7 +99,7 @@ pyrust_module! {
                 }
             }
             NumKind::Float(v) => match ndigits_i32 {
-                None => Ok(Value::int(py_round_half_even_checked(v)?)),
+                None => py_round_half_even_checked(v),
                 Some(n) => round_float_ndigits(v, n),
             },
             NumKind::Other => {
@@ -146,7 +146,7 @@ pyrust_module! {
                             _ => Ok(Value::bigint(b.clone())),
                         },
                         ValueKind::Float(v) => return match ndigits_i32_coerced {
-                            None => Ok(Value::int(py_round_half_even_checked(v)?)),
+                            None => py_round_half_even_checked(v),
                             Some(n) => round_float_ndigits(v, n),
                         },
                         _ => {}
