@@ -64,6 +64,7 @@ impl Interpreter {
         pyrust_core::record_traceback_frame(pyrust_core::FrameInfo {
             filename: tb_filename,
             lineno: tb_lineno,
+            first_lineno: code.first_lineno,
             source_line: None,
             funcname,
             globals: Some(pyrust_core::FrameGlobals::for_environment(&function.env)),

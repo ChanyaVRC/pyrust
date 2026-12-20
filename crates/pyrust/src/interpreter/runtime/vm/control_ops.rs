@@ -1015,7 +1015,8 @@ impl Interpreter {
                 } else {
                     st.tramp_base
                 };
-                if self.tramp_stack.len() > floor
+                if self.vm_hooks_flags & VM_HOOK_PROFILE == 0
+                    && self.tramp_stack.len() > floor
                     && self
                         .tramp_stack
                         .last()

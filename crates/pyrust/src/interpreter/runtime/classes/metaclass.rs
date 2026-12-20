@@ -310,6 +310,7 @@ impl Interpreter {
             pyrust_core::record_traceback_frame(pyrust_core::FrameInfo {
                 filename: class_code.filename.clone(),
                 lineno: tb_lineno,
+                first_lineno: class_code.first_lineno,
                 source_line: None,
                 funcname: class_display_name,
                 globals: Some(pyrust_core::FrameGlobals::for_environment(&class_env_rc)),

@@ -378,6 +378,7 @@ fn record_exec_string_frame(
         pyrust_core::record_traceback_frame(pyrust_core::FrameInfo {
             filename: filename.clone(),
             lineno,
+            first_lineno: 1,
             source_line: None,
             funcname: std::sync::Arc::from("<module>"),
             globals: Some(pyrust_core::FrameGlobals::for_environment(&interp.env)),

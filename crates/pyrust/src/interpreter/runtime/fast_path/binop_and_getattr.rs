@@ -350,6 +350,8 @@ impl Interpreter {
     pub(super) fn exec_binop_eval_slow(
         &mut self,
         regs: &mut RegSlice,
+        code: &crate::bytecode::FnCode,
+        cache_slot: usize,
         dst: crate::bytecode::Reg,
         lhs: crate::bytecode::Reg,
         op: BinaryOp,
@@ -358,7 +360,18 @@ impl Interpreter {
     ) -> Result<()> {
         let l = vm_read(regs, lhs, num_locals)?;
         let r = vm_read(regs, rhs, num_locals)?;
-        regs[dst as usize] = self.eval_binary(l, op, r)?;
+        let cur_line = code.line_at(cache_slot);
+        let pushed_line = cur_line != 0;
+        if pushed_line {
+            self.cold
+                .call_site_lines
+                .push((regs.non_null_ptr().as_ptr(), cur_line));
+        }
+        let result = self.eval_binary(l, op, r);
+        if pushed_line {
+            self.cold.call_site_lines.pop();
+        }
+        regs[dst as usize] = result?;
         Ok(())
     }
 
@@ -383,7 +396,7 @@ impl Interpreter {
             cache_slot,
             crate::bytecode::BinOpCacheEntry::Megamorphic,
         );
-        self.exec_binop_eval_slow(regs, dst, lhs, op, rhs, num_locals)
+        self.exec_binop_eval_slow(regs, code, cache_slot, dst, lhs, op, rhs, num_locals)
     }
 
     /// Execute a validated `UserDunderCacheEntry::NativeHit` comparison dunder
@@ -607,7 +620,18 @@ impl Interpreter {
         }
         let l = vm_read(regs, lhs, num_locals)?;
         let r = vm_read(regs, rhs, num_locals)?;
-        regs[dst as usize] = self.eval_binary(l, op, r)?;
+        let cur_line = code.line_at(cache_slot);
+        let pushed_line = cur_line != 0;
+        if pushed_line {
+            self.cold
+                .call_site_lines
+                .push((regs.non_null_ptr().as_ptr(), cur_line));
+        }
+        let result = self.eval_binary(l, op, r);
+        if pushed_line {
+            self.cold.call_site_lines.pop();
+        }
+        regs[dst as usize] = result?;
         Ok(None)
     }
 
@@ -698,7 +722,7 @@ impl Interpreter {
                     // op): site is still Float/Float, so keep the Specialized
                     // state and fall through to eval_binary for this edge case.
                     return self
-                        .exec_binop_eval_slow(regs, dst, lhs, op, rhs, num_locals)
+                        .exec_binop_eval_slow(regs, code, cache_slot, dst, lhs, op, rhs, num_locals)
                         .map(|()| None);
                 }
                 // Actual type mismatch: deopt to Megamorphic.
@@ -720,7 +744,7 @@ impl Interpreter {
                     // site is still mixed-numeric, so keep Specialized and fall
                     // through to eval_binary for this invocation.
                     return self
-                        .exec_binop_eval_slow(regs, dst, lhs, op, rhs, num_locals)
+                        .exec_binop_eval_slow(regs, code, cache_slot, dst, lhs, op, rhs, num_locals)
                         .map(|()| None);
                 }
                 // Actual type mismatch: deopt to Megamorphic.
@@ -741,7 +765,7 @@ impl Interpreter {
                     // fall through to eval_binary which will raise the proper
                     // TypeError.
                     return self
-                        .exec_binop_eval_slow(regs, dst, lhs, op, rhs, num_locals)
+                        .exec_binop_eval_slow(regs, code, cache_slot, dst, lhs, op, rhs, num_locals)
                         .map(|()| None);
                 }
                 // Type mismatch: deopt.
@@ -764,15 +788,25 @@ impl Interpreter {
         &mut self,
         fget: Rc<pyrust_core::UserFunction>,
         receiver: Value,
+        regs_ptr: *mut Value,
+        cur_line: u32,
     ) -> Result<Value> {
-        self.call_user_function_expanded(
+        let pushed_line = cur_line != 0;
+        if pushed_line {
+            self.cold.call_site_lines.push((regs_ptr, cur_line));
+        }
+        let result = self.call_user_function_expanded(
             fget,
             &[ExpandedCallArg {
                 name: None,
                 value: receiver,
             }],
             &[],
-        )
+        );
+        if pushed_line {
+            self.cold.call_site_lines.pop();
+        }
+        result
     }
 
     /// Full `Insn::GetAttr` body: the InstanceAttr / ClassAttr inline-cache hit
@@ -1122,7 +1156,18 @@ impl Interpreter {
                 if obj_val.is_builtin_object() {
                     Self::publish_frame_line_for_attr(&obj_val, name.as_ref(), code, pc - 1);
                 }
-                let result = self.get_attr(&obj_val, name)?;
+                let cur_line = code.line_at(pc - 1);
+                let pushed_line = cur_line != 0;
+                if pushed_line {
+                    self.cold
+                        .call_site_lines
+                        .push((regs.non_null_ptr().as_ptr(), cur_line));
+                }
+                let result = self.get_attr(&obj_val, name);
+                if pushed_line {
+                    self.cold.call_site_lines.pop();
+                }
+                let result = result?;
                 regs[dst as usize] = result;
                 // Fill the cache after the slow path.  `fill_get_attr_cache` is
                 // `#[inline(always)]`, so this is byte-identical to the old
@@ -1152,7 +1197,12 @@ impl Interpreter {
         if let Some((fget, receiver)) =
             self.exec_get_attr_or_property(regs, code, pc, dst, obj, name_idx, num_locals)?
         {
-            regs[dst as usize] = self.call_property_getter_slow(fget, receiver)?;
+            regs[dst as usize] = self.call_property_getter_slow(
+                fget,
+                receiver,
+                regs.non_null_ptr().as_ptr(),
+                code.line_at(pc - 1),
+            )?;
         }
         Ok(())
     }

@@ -1613,7 +1613,19 @@ impl Interpreter {
             TrampEnter::Fallback(()) => {}
             other => return Ok(other),
         }
-        match self.exec_binop_eval_slow(st.regs, dst, lhs, op, rhs, *st.num_locals) {
+        // SAFETY: `*st.code_ptr` borrows the active caller frame's live `FnCode`.
+        let code = unsafe { &**st.code_ptr };
+        let cache_slot = (*st.pc).wrapping_sub(1);
+        match self.exec_binop_eval_slow(
+            st.regs,
+            code,
+            cache_slot,
+            dst,
+            lhs,
+            op,
+            rhs,
+            *st.num_locals,
+        ) {
             Ok(()) => Ok(TrampEnter::Fallback(())),
             Err(e) => Ok(TrampEnter::VmErr(e)),
         }

@@ -522,6 +522,7 @@ pub(crate) fn chained_exc_frames(
             pyrust_core::FrameInfo {
                 filename: std::sync::Arc::from(node_filename),
                 lineno,
+                first_lineno: 0,
                 source_line,
                 funcname: std::sync::Arc::from(&funcname[..]),
                 // Reconstructed only for formatted chained-exception output.

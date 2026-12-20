@@ -132,7 +132,18 @@ impl Interpreter {
                 code.names.len()
             ))
         })?;
-        self.assign_attr(obj_val.clone(), name, val_val)?;
+        let cur_line = code.line_at(site_pc);
+        let pushed_line = cur_line != 0;
+        if pushed_line {
+            self.cold
+                .call_site_lines
+                .push((regs.non_null_ptr().as_ptr(), cur_line));
+        }
+        let result = self.assign_attr(obj_val.clone(), name, val_val);
+        if pushed_line {
+            self.cold.call_site_lines.pop();
+        }
+        result?;
         // Fill / update the cache after the slow path.  A deoptimized site
         // stays generic until its `Megamorphic` cooldown runs out (#3674).
         if code
