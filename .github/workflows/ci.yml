@@ -5,6 +5,7 @@ on:
     branches:
       - master
   pull_request:
+  workflow_dispatch:
 
 permissions:
   contents: read
@@ -79,6 +80,7 @@ jobs:
         os:
           - ubuntu-24.04
           - windows-latest
+          - macos-latest
 
     steps:
       - name: Checkout
@@ -104,13 +106,20 @@ jobs:
       # exhaust the 16 GB ubuntu runner, which then thrashes until it stops
       # responding ("The hosted runner lost communication with the server").
       # Build the test targets one at a time first; the test step below then
-      # only runs them.
-      - name: Build tests (serialized on Linux)
-        if: runner.os == 'Linux'
+      # only runs them. macOS runners have only 7 GB of RAM, so they need the
+      # same treatment.
+      - name: Build tests (serialized on Linux/macOS)
+        if: runner.os != 'Windows'
         run: cargo test --no-run --verbose --jobs 1
 
-      - name: Run unit and integration tests
-        run: cargo test --verbose
+      # `compare_against_python_reference_for_all_py_tests` (tests/parity_compare.rs)
+      # is skipped here because the dedicated `parity` job (every OS) and
+      # `parity-release` job already run it; running it here too would execute
+      # the full CPython-vs-PyRust sweep twice per OS. `--skip` is a libtest
+      # filter applied to each test binary, so binaries without that test are
+      # unaffected.
+      - name: Run unit and integration tests (parity runs in its own job)
+        run: cargo test --verbose -- --skip compare_against_python_reference_for_all_py_tests
 
   parity:
     runs-on: ${{ matrix.os }}
@@ -120,6 +129,7 @@ jobs:
         os:
           - ubuntu-24.04
           - windows-latest
+          - macos-latest
 
     steps:
       - name: Checkout
@@ -141,3 +151,42 @@ jobs:
 
       - name: Run Python parity test
         run: cargo test --test parity_compare --verbose
+
+  # Shipped binaries are built with `lto = "fat"` + `codegen-units = 1`
+  # (Cargo.toml [profile.release]); the jobs above only exercise the debug
+  # profile. This runs the same CPython-vs-PyRust sweep against the release
+  # profile so optimizer/unsafe fast-path bugs that only appear under fat LTO
+  # are caught.
+  parity-release:
+    runs-on: ubuntu-24.04
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Setup Rust
+        uses: dtolnay/rust-toolchain@stable
+
+      - name: Cache Rust dependencies
+        uses: Swatinem/rust-cache@v2
+
+      - name: Setup Python
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.12.3"
+
+      - name: Run Python parity test (release profile)
+        run: cargo test --release --test parity_compare --verbose
+
+  tools-tests:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Setup Python
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.12.3"
+
+      - name: Run benchmark tooling unit tests
+        run: python -m unittest discover -s tools -p "test_*.py" -v
