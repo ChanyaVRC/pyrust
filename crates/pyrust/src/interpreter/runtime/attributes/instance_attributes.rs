@@ -438,19 +438,7 @@ impl Interpreter {
         // exception bases (BaseException has tp_dictoffset in CPython, mirrored
         // here by slots: None on the built-in exception classes).
         {
-            let has_slots = class.borrow().slots.is_some();
-            if has_slots
-                && !mro_slot_allows(&class, "__dict__")
-                && !mro_slot_allows(&class, name)
-                && !mro_has_unslotted_ancestor(&class)
-            {
-                let class_name =
-                    pyrust_core::error_type_name(&Value::py_instance(Rc::clone(&instance)));
-                return Err(pyrust_core::py_err!(
-                    "AttributeError",
-                    "'{class_name}' object has no attribute '{name}'"
-                ));
-            }
+            reject_dictless_slot_write(&class, &instance, name)?;
         }
         // Issue #1942: `instance.__dict__ = {...}` replaces the backing attrs
         // map wholesale rather than storing an attribute named "__dict__".

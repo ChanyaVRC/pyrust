@@ -431,19 +431,7 @@ impl Interpreter {
         // a single unslotted ancestor reintroduces `__dict__` for all
         // subclasses (CPython rule).
         {
-            let has_slots = class.borrow().slots.is_some();
-            if has_slots
-                && !mro_slot_allows(&class, "__dict__")
-                && !mro_slot_allows(&class, name)
-                && !mro_has_unslotted_ancestor(&class)
-            {
-                let class_name =
-                    pyrust_core::error_type_name(&Value::py_instance(Rc::clone(instance)));
-                return Err(pyrust_core::py_err!(
-                    "AttributeError",
-                    "'{class_name}' object has no attribute '{name}'"
-                ));
-            }
+            reject_dictless_slot_write(&class, instance, name)?;
         }
         // Issue #1942: `instance.__dict__ = {...}` replaces the backing
         // attrs map wholesale rather than storing an attribute named
@@ -555,6 +543,12 @@ impl Interpreter {
                 "AttributeError",
                 "attribute '{name}' of 'type' objects is not writable"
             ));
+        }
+        // `type.__bases__` is a data descriptor on `type`: assignment
+        // re-parents the class (CPython `type_set_bases`) instead of writing
+        // a `__bases__` entry into the class dict.
+        if name == "__bases__" {
+            return self.assign_class_bases(class, &value);
         }
         // Issue #1970: __name__ is a type-level descriptor on `type` in
         // CPython — assigning it renames the class (updating the field the

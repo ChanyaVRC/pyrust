@@ -32,6 +32,7 @@ include!("attributes/protocol_attributes.rs");
 include!("attributes/attribute_cache_policy.rs");
 include!("attributes/function_attributes.rs");
 include!("attributes/class_attributes.rs");
+include!("attributes/class_bases_assignment.rs");
 include!("attributes/instance_attributes.rs");
 include!("attributes/attribute_assignment.rs");
 include!("attributes/attribute_deletion.rs");

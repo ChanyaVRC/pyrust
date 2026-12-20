@@ -539,6 +539,14 @@ impl Interpreter {
                 "attribute '{name}' of 'type' objects is not writable"
             ));
         }
+        // CPython's `check_set_special_type_attr` refuses to delete
+        // `__bases__` even on heap types.
+        if name == "__bases__" {
+            return Err(pyrust_core::type_err!(
+                "cannot delete '__bases__' attribute of immutable type '{}'",
+                class.borrow().name
+            ));
+        }
         if name == "__abstractmethods__"
             && !class.borrow().attrs.contains_key("__abstractmethods__")
         {

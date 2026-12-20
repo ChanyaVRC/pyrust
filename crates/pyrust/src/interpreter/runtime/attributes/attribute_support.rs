@@ -382,3 +382,40 @@ fn bound_method_common_attr(
         }
     }
 }
+
+/// Reject `obj.name = value` on a dict-less `__slots__` instance when `name`
+/// has no live member descriptor to receive it.
+///
+/// A slot whose member descriptor is installed is written by the
+/// data-descriptor step before this runs.  Arriving here means the name is not
+/// a slot, or class mutation replaced its descriptor with a plain class
+/// attribute (`Cls.a = 5`).  With no instance `__dict__` to shadow it,
+/// CPython reports the class attribute as read-only, or the name as absent.
+fn reject_dictless_slot_write(
+    class: &Rc<RefCell<PyClass>>,
+    instance: &Rc<RefCell<PyInstance>>,
+    name: &str,
+) -> Result<()> {
+    if class.borrow().slots.is_none()
+        || mro_slot_allows(class, "__dict__")
+        || mro_has_unslotted_ancestor(class)
+    {
+        return Ok(());
+    }
+    let shadowed = lookup_class_attr(class, name).is_some();
+    if !shadowed && mro_slot_allows(class, name) {
+        return Ok(());
+    }
+    let class_name = pyrust_core::error_type_name(&Value::py_instance(Rc::clone(instance)));
+    Err(if shadowed {
+        pyrust_core::py_err!(
+            "AttributeError",
+            "'{class_name}' object attribute '{name}' is read-only"
+        )
+    } else {
+        pyrust_core::py_err!(
+            "AttributeError",
+            "'{class_name}' object has no attribute '{name}'"
+        )
+    })
+}
