@@ -848,6 +848,9 @@ define_reexport_shims! {
     },
 
     _decimal {
+        constants {
+            "__name__" => Value::string("decimal"),
+        }
         init(interp, module) {
             copy_all_from(interp, "decimal", module)
         }

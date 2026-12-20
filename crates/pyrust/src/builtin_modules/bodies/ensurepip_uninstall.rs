@@ -3,12 +3,31 @@
 //
 // Reference: <https://docs.python.org/3.12/library/ensurepip.html>
 
+use std::cell::RefCell;
+use std::rc::Rc;
+
 use pyrust_derive::pyrust_module;
 
 use crate::error::Result;
 use crate::interpreter::builtin_args::PyValue;
 use crate::interpreter::{ExpandedCallArg, Interpreter, render_instance_str};
-use crate::value::Value;
+use crate::value::{PyModule, Value};
+
+/// Post-load initialization: bind CPython's `Lib/ensurepip/_uninstall.py`
+/// module-level imports (`argparse`, `ensurepip`, `sys`).
+pub(crate) fn post_load_init(
+    interp: &mut Interpreter,
+    module: &Rc<RefCell<PyModule>>,
+) -> Result<()> {
+    let argparse_mod = interp.load_module("argparse")?;
+    let ensurepip_mod = interp.load_module("ensurepip")?;
+    let sys_mod = interp.load_module("sys")?;
+    let mut m = module.borrow_mut();
+    m.insert_attr("argparse".to_string(), argparse_mod);
+    m.insert_attr("ensurepip".to_string(), ensurepip_mod);
+    m.insert_attr("sys".to_string(), sys_mod);
+    Ok(())
+}
 
 fn call_kw(
     interp: &mut Interpreter,
