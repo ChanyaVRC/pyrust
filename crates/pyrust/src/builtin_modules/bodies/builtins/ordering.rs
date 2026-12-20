@@ -30,10 +30,7 @@ pyrust_module! {
         };
         let key_fn = key.as_value().filter(|v| !v.is_none()).cloned();
         let source = iterable.0;
-        let mut items = match _interp.collect_mapping_proxy_with_length_hint(source)? {
-            Some(items) => items,
-            None => _interp.collect_iterable(source)?,
-        };
+        let mut items = _interp.collect_sequence_constructor_iterable(source)?;
         if let Some(kfn) = key_fn {
             let mut keyed: Vec<(Value, Value)> = Vec::with_capacity(items.len());
             for v in std::mem::take(&mut items) {

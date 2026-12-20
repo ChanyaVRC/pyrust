@@ -19,8 +19,26 @@ impl Interpreter {
         if let Some(items) = self.collect_mapping_proxy_with_length_hint(val)? {
             return Ok(items);
         }
+        if self.instance_has_length_hint_slot(val) {
+            let iterator = make_iterator(self, val)?;
+            let _ = self.object_length_hint(val, 8)?;
+            return self.collect_iterator(&iterator);
+        }
         self.probe_reverse_getitem_length_hint(val)?;
         self.collect_iterable(val)
+    }
+
+    /// True if `val` is a `PyInstance` whose class defines `__len__` or
+    /// `__length_hint__`, so sized sequence consumers (`list`, `tuple`,
+    /// `list.extend`, `sorted`) must invoke `PyObject_LengthHint` after
+    /// acquiring the iterator (CPython `list_extend` ordering).
+    pub(crate) fn instance_has_length_hint_slot(&self, val: &Value) -> bool {
+        let ValueKind::PyInstance(instance) = val.kind() else {
+            return false;
+        };
+        let class = Rc::clone(&instance.borrow().class);
+        lookup_class_attr(&class, "__len__").is_some()
+            || lookup_class_attr(&class, "__length_hint__").is_some()
     }
 
     /// Acquire an object-backed mappingproxy's delegated iterator, then probe

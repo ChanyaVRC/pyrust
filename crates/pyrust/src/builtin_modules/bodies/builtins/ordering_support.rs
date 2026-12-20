@@ -264,6 +264,27 @@ fn min_max_impl(
         }
         return Ok(best_value);
     }
+    if key_fn.is_none() && positional.len() == 1 {
+        let mut iterator = ConsumerIterator::new(interp, &positional[0].value)?;
+        let Some(mut best_value) = iterator.next(interp)? else {
+            if let Some(default) = default_value {
+                return Ok(default);
+            }
+            return Err(PyError::named(
+                "ValueError",
+                format!("{fn_name}() iterable argument is empty"),
+            ));
+        };
+        while let Some(candidate_value) = iterator.next(interp)? {
+            let ordering = min_max_compare(interp, &candidate_value, &best_value, is_max)?;
+            if (is_max && ordering == std::cmp::Ordering::Greater)
+                || (!is_max && ordering == std::cmp::Ordering::Less)
+            {
+                best_value = candidate_value;
+            }
+        }
+        return Ok(best_value);
+    }
     let items = if positional.len() == 1 {
         interp.collect_iterable(&positional[0].value)?
     } else {

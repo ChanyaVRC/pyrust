@@ -92,16 +92,37 @@ impl Interpreter {
             // Other types were already rejected by resolve_seq_index_pos.
             _ => 0,
         };
-        let stop = match args.get(2).map(|v| v.kind()) {
-            Some(ValueKind::Int(i)) => pyrust_builtins::sequence::normalise_index(i, len).min(len),
-            Some(ValueKind::Bool(b)) => {
-                pyrust_builtins::sequence::normalise_index(b as i64, len).min(len)
+        let stop = if type_name == "list" {
+            // CPython `list_index_impl` defaults omitted `stop` to
+            // `PY_SSIZE_T_MAX` and does not clamp an explicit `stop` down to
+            // the initial length, so a re-entrant `__eq__` that grows the list
+            // remains searchable up to `stop` (while shrinking stops as soon as
+            // `i >= items.len()`).
+            match args.get(2).map(|v| v.kind()) {
+                Some(ValueKind::Int(i)) => pyrust_builtins::sequence::normalise_index(i, len),
+                Some(ValueKind::Bool(b)) => {
+                    pyrust_builtins::sequence::normalise_index(b as i64, len)
+                }
+                Some(ValueKind::BigInt(b)) => {
+                    pyrust_builtins::sequence::normalise_bigint_index(b, len)
+                }
+                None => usize::MAX,
+                _ => usize::MAX,
             }
-            Some(ValueKind::BigInt(b)) => {
-                pyrust_builtins::sequence::normalise_bigint_index(b, len).min(len)
+        } else {
+            match args.get(2).map(|v| v.kind()) {
+                Some(ValueKind::Int(i)) => {
+                    pyrust_builtins::sequence::normalise_index(i, len).min(len)
+                }
+                Some(ValueKind::Bool(b)) => {
+                    pyrust_builtins::sequence::normalise_index(b as i64, len).min(len)
+                }
+                Some(ValueKind::BigInt(b)) => {
+                    pyrust_builtins::sequence::normalise_bigint_index(b, len).min(len)
+                }
+                None => len,
+                _ => len,
             }
-            None => len,
-            _ => len,
         };
         let stop = stop.max(start);
 
@@ -117,7 +138,11 @@ impl Interpreter {
                 start
             } else {
                 let outcome = receiver.list_with(|items| {
-                    for (offset, item) in items[start..stop].iter().enumerate() {
+                    let fast_stop = stop.min(items.len());
+                    if start >= fast_stop {
+                        return SeqIndexScan::NotFound;
+                    }
+                    for (offset, item) in items[start..fast_stop].iter().enumerate() {
                         let i = start + offset;
                         if !item.cannot_user_eq() {
                             return SeqIndexScan::NeedsDispatch(i);
@@ -176,7 +201,28 @@ impl Interpreter {
         Err(pyrust_core::value_err!(msg))
     }
 
-    /// `list.count(target)` / `tuple.count(target)` with correct `__eq__` dispatch.
+    /// `list.count(target)` with live-index walking so re-entrant `__eq__`
+    /// mutations (append, pop, clear, insert, del) follow CPython's
+    /// `list_count` (`for (i = 0; i < Py_SIZE(self); i++)`).
+    pub(super) fn call_list_count(&mut self, receiver: &Value, args: &[Value]) -> Result<Value> {
+        let target = args.first().ok_or_else(|| {
+            pyrust_core::type_err!("list.count() takes exactly one argument (0 given)")
+        })?;
+        let mut count: i64 = 0;
+        let mut i: usize = 0;
+        loop {
+            let Some(item) = receiver.list_with(|items| items.get(i).cloned()).flatten() else {
+                break;
+            };
+            if self.values_richcompare_eq(&item, target)? {
+                count += 1;
+            }
+            i += 1;
+        }
+        Ok(Value::int(count))
+    }
+
+    /// `tuple.count(target)` with correct `__eq__` dispatch.
     ///
     /// The `items` snapshot is taken by the caller for the same borrow-safety
     /// reason as `call_seq_index`.
