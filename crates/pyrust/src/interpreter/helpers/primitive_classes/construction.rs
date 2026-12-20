@@ -289,6 +289,19 @@ pub(crate) fn call_module_init(args: &[ExpandedCallArg]) -> Result<Value> {
         {
             let (name_str, doc_val) = parse_module_init_args(rest)?;
             let mut inst = instance.borrow_mut();
+            // Back `ModuleType` subclass instances with a real live `dict`
+            // (matching CPython's `PyModuleObject.md_dict`) so `mod.__dict__`
+            // is a genuine `dict` usable directly as `exec()`/`eval()` globals.
+            if !inst.attrs.is_dict_backed() {
+                let mut map = pyrust_core::PyDict::default();
+                for (k, v) in inst.attrs.iter() {
+                    map.insert(pyrust_core::PyKey::str_from(k.as_ref()), v.clone());
+                }
+                if !inst.attrs.is_dict_exposed() {
+                    inst.attrs.clear_inline();
+                }
+                inst.attrs.set_dict_ref(Value::dict(map));
+            }
             inst.attrs.insert("__name__", Value::string(&name_str));
             inst.attrs.insert("__doc__", doc_val);
             inst.attrs.insert("__package__", Value::none());
@@ -336,7 +349,7 @@ pub(crate) fn call_module_repr(args: &[ExpandedCallArg]) -> Result<Value> {
                     .is_some_and(|module| class_is_subclass_of(&instance.borrow().class, module))
             }) =>
         {
-            let repr = match instance.borrow().attrs.get("__name__") {
+            let repr = match instance.borrow().attrs.get_cloned("__name__") {
                 Some(v) if !v.is_unset() => format!("<module {}>", v.repr_raw()),
                 _ => "<module '?'>".to_string(),
             };

@@ -1970,16 +1970,18 @@ impl Interpreter {
     ) -> Result<Option<Value>> {
         {
             let (meta_parent_mod, meta_parent_path) = if let Some(parent) = parent_name {
-                let loaded_parent = if let Some(cached) = validate_import_cache_entry(
-                    parent,
-                    self.lookup_internal_import_registry(parent),
-                )? {
-                    cached
-                } else if let Some(cached) = self.lookup_sys_modules(parent)? {
-                    cached
-                } else {
-                    self.load_module(parent)?
-                };
+                // CPython 3.12 `_find_and_load_unlocked`: only import `parent`
+                // when `parent not in sys.modules`. If `sys.modules[parent]` is
+                // `None`, leave it in place so reading `parent.__path__` raises
+                // `ModuleNotFoundError("No module named '<name>'; '<parent>' is not a package")`.
+                let loaded_parent =
+                    if let Some(cached) = self.lookup_internal_import_registry(parent) {
+                        cached
+                    } else if let Some(cached) = self.lookup_import_registry(parent)? {
+                        cached
+                    } else {
+                        self.load_module(parent)?
+                    };
                 // Importing the parent may have populated `name` in `sys.modules`.
                 if let Some(cached) =
                     validate_import_cache_entry(name, self.lookup_internal_import_registry(name))?
@@ -1989,16 +1991,16 @@ impl Interpreter {
                 if let Some(cached) = self.lookup_sys_modules(name)? {
                     return Ok(Some(cached));
                 }
-                let active_parent = validate_import_cache_entry(
-                    parent,
-                    self.lookup_internal_import_registry(parent),
-                )?
-                .or(self.lookup_sys_modules(parent)?)
-                .unwrap_or(loaded_parent);
+                let active_parent = self
+                    .lookup_internal_import_registry(parent)
+                    .or(self.lookup_import_registry(parent)?)
+                    .unwrap_or(loaded_parent);
                 match self.get_attr(&active_parent, "__path__") {
                     Ok(p) => (Some(active_parent), p),
                     Err(err) if err.class_name_is("AttributeError") => {
-                        if crate::builtin_modules::is_builtin_module(name) {
+                        if !active_parent.is_none()
+                            && crate::builtin_modules::is_builtin_module(name)
+                        {
                             (Some(active_parent), Value::none())
                         } else {
                             return Err(PyError::import_error(
@@ -2069,22 +2071,32 @@ impl Interpreter {
             // `asyncio.windows_events` -> `asyncio.proactor_events`, #3898).
             if let Some((parent, _)) = name.rsplit_once('.')
                 && crate::builtin_modules::is_builtin_module(parent)
-                && validate_import_cache_entry(
-                    parent,
-                    self.lookup_internal_import_registry(parent),
-                )?
-                .is_none()
-                && self.lookup_sys_modules(parent)?.is_none()
             {
-                self.load_module(parent)?;
-                // Loading the parent may have eagerly loaded `name` itself.
-                if let Some(cached) =
-                    validate_import_cache_entry(name, self.lookup_internal_import_registry(name))?
-                {
-                    return Ok(cached);
-                }
-                if let Some(cached) = self.lookup_sys_modules(name)? {
-                    return Ok(cached);
+                let cached_parent = self
+                    .lookup_internal_import_registry(parent)
+                    .or(self.lookup_import_registry(parent)?);
+                match cached_parent {
+                    Some(parent_val) if parent_val.is_none() => {
+                        return Err(PyError::import_error(
+                            "ModuleNotFoundError",
+                            format!("No module named '{name}'; '{parent}' is not a package"),
+                            Some(name.to_string()),
+                        ));
+                    }
+                    Some(_) => {}
+                    None => {
+                        self.load_module(parent)?;
+                        // Loading the parent may have eagerly loaded `name` itself.
+                        if let Some(cached) = validate_import_cache_entry(
+                            name,
+                            self.lookup_internal_import_registry(name),
+                        )? {
+                            return Ok(cached);
+                        }
+                        if let Some(cached) = self.lookup_sys_modules(name)? {
+                            return Ok(cached);
+                        }
+                    }
                 }
             }
             // The `ModuleSpec` is built on first observation (issue #3851):
@@ -2180,11 +2192,13 @@ impl Interpreter {
         // Dotted names load parent packages first and search each child inside
         // its parent package's `__path__` (never falling back to `sys.path`).
         let (parent_module_value, search_entries) = if let Some(parent) = parent_name {
-            let loaded_parent = if let Some(cached) =
-                validate_import_cache_entry(parent, self.lookup_internal_import_registry(parent))?
-            {
+            // CPython 3.12 `_find_and_load_unlocked`: only import `parent` when
+            // `parent not in sys.modules`. If `sys.modules[parent]` is `None`,
+            // leave it in place so reading `parent.__path__` raises
+            // `ModuleNotFoundError("No module named '<name>'; '<parent>' is not a package")`.
+            let loaded_parent = if let Some(cached) = self.lookup_internal_import_registry(parent) {
                 cached
-            } else if let Some(cached) = self.lookup_sys_modules(parent)? {
+            } else if let Some(cached) = self.lookup_import_registry(parent)? {
                 cached
             } else {
                 self.load_module(parent)?
@@ -2201,10 +2215,10 @@ impl Interpreter {
             }
             // Re-read the active parent from `sys.modules` in case the parent's
             // `__init__.py` replaced its own entry.
-            let active_parent =
-                validate_import_cache_entry(parent, self.lookup_internal_import_registry(parent))?
-                    .or(self.lookup_sys_modules(parent)?)
-                    .unwrap_or(loaded_parent);
+            let active_parent = self
+                .lookup_internal_import_registry(parent)
+                .or(self.lookup_import_registry(parent)?)
+                .unwrap_or(loaded_parent);
             let Some(entries) = self.extract_package_search_entries(&active_parent)? else {
                 return Err(PyError::import_error(
                     "ModuleNotFoundError",

@@ -644,7 +644,7 @@ pyrust_module! {
                     ),
                 )
             })?;
-            let (archive, entry_opt) = with_state(self_val.0, |st| {
+            let (archive, entry_opt, key) = with_state(self_val.0, |st| {
                 let archive_norm = st.archive.replace('\\', "/");
                 let path_norm = raw_path.replace('\\', "/");
                 let rel = if let Some(rest) = path_norm.strip_prefix(&archive_norm) {
@@ -652,14 +652,35 @@ pyrust_module! {
                 } else {
                     path_norm.trim_start_matches('/').to_string()
                 };
-                Ok((st.archive.clone(), st.toc.get(&rel).cloned()))
+                // Mirror CPython 3.12 `Lib/zipimport.py::zipimporter.get_data`:
+                // normalize altsep to platform sep, strip `self.archive + sep`,
+                // and pass the resulting key to `OSError(0, '', key)` on miss.
+                let key = if MAIN_SEPARATOR == '\\' {
+                    let archive_sep = st.archive.replace('/', "\\");
+                    let path_sep = raw_path.replace('/', "\\");
+                    let prefix = format!("{archive_sep}\\");
+                    path_sep
+                        .strip_prefix(&prefix)
+                        .unwrap_or(&path_sep)
+                        .to_string()
+                } else {
+                    let prefix = format!("{}/", st.archive);
+                    raw_path
+                        .strip_prefix(&prefix)
+                        .unwrap_or(raw_path)
+                        .to_string()
+                };
+                Ok((st.archive.clone(), st.toc.get(&rel).cloned(), key))
             })?;
             let Some(entry) = entry_opt else {
-                let io_err = std::io::Error::new(
-                    std::io::ErrorKind::NotFound,
-                    format!("No such file in Zip archive: {raw_path:?}"),
-                );
-                return Err(PyError::from_io_error(&io_err, Some(raw_path)));
+                return Err(PyError::new(pyrust_core::PyErrorKind::OsError {
+                    class_name: "OSError",
+                    errno: 0,
+                    strerror: String::new(),
+                    filename: Some(key),
+                    filename2: None,
+                    winerror: None,
+                }));
             };
             let data = read_member_from_disk(&archive, &entry).map_err(|e| {
                 let io_err = std::io::Error::other(e);
