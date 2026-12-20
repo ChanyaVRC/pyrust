@@ -54,15 +54,6 @@ mod text_codec;
 #[path = "io/text_io.rs"]
 mod text_io;
 
-/// Whether the `for`-loop native step published under `next_name` reproduces
-/// `__next__` for instances of `class`.  `StringIO`'s step reads the buffer
-/// directly, which CPython only does for the exact type; a subclass iterates
-/// through `self.readline()` so an overriding `readline` must run.
-pub(crate) fn loop_step_admits_class(next_name: &str, class: &crate::value::PyClass) -> bool {
-    Some(next_name) != string_buffer::STRINGIO_STATE_OPS.loop_step_next_name
-        || class.error_name == Some("_io.StringIO")
-}
-
 /// Post-build wiring for the `io` module (see `finalization.rs`).
 pub(crate) fn prepare_module(interp: &mut crate::interpreter::Interpreter, module: &Value) {
     bytes_io::register_fast_init();

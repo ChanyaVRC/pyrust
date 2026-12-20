@@ -46,7 +46,7 @@ use pyrust_core::{
 };
 
 use crate::error::{PyError, Result};
-use crate::value::{PyInstance, Value};
+use crate::value::{PyClass, PyInstance, Value};
 
 use super::open_helpers::{closed_error, closed_error_dot};
 
@@ -352,11 +352,19 @@ fn reserve(buf: &mut String, capacity: usize) -> Result<()> {
         .map_err(|_| PyError::named("MemoryError", String::new()))
 }
 
-pub(super) static STRINGIO_STATE_OPS: InlineNativeStateOps = InlineNativeStateOps {
+/// `StringIO`'s native step reads the buffer directly, which CPython only does
+/// for the exact type; a subclass iterates through `self.readline()` so an
+/// overriding `readline` must run.
+fn stringio_loop_step_admits_class(class: &PyClass) -> bool {
+    class.error_name == Some("_io.StringIO")
+}
+
+static STRINGIO_STATE_OPS: InlineNativeStateOps = InlineNativeStateOps {
     is_internal_storage: true,
     copy_storage: Some(stringio_copy_storage),
     loop_step: Some(stringio_loop_step),
     loop_step_next_name: Some(super::__pyfn_StringIO____next___NAME),
+    loop_step_admits_class: Some(stringio_loop_step_admits_class),
     gc_traverse: None,
     gc_clear: None,
     recycle: None,
@@ -1359,12 +1367,21 @@ mod tests {
         };
         assert_eq!(Some(name), STRINGIO_STATE_OPS.loop_step_next_name);
         assert!(STRINGIO_STATE_OPS.loop_step.is_some());
+        let admits = STRINGIO_STATE_OPS
+            .loop_step_admits_class
+            .expect("StringIO loop_step must guard against subclasses");
+        assert!(admits(&class.borrow()));
+        let sub = PyClass::new(
+            "SubStringIO",
+            "SubStringIO",
+            Some(Rc::clone(class)),
+            indexmap::IndexMap::new(),
+        );
+        assert!(!admits(&sub));
     }
 
     #[test]
     fn stringio_seek_and_tell_open_fast_semantics() {
-        use crate::value::PyClass;
-
         let cls = Rc::new(RefCell::new(PyClass::new(
             "StringIO",
             "StringIO",

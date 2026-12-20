@@ -32,6 +32,7 @@ static DEQUE_INLINE_OPS: InlineNativeStateOps = InlineNativeStateOps {
     copy_storage: Some(deque_inline_copy_storage),
     loop_step: None,
     loop_step_next_name: None,
+    loop_step_admits_class: None,
     gc_traverse: Some(deque_inline_gc_traverse),
     gc_clear: Some(deque_inline_gc_clear),
     recycle: None,

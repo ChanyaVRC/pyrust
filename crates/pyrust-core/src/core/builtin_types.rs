@@ -363,6 +363,13 @@ pub trait BuiltinTypeOps: Any {
     fn loop_step_next_name(&self) -> Option<&'static str> {
         None
     }
+
+    /// Whether [`BuiltinTypeOps::loop_step`] reproduces `__next__` for
+    /// instances of `class`. Defaults to `true` (any class whose `__next__`
+    /// resolves to [`BuiltinTypeOps::loop_step_next_name`] is admitted).
+    fn loop_step_admits_class(&self, _class: &PyClass) -> bool {
+        true
+    }
 }
 
 /// Return whether a type-erased built-in operations table has concrete type

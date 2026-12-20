@@ -133,6 +133,11 @@ pub struct InlineNativeStateOps {
     pub loop_step: Option<InlineNativeLoopStepFn>,
     /// Registry name of the native `__next__` method reproduced by [`Self::loop_step`].
     pub loop_step_next_name: Option<&'static str>,
+    /// Optional predicate restricting which classes [`Self::loop_step`] may
+    /// stand in for (for example, exact-type-only `io.StringIO`, where
+    /// subclasses must iterate through `self.readline()`). `None` admits any
+    /// class whose `__next__` resolves to [`Self::loop_step_next_name`].
+    pub loop_step_admits_class: Option<fn(&PyClass) -> bool>,
     /// Optional cyclic-GC traversal hook for traced inline payloads (e.g.
     /// `collections.deque`, #4153). `None` for untraced payloads (`BytesIO`,
     /// `StringIO`).
