@@ -17,7 +17,9 @@ use pyrust_derive::pyrust_module;
 use crate::ast::BinaryOp;
 use crate::error::{PyError, Result};
 use crate::interpreter::builtin_args::{OptValueRef, OptionalArg, PyValue, PyValueRef};
-use crate::interpreter::{ExpandedCallArg, Interpreter, render_value_repr, value_class};
+use crate::interpreter::{
+    ExpandedCallArg, Interpreter, render_value_repr, value_class, value_type_name_str,
+};
 use crate::value::{InstanceAttrs, PyDict, PyInstance, PyKey, Value, ValueKind};
 
 const EVENT_FIELDS: [&str; 6] = [
@@ -171,9 +173,28 @@ fn call_action(
                 value: v.clone(),
             });
         }
-    } else if !kwargs.is_none() {
-        // Support custom mapping kwargs via .keys() / []
-        let keys_fn = interp.get_attr(kwargs, "keys")?;
+    } else {
+        // Support custom mapping kwargs via .keys() / []; reject non-mappings
+        // (including None) with TypeError, matching CPython's `action(*arg, **kwargs)`.
+        let keys_fn = match interp.get_attr(kwargs, "keys") {
+            Ok(f) => f,
+            Err(ref e) if e.class_name_is("AttributeError") => {
+                let type_name = value_type_name_str(kwargs);
+                let fn_name = interp
+                    .get_attr(&action, "__qualname__")
+                    .or_else(|_| interp.get_attr(&action, "__name__"))
+                    .ok()
+                    .and_then(|v| v.as_str().map(str::to_owned));
+                let msg = match fn_name {
+                    Some(name) => {
+                        format!("{name}() argument after ** must be a mapping, not {type_name}")
+                    }
+                    None => format!("'{type_name}' object is not a mapping"),
+                };
+                return Err(PyError::named("TypeError", msg));
+            }
+            Err(e) => return Err(e),
+        };
         let keys_val = interp.call_function_expanded(keys_fn, &[])?;
         let keys = interp.collect_iterable(&keys_val)?;
         for key in keys {
@@ -292,15 +313,20 @@ pyrust_module! {
             #[varkwargs] kwds: IndexMap<String, Value>,
         ) -> Result<Value> {
             let mut vals = event_tuple_values(self_val.0)?;
+            let mut unexpected = Vec::new();
             for (k, v) in kwds {
                 if let Some(pos) = EVENT_FIELDS.iter().position(|f| *f == k) {
                     vals[pos] = v;
                 } else {
-                    return Err(PyError::named(
-                        "ValueError",
-                        format!("Got unexpected field names: [{k:?}]"),
-                    ));
+                    unexpected.push(Value::string(k));
                 }
+            }
+            if !unexpected.is_empty() {
+                let repr_list = render_value_repr(_interp, &Value::list(unexpected))?;
+                return Err(PyError::named(
+                    "ValueError",
+                    format!("Got unexpected field names: {repr_list}"),
+                ));
             }
             let cls = value_class(self_val.0);
             let call_args: Vec<ExpandedCallArg> = vals
