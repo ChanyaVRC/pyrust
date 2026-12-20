@@ -166,6 +166,7 @@ fn lex_fstring(
 ) -> Result<(Token, usize)> {
     let mut parts: Vec<FStringPart> = Vec::new();
     let mut literal = String::new();
+    let mut first_escape_err: Option<String> = None;
 
     // Detect triple-quoted f-string.
     let (triple, content_start, mut pos) =
@@ -174,6 +175,7 @@ fn lex_fstring(
         } else {
             (false, start, start)
         };
+    let mut middle_start = content_start;
 
     let ctx = FStringLexCtx {
         base_line,
@@ -209,6 +211,17 @@ fn lex_fstring(
         if c == quote {
             if triple {
                 if chars.get(pos + 1) == Some(&quote) && chars.get(pos + 2) == Some(&quote) {
+                    if let Some(msg) = first_escape_err {
+                        if ctx.base_line == 0 {
+                            return Err(PyError::lex(msg));
+                        }
+                        return Err(PyError::syntax(ctx.parser_span_info(
+                            chars,
+                            pos,
+                            pos + 3,
+                            msg,
+                        )));
+                    }
                     if !literal.is_empty() {
                         parts.push(FStringPart::Literal(literal));
                     }
@@ -220,6 +233,17 @@ fn lex_fstring(
                 continue;
             } else {
                 // Single-quoted: end of f-string.
+                if let Some(msg) = first_escape_err {
+                    if ctx.base_line == 0 {
+                        return Err(PyError::lex(msg));
+                    }
+                    return Err(PyError::syntax(ctx.parser_span_info(
+                        chars,
+                        pos,
+                        pos + 1,
+                        msg,
+                    )));
+                }
                 if !literal.is_empty() {
                     parts.push(FStringPart::Literal(literal));
                 }
@@ -262,6 +286,7 @@ fn lex_fstring(
                 None
             };
             pos = field.next_pos;
+            middle_start = pos;
             parts.push(FStringPart::Expr {
                 src: field.src,
                 conversion: field.conversion,
@@ -326,9 +351,39 @@ fn lex_fstring(
                         pos += 1; // skip \n of CRLF
                     }
                 } else {
-                    let (s, next_pos) = parse_escape(chars, pos, content_start, first_invalid)?;
-                    literal.push_str(&s);
-                    pos = next_pos;
+                    match parse_escape(chars, pos, middle_start, first_invalid) {
+                        Ok((s, next_pos)) => {
+                            literal.push_str(&s);
+                            pos = next_pos;
+                        }
+                        Err(err) => {
+                            if first_escape_err.is_none() {
+                                first_escape_err = Some(
+                                    err.syntax_message()
+                                        .map(str::to_string)
+                                        .unwrap_or_else(|| err.to_string()),
+                                );
+                            }
+                            if next_ch == 'N' && chars.get(pos + 1) == Some(&'{') {
+                                let mut scan = pos + 2;
+                                while let Some(&sc) = chars.get(scan) {
+                                    if sc == '}' {
+                                        scan += 1;
+                                        break;
+                                    }
+                                    if (!triple && (sc == '\n' || sc == '\r'))
+                                        || ctx.matches_outer_quote(chars, scan)
+                                    {
+                                        break;
+                                    }
+                                    scan += 1;
+                                }
+                                pos = scan;
+                            } else {
+                                pos += 1;
+                            }
+                        }
+                    }
                 }
             }
             continue;
@@ -1089,9 +1144,20 @@ fn lex_format_spec(
             }
             Some('{') => {
                 if spec_depth >= MAX_FORMAT_SPEC_NESTING {
-                    return Err(PyError::lex(
-                        "f-string: expressions nested too deeply".to_string(),
-                    ));
+                    if ctx.base_line == 0 {
+                        return Err(PyError::lex(
+                            "f-string: expressions nested too deeply".to_string(),
+                        ));
+                    }
+                    let (line, col) = ctx.line_and_col(chars, *pos);
+                    let offset = i64::from(col);
+                    return Err(PyError::syntax(crate::error::SyntaxErrorInfo::at_lines(
+                        "f-string: expressions nested too deeply",
+                        (line, offset),
+                        (line, offset),
+                        crate::error::SyntaxTextRule::TokenizerLine,
+                        false,
+                    )));
                 }
                 // Start of a nested interpolation inside the spec.
                 if !literal.is_empty() {

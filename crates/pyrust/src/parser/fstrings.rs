@@ -189,9 +189,11 @@ fn parse_fstring_expr_str(
     match p.parse_expr_or_tuple() {
         Ok(expr) => {
             if matches!(expr, Expr::Starred(_)) {
-                return Err(PyError::parse(
-                    "can't use starred expression here".to_string(),
-                ));
+                let err = PyError::parse("can't use starred expression here".to_string());
+                if delim_line != 0 {
+                    return Err(p.locate_error_at_tokenizer_line(err, 0, p.pos, delim_line));
+                }
+                return Err(err);
             }
             if !p.is(&Token::Eof) {
                 return Err(diagnose_fstring_expr_error(&p, delim_line));

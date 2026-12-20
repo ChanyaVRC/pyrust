@@ -317,6 +317,18 @@ pub(super) fn parse_impl(
             if err.kind == "ValueError" {
                 return Err(PyError::named("ValueError", err.msg));
             }
+            // For Python 3.12+ standard modes without type comments, prefer the
+            // main lexer/parser's exact CPython 3.12 SyntaxError wording and
+            // span when both parsers reject the source (matching CPython where
+            // `ast.parse` and `compile` share one parser).
+            if err.kind == "SyntaxError"
+                && minor >= 12
+                && !tc
+                && let Some(main_err) =
+                    interp.diagnose_syntax_error_for_ast(&src_str, &filename_str, &mode_str)
+            {
+                return Err(main_err);
+            }
             let exc_cls = lookup_exc_class(err.kind)
                 .or_else(|| lookup_exc_class("SyntaxError"))
                 .ok_or_else(|| PyError::named(err.kind, err.msg.clone()))?;
