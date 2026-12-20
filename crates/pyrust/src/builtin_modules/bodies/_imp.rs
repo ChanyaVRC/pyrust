@@ -8,16 +8,28 @@
 //
 // Reference: <https://docs.python.org/3.12/library/importlib.html>
 
-use std::cell::Cell;
+use std::cell::{Cell, RefCell};
+use std::rc::Rc;
 
 use pyrust_derive::pyrust_module;
 
 use crate::error::{PyError, Result};
-use crate::interpreter::ExpandedCallArg;
 use crate::interpreter::builtin_args::{
     OptValueRef, OptionalArg, PyBool, PyBytesLike, PyIndex, PyStr, PyValueRef,
 };
-use crate::value::{Value, ValueKind};
+use crate::interpreter::{ExpandedCallArg, Interpreter};
+use crate::value::{PyModule, Value, ValueKind};
+
+pub(crate) fn post_load_init(
+    interp: &mut Interpreter,
+    module: &Rc<RefCell<PyModule>>,
+) -> Result<()> {
+    module.borrow_mut().insert_attr(
+        "check_hash_based_pycs".to_string(),
+        Value::string(&interp.cold.runtime_config.check_hash_based_pycs),
+    );
+    Ok(())
+}
 
 // Thread-local justification:
 // (a) Why `thread_local!`: PyRust interpreters run on a single thread; tracking
