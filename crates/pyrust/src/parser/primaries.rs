@@ -445,8 +445,12 @@ impl Parser {
             return Ok(Expr::Set(items));
         }
         let mut last_item_start = self.pos;
+        let first_is_paren = self.is(&Token::LParen);
         let first = self.parse_expr()?;
         if self.is(&Token::Colon) {
+            if !first_is_paren && matches!(first, Expr::Named { .. }) {
+                return Err(PyError::parse("invalid syntax".to_string()));
+            }
             // Dict or dict comprehension
             let colon_pos = self.pos;
             self.bump();
@@ -458,7 +462,7 @@ impl Parser {
                 ));
             }
             let mut last_val_start = self.pos;
-            let val = self.parse_expr()?;
+            let val = self.parse_expr_no_walrus()?;
             if self.is(&Token::For) || self.is_async_for() {
                 // Dict comprehension: {key: val for ...} or {key: val async for ...}
                 let clauses = self.parse_comp_clauses()?;
@@ -523,7 +527,7 @@ impl Parser {
             Ok((DictItem::DoubleSplat(val), val_start))
         } else {
             let key_start = self.pos;
-            let k = self.parse_expr()?;
+            let k = self.parse_expr_no_walrus()?;
             if !self.is(&Token::Colon) {
                 if self.is(&Token::Eof)
                     && let Some(delimiter) = self.unclosed_delimiter()
@@ -542,7 +546,7 @@ impl Parser {
                 ));
             }
             let val_start = self.pos;
-            let v = self.parse_expr()?;
+            let v = self.parse_expr_no_walrus()?;
             Ok((DictItem::Pair(k, v), val_start))
         }
     }
