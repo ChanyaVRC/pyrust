@@ -1,0 +1,58 @@
+# Curated CPython 3.12.3 Lib/test subset allow-list for tools/cpython_subset.py.
+#
+# Format:
+#   - One CPython test module name per line (e.g. `test_bisect`).
+#   - Blank lines and `#` comments (full-line or inline) are ignored.
+#   - Duplicate entries are rejected.
+#
+# Safety policy (enforced by tools/cpython_subset.py):
+#   - ONLY pure-offline stdlib tests are permitted here.
+#   - GUI, browser, interactive terminal/audio, and network tests
+#     (test_webbrowser, test_wsgiref, test_tk*, test_ttk*, test_idle*,
+#     test_turtle*, test_pydoc*, test_antigravity, test_urllib*net,
+#     test_socket*, test_ssl*, test_http*, test_ftp*, test_smtp*, etc.)
+#     are hard-blocked and will be rejected by the runner.
+#
+# Usage examples:
+#   python tools/cpython_subset.py --list
+#   python tools/cpython_subset.py --cpython-lib-test /path/to/cpython/Lib/test
+#   python tools/cpython_subset.py --cpython-lib-test /path/to/cpython/Lib/test \
+#       --filter bisect --timeout 30 --json-out subset-results.json
+#   python tools/cpython_subset.py --cpython-lib-test /path/to/cpython/Lib/test \
+#       --compare-baseline subset-baseline.json
+
+# Data structures & algorithms
+test_bisect
+test_graphlib
+test_heapq
+test_operator
+
+# Numeric & math utilities
+test_colorsys
+test_fractions
+test_statistics
+
+# Text, formatting & pattern matching
+test_difflib
+test_fnmatch
+test_glob
+test_keyword
+test_pprint
+test_string
+test_textwrap
+
+# Encoding, crypto & identifiers
+test_base64
+test_binascii
+test_hmac
+test_quopri
+test_secrets
+test_uuid
+
+# Structured data & offline parsers
+test_csv
+test_html
+test_ipaddress
+test_json
+test_plistlib
+test_tomllib
