@@ -46,9 +46,24 @@ impl Interpreter {
             Err(e) => return Err(e),
         };
 
-        // 2. Run the class body and collect its ordered assignments.  A custom
-        //    mapping (anything but an exact dict) also gets the full store
-        //    log, so a name bound twice reaches its `__setitem__` twice.
+        // 2. Run the class body.  When `__prepare__` returned a custom mapping
+        //    (not an exact `dict`), pre-populate `__module__`, `__qualname__`,
+        //    and any class docstring first and forward every `RecordClassStore`
+        //    / `RecordClassDel` live into `namespace` so side effects and
+        //    exceptions interleave with the body in exact CPython order.
+        let is_custom_namespace = !namespace.is_dict();
+        if is_custom_namespace {
+            let module_name = self.class_body_module_value()?;
+            self.namespace_set_item(&namespace, "__module__", module_name)?;
+            self.namespace_set_item(
+                &namespace,
+                "__qualname__",
+                Value::string(proto_qualname.clone()),
+            )?;
+            if let Some(ref doc) = class_docstring {
+                self.namespace_set_item(&namespace, "__doc__", Value::string(doc.clone()))?;
+            }
+        }
         let ClassBodyExecution {
             attrs,
             class_env: class_env_rc,
@@ -61,53 +76,65 @@ impl Interpreter {
             &proto_qualname,
             proto_global_names,
             proto_nonlocal_names,
-            !namespace.is_dict(),
+            false,
+            is_custom_namespace.then(|| namespace.clone()),
         )?;
 
-        // 3. Populate the namespace in CPython's order: `__module__` first,
-        //    `__qualname__` second (the latter is intercepted out of the body
-        //    attrs by run_class_body), then the body's assignments in the order
-        //    they ran (skipping the `__module__` already emitted).  Set via a
-        //    generic setitem so a custom mapping's __setitem__ records them.
-        if let Some(module_val) = attrs.get("__module__") {
-            self.namespace_set_item(&namespace, "__module__", module_val.clone())?;
-        }
-        self.namespace_set_item(&namespace, "__qualname__", Value::string(proto_qualname))?;
-        // The docstring is the body's first assignment in CPython
-        // (`__doc__ = '...'`), so the namespace sees it before the members.
-        if let Some(doc) = class_docstring {
-            self.namespace_set_item(&namespace, "__doc__", Value::string(doc))?;
-        }
-        match store_log.filter(|log| log_rebinds_a_name(log)) {
-            // Replay every store and deletion in execution order (CPython
-            // calls the mapping once per statement), then any attribute the
-            // log did not see (pre-seeded slots, `locals()` writes) in
-            // namespace order.
-            Some(log) => {
-                let mut replayed: HashSet<&str> = HashSet::new();
-                for (k, v) in &log {
-                    if matches!(k.as_str(), "__module__" | "__qualname__") {
-                        continue;
-                    }
-                    replayed.insert(k.as_str());
-                    match v {
-                        Some(v) => self.namespace_set_item(&namespace, k, v.clone())?,
-                        None => self.namespace_del_item(&namespace, k)?,
-                    }
-                }
-                for (k, v) in &attrs {
-                    if k == "__module__" || replayed.contains(k.as_str()) {
-                        continue;
-                    }
-                    self.namespace_set_item(&namespace, k, v.clone())?;
+        // 3. Populate a plain-dict namespace in CPython's order (`__module__`,
+        //    `__qualname__`, `__doc__`, then body assignments). For a custom
+        //    mapping, body stores/deletions already ran live; only sync a
+        //    pre-seeded `__annotations__` dict if the body populated it
+        //    without assigning `__annotations__` directly.
+        if is_custom_namespace {
+            if let Some(ann) = attrs.get("__annotations__") {
+                let already_present = self
+                    .call_method_if_present(
+                        &namespace,
+                        "__contains__",
+                        Value::string("__annotations__"),
+                    )
+                    .unwrap_or(false);
+                if !already_present {
+                    self.namespace_set_item(&namespace, "__annotations__", ann.clone())?;
                 }
             }
-            None => {
-                for (k, v) in &attrs {
-                    if k == "__module__" {
-                        continue;
+        } else {
+            if let Some(module_val) = attrs.get("__module__") {
+                self.namespace_set_item(&namespace, "__module__", module_val.clone())?;
+            }
+            self.namespace_set_item(&namespace, "__qualname__", Value::string(proto_qualname))?;
+            // The docstring is the body's first assignment in CPython
+            // (`__doc__ = '...'`), so the namespace sees it before the members.
+            if let Some(doc) = class_docstring {
+                self.namespace_set_item(&namespace, "__doc__", Value::string(doc))?;
+            }
+            match store_log.filter(|log| log_rebinds_a_name(log)) {
+                Some(log) => {
+                    let mut replayed: HashSet<&str> = HashSet::new();
+                    for (k, v) in &log {
+                        if matches!(k.as_str(), "__module__" | "__qualname__") {
+                            continue;
+                        }
+                        replayed.insert(k.as_str());
+                        match v {
+                            Some(v) => self.namespace_set_item(&namespace, k, v.clone())?,
+                            None => self.namespace_del_item(&namespace, k)?,
+                        }
                     }
-                    self.namespace_set_item(&namespace, k, v.clone())?;
+                    for (k, v) in &attrs {
+                        if k == "__module__" || replayed.contains(k.as_str()) {
+                            continue;
+                        }
+                        self.namespace_set_item(&namespace, k, v.clone())?;
+                    }
+                }
+                None => {
+                    for (k, v) in &attrs {
+                        if k == "__module__" {
+                            continue;
+                        }
+                        self.namespace_set_item(&namespace, k, v.clone())?;
+                    }
                 }
             }
         }
@@ -121,11 +148,28 @@ impl Interpreter {
         }
         Self::bind_class_annotation_mapping(&annotation_scopes, &namespace);
 
+        // CPython `__build_class__` / PEP 3135: when any method or nested
+        // function inside the class body references `super` or `__class__`,
+        // inject an empty cell under `__classcell__` so `type.__new__` populates
+        // it BEFORE `__set_name__`, `__init_subclass__`, and `meta.__init__`,
+        // and verify afterwards that the cell was set to the returned class.
+        let class_cell = if class_body_needs_classcell(&class_code) {
+            let slot = pyrust_core::CellSlot::new_empty();
+            let cell_val = Self::make_class_cell_value(slot.clone());
+            self.namespace_set_item(&namespace, "__classcell__", cell_val)?;
+            self.cold
+                .pending_class_cells
+                .push((slot.clone(), Rc::clone(&class_env_rc)));
+            Some(slot)
+        } else {
+            None
+        };
+
         // 4. metaclass(name, bases_tuple, namespace, **kwds).
         let mut call_args: ExpandedArgBuf = smallvec![
             ExpandedCallArg {
                 name: None,
-                value: Value::string(class_name)
+                value: Value::string(class_name.clone())
             },
             ExpandedCallArg {
                 name: None,
@@ -137,20 +181,64 @@ impl Interpreter {
             },
         ];
         call_args.extend(kwargs);
-        let result = self.call_function_expanded(metaclass, &call_args)?;
+        let call_result = self.call_function_expanded(metaclass, &call_args);
+        if class_cell.is_some() {
+            self.cold.pending_class_cells.pop();
+        }
+        let result = call_result?;
+
+        if let Some(slot) = class_cell {
+            match slot.get() {
+                Some(bound) => {
+                    if !bound.is_identical_to(&result) {
+                        let bound_repr = crate::interpreter::render_value_repr(self, &bound)?;
+                        let result_repr = crate::interpreter::render_value_repr(self, &result)?;
+                        return Err(pyrust_core::type_err!(
+                            "__class__ set to {bound_repr} defining '{class_name}' as {result_repr}"
+                        ));
+                    }
+                    class_env_rc
+                        .borrow_mut()
+                        .namespace_values_mut()
+                        .insert("__class__", bound);
+                }
+                None => {
+                    if matches!(result.kind(), ValueKind::PyClass(_)) {
+                        let result_repr = crate::interpreter::render_value_repr(self, &result)?;
+                        return Err(PyError::runtime(format!(
+                            "__class__ not set defining '{class_name}' as {result_repr}. \
+                             Was __classcell__ propagated to type.__new__?"
+                        )));
+                    }
+                }
+            }
+        } else {
+            class_env_rc
+                .borrow_mut()
+                .namespace_values_mut()
+                .insert("__class__", result.clone());
+        }
+
         if let ValueKind::PyClass(class) = result.kind() {
             Self::bind_class_annotation_owner(&annotation_scopes, class);
         }
-
-        // Seed the `__class__` cell the body's methods closed over so that
-        // zero-arg `super()` inside them resolves to the *final* class the
-        // metaclass produced (mirrors the `MakeClass` path).  `class_env_rc` is
-        // the env captured by every method defined in the body.
-        class_env_rc
-            .borrow_mut()
-            .namespace_values_mut()
-            .insert("__class__", result.clone());
         Ok(result)
+    }
+
+    /// Query `key in ns` on a custom mapping namespace, returning `None` if
+    /// lookup fails.
+    fn call_method_if_present(&mut self, ns: &Value, method: &str, arg: Value) -> Option<bool> {
+        let m = self.get_attr(ns, method).ok()?;
+        let res = self
+            .call_function_expanded(
+                m,
+                &[ExpandedCallArg {
+                    name: None,
+                    value: arg,
+                }],
+            )
+            .ok()?;
+        Some(self.truthy_value(&res).unwrap_or(false))
     }
 
     /// `del ns[key]` on a class-body namespace mapping returned by
@@ -221,6 +309,7 @@ impl Interpreter {
         proto_global_names: Rc<HashSet<String>>,
         proto_nonlocal_names: Rc<HashSet<String>>,
         log_stores: bool,
+        prepared_namespace: Option<Value>,
     ) -> Result<ClassBodyExecution> {
         let num_class_regs = class_code.num_regs as usize;
         let mut class_regs: RegsBuf = smallvec![Value::unset(); num_class_regs];
@@ -265,6 +354,7 @@ impl Interpreter {
             class_display_name.clone(),
             class_code.filename.clone(),
             log_stores,
+            prepared_namespace,
         );
 
         // Push a class env so methods capture __class__ (zero-arg super), and a
@@ -387,4 +477,56 @@ fn collect_live_class_attrs(namespace: &Value) -> IndexMap<String, Value> {
                 .collect()
         })
         .expect("live class namespace is a dict")
+}
+
+/// Whether any non-nested-class function compiled inside `class_code`
+/// references `super` or `__class__` as a name (CPython's `ste_needs_class_closure`).
+fn class_body_needs_classcell(class_code: &crate::bytecode::FnCode) -> bool {
+    let mut nested_class_protos: HashSet<u16> = HashSet::new();
+    for desc in &class_code.descs {
+        if let crate::bytecode::InsnDesc::MakeClass(mc) = desc {
+            nested_class_protos.insert(mc.proto_idx);
+        }
+    }
+    fn fn_code_references_classcell(code: &crate::bytecode::FnCode) -> bool {
+        let mut nested_classes: HashSet<u16> = HashSet::new();
+        for desc in &code.descs {
+            if let crate::bytecode::InsnDesc::MakeClass(mc) = desc {
+                nested_classes.insert(mc.proto_idx);
+            }
+        }
+        for insn in &code.insns {
+            match insn {
+                crate::bytecode::Insn::LoadGlobal(_, idx)
+                | crate::bytecode::Insn::LoadClassName(_, _, idx) => {
+                    if let Some(name) = code.names.get(*idx as usize)
+                        && matches!(name.as_str(), "super" | "__class__")
+                    {
+                        return true;
+                    }
+                }
+                crate::bytecode::Insn::LoadSuperMethod { .. }
+                | crate::bytecode::Insn::CallSuperMethod(_) => return true,
+                _ => {}
+            }
+        }
+        for (i, proto) in code.fn_protos.iter().enumerate() {
+            if nested_classes.contains(&(i as u16)) {
+                continue;
+            }
+            if fn_code_references_classcell(&proto.code) {
+                return true;
+            }
+        }
+        false
+    }
+    for (i, proto) in class_code.fn_protos.iter().enumerate() {
+        if nested_class_protos.contains(&(i as u16)) {
+            continue;
+        }
+        if fn_code_references_classcell(&proto.code) {
+            return true;
+        }
+    }
+    false
 }

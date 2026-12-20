@@ -230,6 +230,9 @@ pub(crate) fn class_frame_locals_value(interp: &Interpreter, view: &VmFrameView)
         .class_annotation_scopes
         .get(class_index)
         .expect("class frame/state stacks out of sync");
+    if let Some(ref prepared) = active.prepared_namespace {
+        return prepared.clone();
+    }
     let mut live_namespace = active.live_namespace.borrow_mut();
     if live_namespace.is_none() {
         let mut dict = PyDict::default();

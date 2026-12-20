@@ -16,6 +16,22 @@ impl Interpreter {
         metatype: Option<Rc<RefCell<PyClass>>>,
         init_subclass_kwargs: &[ExpandedCallArg],
     ) -> Result<Value> {
+        // CPython `type_new`: extract and validate `__classcell__` before
+        // constructing the class so it never leaks into `cls.__dict__` and any
+        // non-cell raises `TypeError` immediately.
+        let classcell_slot = match attrs.shift_remove("__classcell__") {
+            Some(cell_val) => match Self::extract_class_cell_slot(&cell_val) {
+                Some(slot) => Some(slot),
+                None => {
+                    let type_val = value_class(&cell_val);
+                    let type_repr = crate::interpreter::render_value_repr(self, &type_val)?;
+                    return Err(pyrust_core::type_err!(
+                        "__classcell__ must be a nonlocal cell, not {type_repr}"
+                    ));
+                }
+            },
+            None => None,
+        };
         let class_docstring = attrs.get("__doc__").and_then(|v| match v.kind() {
             ValueKind::Str(s) => Some(s.to_string()),
             _ => None,
@@ -55,6 +71,25 @@ impl Interpreter {
                 .subclasses
                 .borrow_mut()
                 .push(Rc::downgrade(&class));
+        }
+        // Populate `__classcell__` (and any matching class-body env) BEFORE
+        // `__set_name__` and `__init_subclass__` so methods called from those
+        // hooks already see `__class__` / zero-arg `super()`.
+        if let Some(slot) = classcell_slot {
+            let cls_val = Value::py_class(Rc::clone(&class));
+            slot.set(cls_val.clone());
+            if let Some((_, env_rc)) = self
+                .cold
+                .pending_class_cells
+                .iter()
+                .rev()
+                .find(|(pending, _)| pending.as_ptr() == slot.as_ptr())
+            {
+                env_rc
+                    .borrow_mut()
+                    .namespace_values_mut()
+                    .insert("__class__", cls_val);
+            }
         }
         self.make_class_call_set_name(&class)?;
         self.make_class_call_init_subclass_with_kwargs(&class, init_subclass_kwargs)?;

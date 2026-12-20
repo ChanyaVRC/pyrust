@@ -285,6 +285,7 @@ impl Interpreter {
             proto_global_names,
             proto_nonlocal_names,
             false,
+            None,
         )?;
 
         // Adjust the attrs dict per CPython's type_new rules, returning the
@@ -455,6 +456,32 @@ impl Interpreter {
         // substituted, recording `__orig_bases__` in the namespace.
         let (resolved_bases, orig_bases) =
             self.resolve_class_bases_mro_entries(regs, num_locals, bases_base, bases_n)?;
+
+        // CPython `__build_class__`: when the explicit metaclass is a `type`
+        // (i.e. a `PyClass`), compute the most-derived metaclass across it and
+        // all resolved bases BEFORE `__prepare__` and before running the body.
+        // This both selects a more-derived base metaclass for `__prepare__` and
+        // raises metaclass conflicts before any side effects run.
+        let metaclass = if let ValueKind::PyClass(meta_cls) = metaclass.kind() {
+            let mut winner = Rc::clone(meta_cls);
+            for base_val in &resolved_bases {
+                if let ValueKind::PyClass(base_cls) = base_val.kind() {
+                    let base_meta = metaclass_of(base_cls);
+                    if class_is_subclass_of(&base_meta, &winner) {
+                        winner = base_meta;
+                    } else if !class_is_subclass_of(&winner, &base_meta) {
+                        return Err(pyrust_core::type_err!(
+                            "metaclass conflict: the metaclass of a derived class \
+                             must be a (non-strict) subclass of the metaclasses of \
+                             all its bases"
+                        ));
+                    }
+                }
+            }
+            Value::py_class(winner)
+        } else {
+            metaclass
+        };
         let bases_tuple = Value::tuple(resolved_bases);
 
         // Assemble the class keyword arguments (everything except `metaclass`,

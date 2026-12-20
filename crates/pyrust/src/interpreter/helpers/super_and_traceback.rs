@@ -28,12 +28,16 @@
 /// - `super(): __class__ cell not found` — the frame has a first argument but
 ///   no enclosing class provides `__class__` (a plain module-level function).
 pub(crate) fn resolve_zero_arg_super(interp: &Interpreter) -> crate::error::Result<(Value, Value)> {
-    let no_arguments = || PyError::runtime("super(): no arguments".to_string());
-
-    // CPython checks `co_argcount == 0` (and an unbound first argument)
-    // before looking at `__class__`.
-    let Some(first_arg) = resolve_zero_arg_super_first_arg(interp) else {
-        return Err(no_arguments());
+    // CPython checks `co_argcount == 0` and an unbound first argument before
+    // looking at `__class__`.
+    let first_arg = match resolve_zero_arg_super_first_arg_status(interp) {
+        ZeroArgSuperFirstArg::Found(value) => value,
+        ZeroArgSuperFirstArg::NoArguments => {
+            return Err(PyError::runtime("super(): no arguments".to_string()));
+        }
+        ZeroArgSuperFirstArg::Deleted(_) => {
+            return Err(PyError::runtime("super(): arg[0] deleted".to_string()));
+        }
     };
 
     // `__class__` is written by MakeClass into the class env after the class
@@ -97,6 +101,18 @@ pub(crate) fn fast_zero_arg_super_first_arg_ref<'a>(
 #[inline]
 pub(crate) fn resolve_zero_arg_super_first_arg(interp: &Interpreter) -> Option<Value> {
     interp.zero_arg_super_frame_view()?.first_positional_arg()
+}
+
+/// Status variant of [`resolve_zero_arg_super_first_arg`] distinguishing
+/// `co_argcount == 0` from a deleted first positional parameter (`del self`).
+#[inline]
+pub(crate) fn resolve_zero_arg_super_first_arg_status(
+    interp: &Interpreter,
+) -> ZeroArgSuperFirstArg {
+    match interp.zero_arg_super_frame_view() {
+        Some(view) => view.first_positional_arg_status(),
+        None => ZeroArgSuperFirstArg::NoArguments,
+    }
 }
 
 /// Resolve the defining class (`__class__`) for zero-argument `super()` from

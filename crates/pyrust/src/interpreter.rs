@@ -92,6 +92,11 @@ pub(crate) struct ActiveClassAnnotationScopes {
     /// `__setitem__` / `__delitem__` once per statement, so a rebinding must
     /// reach it too (`A = 1; A = 2` raises in an `Enum` body).
     store_log: Option<Vec<(crate::bytecode::Reg, Option<Value>)>>,
+    /// Live non-dict namespace returned by `metaclass.__prepare__`. When set,
+    /// `RecordClassStore` / `RecordClassDel` dispatch directly to `__setitem__`
+    /// / `__delitem__` as each class-body statement runs so side effects and
+    /// errors interleave with the body in exact CPython order.
+    prepared_namespace: Option<Value>,
 }
 
 pub(crate) struct LiveClassNamespace {
@@ -995,6 +1000,12 @@ pub(crate) struct InterpreterColdState {
     /// evaluators plus the lazily materialized live class-frame namespace.
     /// Class-store opcodes update only the state for their exact body.
     pub(crate) class_annotation_scopes: Vec<ActiveClassAnnotationScopes>,
+    /// Active `(classcell_slot, class_env)` entries for class statements
+    /// executing through a metaclass. When `type.__new__` populates the
+    /// `__classcell__` slot (before `__set_name__` / `__init_subclass__` /
+    /// `meta.__init__`), the matching `class_env` immediately receives
+    /// `__class__` so zero-arg `super()` works inside those hooks.
+    pub(crate) pending_class_cells: Vec<(pyrust_core::CellSlot, EnvRef)>,
     /// Legacy recursion stack for aggregate set/view comparisons. Direct
     /// list, dict, and deque comparisons use the exception-capable pair stack
     /// below so a structural back-edge raises `RecursionError`.
@@ -1274,6 +1285,7 @@ impl InterpreterColdState {
             invoke_arg_buf: ExpandedArgBuf::new(),
             class_store_order: Vec::new(),
             class_annotation_scopes: Vec::new(),
+            pending_class_cells: Vec::new(),
             eq_in_progress: Vec::new(),
             comparison_pair_stack: Vec::new(),
             comparison_active_contexts: HashMap::new(),
@@ -1636,6 +1648,14 @@ pub(crate) enum FrameOwner {
     Class(Rc<HashMap<String, crate::bytecode::Reg>>),
 }
 
+/// Resolution result for a frame's leading positional parameter (`self`/`cls`)
+/// during zero-argument `super()`.
+pub(crate) enum ZeroArgSuperFirstArg {
+    Found(Value),
+    NoArguments,
+    Deleted(String),
+}
+
 /// Snapshot of a VM frame's register file and owner metadata, used by
 /// `globals()` / `locals()` / `vars()` / `sys._getframe()` / tracebacks to
 /// surface names that live in registers rather than `env.values` (issue #389).
@@ -1783,6 +1803,16 @@ impl VmFrameView {
     /// parameter is currently unbound (`del self`). The value is read from its
     /// register, or from its cell when a nested scope captured the parameter.
     pub(crate) fn first_positional_arg(&self) -> Option<Value> {
+        match self.first_positional_arg_status() {
+            ZeroArgSuperFirstArg::Found(value) => Some(value),
+            ZeroArgSuperFirstArg::NoArguments | ZeroArgSuperFirstArg::Deleted(_) => None,
+        }
+    }
+
+    /// Distinguish between a frame that has no leading positional parameter
+    /// (`super(): no arguments`) and one whose first parameter was deleted
+    /// (`super(): arg[0] deleted` / `UnboundLocalError`).
+    pub(crate) fn first_positional_arg_status(&self) -> ZeroArgSuperFirstArg {
         let function = match &self.owner {
             FrameOwner::Function(f) | FrameOwner::ClassMethod(f) => f,
             FrameOwner::Generator(ptr) => {
@@ -1790,27 +1820,46 @@ impl VmFrameView {
                 // while this view is on `vm_frame_views`.
                 &unsafe { ptr.as_ref() }.function
             }
-            FrameOwner::Script(_) | FrameOwner::Class(_) => return None,
+            FrameOwner::Script(_) | FrameOwner::Class(_) => {
+                return ZeroArgSuperFirstArg::NoArguments;
+            }
         };
-        let first = function.params.first()?;
+        let Some(first) = function.params.first() else {
+            return ZeroArgSuperFirstArg::NoArguments;
+        };
         if first.is_args || first.is_kwargs || first.is_keyword_only {
-            return None;
+            return ZeroArgSuperFirstArg::NoArguments;
         }
-        let value = match function.param_binds.first()? {
+        let Some(bind) = function.param_binds.first() else {
+            return ZeroArgSuperFirstArg::NoArguments;
+        };
+        match bind {
             pyrust_core::ParamBind::Reg(reg) => {
                 if (*reg as usize) >= self.regs_len {
-                    return None;
+                    return ZeroArgSuperFirstArg::NoArguments;
                 }
                 // SAFETY: `regs_ptr` points at the live register file of this
                 // frame (the frame is suspended in a call that pushed the view)
                 // and `reg < regs_len`; the single-element read does not alias
                 // any `&mut [Value]` (PR #646 removed those).
-                unsafe { self.regs_ptr.add(*reg as usize).as_ref() }.clone()
+                let value = unsafe { self.regs_ptr.add(*reg as usize).as_ref() }.clone();
+                if value.is_unset() {
+                    ZeroArgSuperFirstArg::Deleted(first.name.to_string())
+                } else {
+                    ZeroArgSuperFirstArg::Found(value)
+                }
             }
-            pyrust_core::ParamBind::Cell(idx) => self.cells.as_slice().get(*idx as usize)?.get()?,
-            pyrust_core::ParamBind::None => return None,
-        };
-        (!value.is_unset()).then_some(value)
+            pyrust_core::ParamBind::Cell(idx) => {
+                let Some(slot) = self.cells.as_slice().get(*idx as usize) else {
+                    return ZeroArgSuperFirstArg::NoArguments;
+                };
+                match slot.get() {
+                    Some(value) if !value.is_unset() => ZeroArgSuperFirstArg::Found(value),
+                    _ => ZeroArgSuperFirstArg::Deleted(first.name.to_string()),
+                }
+            }
+            pyrust_core::ParamBind::None => ZeroArgSuperFirstArg::NoArguments,
+        }
     }
 
     #[inline]

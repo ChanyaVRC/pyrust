@@ -291,8 +291,8 @@ impl Interpreter {
             Insn::PrintExpr(src) => {
                 self.exec_print_expr(regs, *src, num_locals)?;
             }
-            Insn::RecordClassStore(slot) => self.record_class_namespace_store(regs, *slot),
-            Insn::RecordClassDel(slot) => self.record_class_namespace_delete(*slot),
+            Insn::RecordClassStore(slot) => self.record_class_namespace_store(regs, *slot)?,
+            Insn::RecordClassDel(slot) => self.record_class_namespace_delete(*slot)?,
             _ => unreachable!("hot VM opcode dispatched in run_bytecode_inner_impl"),
         }
         Ok(ColdInsnOutcome::Continue)

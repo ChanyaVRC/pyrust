@@ -196,6 +196,15 @@ impl Interpreter {
                     continue;
                 };
                 invoke_class_method(self, set_name, attr_val.clone(), &hook_args)
+            } else if let ValueKind::PyClass(attr_cls) = attr_val.kind() {
+                // CPython `type_new_set_names` looks up `__set_name__` on
+                // `Py_TYPE(value)` — for a nested class attribute, that is its
+                // metaclass, NEVER the nested class's own `__set_name__`.
+                let meta = metaclass_of(attr_cls);
+                let Some(set_name) = lookup_class_attr(&meta, "__set_name__") else {
+                    continue;
+                };
+                invoke_class_method(self, set_name, attr_val.clone(), &hook_args)
             } else {
                 let set_name = match self.get_attr(attr_val, "__set_name__") {
                     Ok(set_name) => set_name,
