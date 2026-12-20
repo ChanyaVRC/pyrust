@@ -88,7 +88,11 @@ impl Interpreter {
     /// next global lookup exactly as they do in CPython.
     #[cold]
     #[inline(never)]
-    fn resolve_global_via_builtins(&self, name: &str, globals: &Value) -> Result<GlobalResolution> {
+    fn resolve_global_via_builtins(
+        &mut self,
+        name: &str,
+        globals: &Value,
+    ) -> Result<GlobalResolution> {
         let configured = globals
             .dict_with(|dict| dict.get(&StrKey("__builtins__")).cloned())
             .flatten();
@@ -125,11 +129,39 @@ impl Interpreter {
                 };
                 Ok(GlobalResolution { value, cache })
             }
-            _ => Err(pyrust_core::type_err!(
-                "'{}' object is not subscriptable",
-                value_type_name_str(&builtins_value),
-            )),
+            // Any other mapping (a `dict` subclass, a user `__getitem__`
+            // object) is subscripted per lookup like CPython's
+            // `PyObject_GetItem(builtins, name)`; a `KeyError` becomes
+            // `NameError`, every other error propagates. Never cacheable.
+            _ => {
+                let provider = builtins_value.clone();
+                let key = Value::string(name);
+                match crate::builtin_modules::operator::getitem_value(self, provider, key) {
+                    Ok(value) => Ok(GlobalResolution {
+                        value,
+                        cache: GlobalResolutionCache::None,
+                    }),
+                    Err(err) if is_key_error(&err) => Err(undefined_name(name)),
+                    Err(err) => Err(err),
+                }
+            }
         }
+    }
+}
+
+/// Whether `err` is a `KeyError` (or a subclass of it).
+fn is_key_error(err: &PyError) -> bool {
+    use crate::interpreter::class_is_builtin_exception_subclass as is_subclass;
+    match err.kind() {
+        pyrust_core::PyErrorKind::KeyError(_) => true,
+        pyrust_core::PyErrorKind::Named(class, _) => class.as_ref() == "KeyError",
+        pyrust_core::PyErrorKind::Class(class, _) => is_subclass(class, "KeyError"),
+        pyrust_core::PyErrorKind::Raised(exc) => match exc.kind() {
+            ValueKind::PyInstance(inst) => is_subclass(&inst.borrow().class, "KeyError"),
+            ValueKind::PyClass(class) => is_subclass(class, "KeyError"),
+            _ => false,
+        },
+        _ => false,
     }
 }
 
