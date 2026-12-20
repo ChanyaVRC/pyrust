@@ -122,6 +122,7 @@ const TAKEN_FROM_ARGUMENT4: i64 = -3;
 const TAKEN_FROM_ARGUMENT4U: i64 = -4;
 const TAKEN_FROM_ARGUMENT8U: i64 = -5;
 
+const FRAME_SIZE_MIN: usize = 4;
 const FRAME_SIZE_TARGET: usize = 64 * 1024;
 
 fn call_pos(interp: &mut Interpreter, callee: Value, args: &[Value]) -> Result<Value> {
@@ -1061,8 +1062,10 @@ fn encode_get(proto: i64, idx: usize) -> Vec<u8> {
 
 fn commit_frame(out: &mut Vec<u8>, frame_buf: &mut Vec<u8>, force: bool) {
     if !frame_buf.is_empty() && (force || frame_buf.len() >= FRAME_SIZE_TARGET) {
-        out.push(0x95);
-        out.extend_from_slice(&(frame_buf.len() as u64).to_le_bytes());
+        if frame_buf.len() >= FRAME_SIZE_MIN {
+            out.push(0x95);
+            out.extend_from_slice(&(frame_buf.len() as u64).to_le_bytes());
+        }
         out.extend_from_slice(frame_buf);
         frame_buf.clear();
     }
