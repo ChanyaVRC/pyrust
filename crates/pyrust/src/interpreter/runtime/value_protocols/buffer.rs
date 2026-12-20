@@ -300,10 +300,26 @@ impl WritableBufferHandle {
 /// Acquire a writable contiguous buffer handle from `bytearray`, writable
 /// contiguous `memoryview`, `array.array`, `bytearray` subclass, or custom
 /// PEP 688 `__buffer__` exporter.
+///
+/// Matches CPython's `w*` (`Py_buffer(accept={rwbuffer})`) converter: any
+/// buffer-acquisition failure (read-only, non-contiguous, released, or custom
+/// `__buffer__` error) maps to
+/// `TypeError: argument must be read-write bytes-like object, not <type>`.
 pub(crate) fn acquire_writable_buffer(
     interp: &mut Interpreter,
     obj: &Value,
 ) -> Result<WritableBufferHandle> {
+    let not_rw_error = || {
+        let type_name: std::borrow::Cow<'static, str> = if obj.is_none() {
+            "None".into()
+        } else {
+            value_type_name_str(obj)
+        };
+        PyError::named(
+            "TypeError",
+            format!("argument must be read-write bytes-like object, not {type_name}"),
+        )
+    };
     if let Some(rc) = pyrust_builtins::bytearray::as_bytearray_rc(obj) {
         let len = rc.borrow().len();
         return Ok(WritableBufferHandle {
@@ -314,7 +330,8 @@ pub(crate) fn acquire_writable_buffer(
         });
     }
     if pyrust_builtins::memoryview::is_memoryview(obj) {
-        let (data, offset, len) = pyrust_builtins::memoryview::writable_contiguous_range(obj)?;
+        let (data, offset, len) = pyrust_builtins::memoryview::writable_contiguous_range(obj)
+            .map_err(|_| not_rw_error())?;
         return Ok(WritableBufferHandle {
             data,
             offset,
@@ -323,13 +340,17 @@ pub(crate) fn acquire_writable_buffer(
         });
     }
     if matches!(obj.kind(), ValueKind::PyInstance(_)) {
-        if let Some(buffer_method) = lookup_value_special_method(obj, "__buffer__").transpose()? {
+        if let Some(buffer_method) = lookup_value_special_method(obj, "__buffer__")
+            .transpose()
+            .map_err(|_| not_rw_error())?
+        {
             let is_inherited_builtin = matches!(
                 buffer_method.kind(),
                 ValueKind::BuiltinFunction("bytes.__buffer__" | "bytearray.__buffer__")
             );
             if !is_inherited_builtin {
-                let mv = acquire_buffer_view(interp, obj, BUF_WRITABLE)?;
+                let mv =
+                    acquire_buffer_view(interp, obj, BUF_WRITABLE).map_err(|_| not_rw_error())?;
                 match pyrust_builtins::memoryview::writable_contiguous_range(&mv) {
                     Ok((data, offset, len)) => {
                         return Ok(WritableBufferHandle {
@@ -339,9 +360,9 @@ pub(crate) fn acquire_writable_buffer(
                             temp_mv: Some(mv),
                         });
                     }
-                    Err(e) => {
+                    Err(_) => {
                         let _ = release_memoryview_with_interp(interp, &mv);
-                        return Err(e);
+                        return Err(not_rw_error());
                     }
                 }
             }
@@ -358,11 +379,5 @@ pub(crate) fn acquire_writable_buffer(
             });
         }
     }
-    Err(PyError::named(
-        "TypeError",
-        format!(
-            "argument must be read-write bytes-like object, not {}",
-            value_type_name_str(obj)
-        ),
-    ))
+    Err(not_rw_error())
 }

@@ -214,12 +214,13 @@ fn value_to_float_for_pack(val: &Value, fmt_str: &str) -> Result<f64> {
         ValueKind::Float(f) => Ok(f),
         ValueKind::Int(n) => Ok(n as f64),
         ValueKind::Bool(b) => Ok(if b { 1.0 } else { 0.0 }),
-        ValueKind::BigInt(bi) => bi.to_f64().ok_or_else(|| {
-            PyError::named(
-                "OverflowError",
-                "int too large to convert to float".to_string(),
-            )
-        }),
+        ValueKind::BigInt(bi) => match bi.to_f64() {
+            Some(f) if f.is_finite() => Ok(f),
+            _ => Err(PyError::named(
+                "ValueError",
+                format!("memoryview: invalid value for format '{fmt_str}'"),
+            )),
+        },
         _ => Err(PyError::named(
             "TypeError",
             format!("memoryview: invalid type for format '{fmt_str}'"),
@@ -255,6 +256,7 @@ fn check_unsigned(bi: &PyBigInt, max: u128, fmt_str: &str) -> Result<u128> {
 
 /// Pack a single Python value into `fmt.itemsize()` bytes.
 pub(crate) fn pack_element(fmt: NativeFormat, fmt_str: &str, val: &Value) -> Result<Vec<u8>> {
+    let fmt_str = fmt_str.strip_prefix('@').unwrap_or(fmt_str);
     let mut out = Vec::with_capacity(fmt.itemsize());
     match fmt {
         NativeFormat::SignedChar => {
@@ -342,25 +344,31 @@ pub(crate) fn pack_element(fmt: NativeFormat, fmt_str: &str, val: &Value) -> Res
             let n = check_signed(&bi, isize::MIN as i128, isize::MAX as i128, fmt_str)? as isize;
             out.extend_from_slice(&n.to_ne_bytes());
         }
-        NativeFormat::USize | NativeFormat::Pointer => {
+        NativeFormat::USize => {
             let bi = value_to_bigint_for_pack(val, fmt_str)?;
             let n = check_unsigned(&bi, usize::MAX as u128, fmt_str)? as usize;
             out.extend_from_slice(&n.to_ne_bytes());
         }
+        NativeFormat::Pointer => {
+            // Matches CPython's `PyLong_AsVoidPtr` in `Objects/memoryobject.c`:
+            // accepts `[isize::MIN, usize::MAX]`, storing negative values in
+            // two's complement.
+            let bi = value_to_bigint_for_pack(val, fmt_str)?;
+            let n = if bi.sign() == PyBigIntSign::Minus {
+                check_signed(&bi, isize::MIN as i128, -1, fmt_str)? as isize as usize
+            } else {
+                check_unsigned(&bi, usize::MAX as u128, fmt_str)? as usize
+            };
+            out.extend_from_slice(&n.to_ne_bytes());
+        }
         NativeFormat::Float16 => {
             let x = value_to_float_for_pack(val, fmt_str)?;
-            let bits = f64_to_f16_bits(x)?;
+            let bits = f64_to_f16_bits(x, fmt_str)?;
             out.extend_from_slice(&bits.to_ne_bytes());
         }
         NativeFormat::Float32 => {
             let x = value_to_float_for_pack(val, fmt_str)?;
             let f = x as f32;
-            if x.is_finite() && f.is_infinite() {
-                return Err(PyError::named(
-                    "OverflowError",
-                    "float too large to pack with f format".to_string(),
-                ));
-            }
             out.extend_from_slice(&f.to_ne_bytes());
         }
         NativeFormat::Float64 => {
@@ -402,7 +410,7 @@ pub(crate) fn pack_element(fmt: NativeFormat, fmt_str: &str, val: &Value) -> Res
     Ok(out)
 }
 
-fn f64_to_f16_bits(x: f64) -> Result<u16> {
+fn f64_to_f16_bits(x: f64, fmt_str: &str) -> Result<u16> {
     let bits = x.to_bits();
     let sign = ((bits >> 48) & 0x8000) as u16;
     let exp = ((bits >> 52) & 0x7ff) as i32;
@@ -440,8 +448,8 @@ fn f64_to_f16_bits(x: f64) -> Result<u16> {
         }
         if h_exp >= 31 {
             return Err(PyError::named(
-                "OverflowError",
-                "float too large to pack with e format".to_string(),
+                "ValueError",
+                format!("memoryview: invalid value for format '{fmt_str}'"),
             ));
         }
         return Ok(sign | ((h_exp as u16) << 10) | (mant as u16));

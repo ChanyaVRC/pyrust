@@ -166,8 +166,12 @@ impl Interpreter {
                 if matches!(receiver.kind(), ValueKind::List(_)) {
                     super::expressions::list_repeat_in_place(&receiver, n)?;
                     Ok(receiver)
-                } else if let Some(data_rc) = pyrust_builtins::bytearray::as_bytearray_rc(&receiver)
+                } else if let Some((data_rc, exports)) =
+                    pyrust_builtins::bytearray::as_bytearray_buffer(&receiver)
                 {
+                    if n != 1 && !data_rc.borrow().is_empty() {
+                        pyrust_builtins::bytearray::check_resizable(&exports)?;
+                    }
                     super::expressions::bytearray_repeat_in_place(&data_rc, n)?;
                     Ok(receiver)
                 } else {
