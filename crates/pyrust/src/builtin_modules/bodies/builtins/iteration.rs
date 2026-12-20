@@ -544,7 +544,7 @@ pyrust_module! {
             // Protocol step 2: __getitem__ + __len__ (sequence protocol).
             // CPython checks __getitem__ first; if present but __len__ is
             // absent it raises "no len()" rather than "not reversible".
-            if let Some(getitem_method) = lookup_class_attr(&class, "__getitem__") {
+            if lookup_class_attr(&class, "__getitem__").is_some() {
                 let len_method = match lookup_class_attr(&class, "__len__") {
                     Some(m) => m,
                     None => {
@@ -559,18 +559,13 @@ pyrust_module! {
                 };
                 let len_val = invoke_class_method(
                     _interp,
-                    len_method.clone(),
+                    len_method,
                     Value::py_instance(Rc::clone(&inst_rc)),
                     &[],
                 )?;
                 let n = _interp.normalize_len_result(&len_val)?;
                 let obj = Value::py_instance(inst_rc);
-                return Ok(make_reversed_getitem_iterator(
-                    obj,
-                    getitem_method,
-                    len_method,
-                    n as usize,
-                ));
+                return Ok(make_reversed_getitem_iterator(obj, n as usize));
             }
             // Protocol step 3: not reversible
             return Err(PyError::named(

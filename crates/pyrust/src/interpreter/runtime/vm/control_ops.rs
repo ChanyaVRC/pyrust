@@ -268,8 +268,12 @@ impl Interpreter {
                 if saved.is_some() {
                     pyrust_core::restore_captured_error_frames(saved);
                 }
+                // `GetIter` already validated the iterator at loop entry; reaching
+                // `NotIterator` during `ForIter` means `__next__` was deleted or
+                // `__class__` was swapped mid-loop. CPython's `FOR_ITER` invokes
+                // `_PyObject_NextNotImplemented`, which reports `not iterable`.
                 Err(pyrust_core::type_err!(
-                    "iter() returned non-iterator of type '{}'",
+                    "'{}' object is not iterable",
                     value_type_name_str(iterator),
                 ))
             }

@@ -149,16 +149,9 @@ pub(crate) fn make_reversed_sequence_iterator(sequence: &Value) -> Result<Value>
 
 /// Construct the lazy reverse adapter for a user `__len__` + `__getitem__`
 /// sequence. No item is requested until the first `next()`.
-pub(crate) fn make_reversed_getitem_iterator(
-    object: Value,
-    getitem_method: Value,
-    length_method: Value,
-    len: usize,
-) -> Value {
+pub(crate) fn make_reversed_getitem_iterator(object: Value, len: usize) -> Value {
     Value::generator(Box::new(GetItemIter {
         obj: object,
-        method: getitem_method,
-        length_method: Some(length_method),
         index: i64::try_from(len).unwrap_or(i64::MAX).saturating_sub(1),
         step: -1,
         remaining: Some(len),
@@ -175,7 +168,7 @@ pub(crate) enum ResolvedIterSlot {
 
 pub(crate) enum IterFallback {
     Missing,
-    GetItem(Value),
+    GetItem,
     NativeBacking(Value),
 }
 
@@ -190,7 +183,7 @@ pub(crate) fn resolve_iter_fallback(
     getitem: Option<Value>,
 ) -> Result<IterFallback> {
     let Some(backing) = effective_builtin_receiver(receiver, &[]) else {
-        return Ok(getitem.map_or(IterFallback::Missing, IterFallback::GetItem));
+        return Ok(getitem.map_or(IterFallback::Missing, |_| IterFallback::GetItem));
     };
     if backing.is_dict() {
         return Err(PyError::named(
@@ -203,21 +196,19 @@ pub(crate) fn resolve_iter_fallback(
         ValueKind::List(_) | ValueKind::Tuple(_) | ValueKind::Str(_) | ValueKind::Bytes(_)
     ) || pyrust_builtins::bytearray::as_bytearray_rc(&backing).is_some();
     if !is_sequence {
-        return Ok(getitem.map_or(IterFallback::Missing, IterFallback::GetItem));
+        return Ok(getitem.map_or(IterFallback::Missing, |_| IterFallback::GetItem));
     }
     Ok(
         match effective_builtin_receiver(receiver, &["__getitem__"]) {
             Some(backing) => IterFallback::NativeBacking(backing),
-            None => getitem.map_or(IterFallback::Missing, IterFallback::GetItem),
+            None => getitem.map_or(IterFallback::Missing, |_| IterFallback::GetItem),
         },
     )
 }
 
-pub(crate) fn make_getitem_iterator(receiver: Value, method: Value) -> Value {
+pub(crate) fn make_getitem_iterator(receiver: Value) -> Value {
     Value::generator(Box::new(GetItemIter {
         obj: receiver,
-        method,
-        length_method: None,
         index: 0,
         step: 1,
         remaining: None,
@@ -387,7 +378,7 @@ pub(crate) fn make_iterator(interp: &mut crate::Interpreter, v: &Value) -> Resul
             ResolvedIterSlot::LookupFailed | ResolvedIterSlot::Missing => {
                 let getitem = metaclass_dunder_for_call(&class, "__getitem__").transpose()?;
                 match resolve_iter_fallback(v, getitem)? {
-                    IterFallback::GetItem(method) => Ok(make_getitem_iterator(v.clone(), method)),
+                    IterFallback::GetItem => Ok(make_getitem_iterator(v.clone())),
                     IterFallback::Missing => Err(pyrust_core::type_err!(
                         "'{}' object is not iterable",
                         value_type_name_str(v)
@@ -411,8 +402,8 @@ pub(crate) fn make_iterator(interp: &mut crate::Interpreter, v: &Value) -> Resul
                 ResolvedIterSlot::LookupFailed => {
                     let getitem = lookup_class_attr(&class, "__getitem__");
                     match resolve_iter_fallback(v, getitem)? {
-                        IterFallback::GetItem(method) => {
-                            return Ok(make_getitem_iterator(v.clone(), method));
+                        IterFallback::GetItem => {
+                            return Ok(make_getitem_iterator(v.clone()));
                         }
                         IterFallback::NativeBacking(backing) => Some(backing),
                         IterFallback::Missing => None,

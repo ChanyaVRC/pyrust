@@ -257,7 +257,7 @@ impl Interpreter {
         &mut self,
         state_rc: &Rc<GeneratorCell>,
     ) -> Result<Option<Value>> {
-        let snapshot: Option<(Value, Value, i64, i64)> = {
+        let snapshot: Option<(Value, i64, i64)> = {
             let borrow = state_rc.borrow();
             if let Some(it) = borrow.downcast_ref::<GetItemIter>() {
                 if it.exhausted {
@@ -275,19 +275,30 @@ impl Interpreter {
                     if let Some(it) = state_rc.borrow_mut().downcast_mut::<GetItemIter>() {
                         it.exhausted = true;
                         it.obj = Value::tuple(Vec::new());
-                        it.method = Value::none();
-                        it.length_method = None;
                     }
                     return Ok(None);
                 }
-                Some((it.obj.clone(), it.method.clone(), it.index, it.step))
+                Some((it.obj.clone(), it.index, it.step))
             } else {
                 return Err(PyError::runtime(
                     "step_getitem_iter on non-GetItemIter state".to_string(),
                 ));
             }
         };
-        let (obj, method, index, step) = snapshot.unwrap();
+        let (obj, index, step) = snapshot.unwrap();
+        // Resolve `__getitem__` live on every step (matching CPython's
+        // `PySequence_GetItem`) so mid-loop class mutation, `__getitem__`
+        // deletion, and `__class__` reassignment take effect immediately.
+        let method = match lookup_value_special_method(&obj, "__getitem__") {
+            Some(Ok(method)) => method,
+            Some(Err(err)) => return Err(err),
+            None => {
+                return Err(pyrust_core::type_err!(
+                    "'{}' object does not support indexing",
+                    value_type_name_str(&obj),
+                ));
+            }
+        };
         let arg = ExpandedCallArg {
             name: None,
             value: Value::int(index),
@@ -312,8 +323,6 @@ impl Interpreter {
                 if let Some(it) = state_rc.borrow_mut().downcast_mut::<GetItemIter>() {
                     it.exhausted = true;
                     it.obj = Value::tuple(Vec::new());
-                    it.method = Value::none();
-                    it.length_method = None;
                 }
                 Ok(None)
             }

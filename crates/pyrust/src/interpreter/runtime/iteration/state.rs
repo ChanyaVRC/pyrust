@@ -531,12 +531,13 @@ pub(crate) enum GuardVersion {
 }
 
 /// Lazy legacy sequence iterator over `obj.__getitem__(0..)`.
+///
+/// Mirrors CPython's `seqiterobject` / `reversedobject`: retains only the
+/// target sequence and cursor state, resolving `__getitem__` / `__len__`
+/// dynamically on each step so mid-loop class mutation or `__class__`
+/// reassignment takes effect immediately.
 pub(crate) struct GetItemIter {
     pub(crate) obj: Value,
-    pub(crate) method: Value,
-    /// `reversed()` retains the sequence's `__len__` slot for its live
-    /// length hint. Forward legacy sequence iterators do not have one.
-    pub(crate) length_method: Option<Value>,
     pub(crate) index: i64,
     pub(crate) step: i64,
     pub(crate) remaining: Option<usize>,
