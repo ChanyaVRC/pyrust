@@ -68,18 +68,18 @@ pub(crate) const OP_LEGACY_SERVER_CONNECT: i64 = 0x0000_0004;
 pub(crate) const OP_IGNORE_UNEXPECTED_EOF: i64 = 0x0000_0080;
 pub(crate) const OP_NO_TICKET: i64 = 0x0000_4000;
 pub(crate) const OP_NO_COMPRESSION: i64 = 0x0002_0000;
-pub(crate) const OP_SINGLE_ECDH_USE: i64 = 0x0008_0000;
-pub(crate) const OP_SINGLE_DH_USE: i64 = 0x0010_0000;
+pub(crate) const OP_SINGLE_ECDH_USE: i64 = 0x0000_0000;
+pub(crate) const OP_SINGLE_DH_USE: i64 = 0x0000_0000;
 pub(crate) const OP_ENABLE_MIDDLEBOX_COMPAT: i64 = 0x0010_0000;
 pub(crate) const OP_CIPHER_SERVER_PREFERENCE: i64 = 0x0040_0000;
-pub(crate) const OP_NO_SSLV2: i64 = 0x0100_0000;
+pub(crate) const OP_NO_SSLV2: i64 = 0x0000_0000;
 pub(crate) const OP_NO_SSLV3: i64 = 0x0200_0000;
 pub(crate) const OP_NO_TLSV1: i64 = 0x0400_0000;
 pub(crate) const OP_NO_TLSV1_2: i64 = 0x0800_0000;
 pub(crate) const OP_NO_TLSV1_1: i64 = 0x1000_0000;
 pub(crate) const OP_NO_TLSV1_3: i64 = 0x2000_0000;
 pub(crate) const OP_NO_RENEGOTIATION: i64 = 0x4000_0000;
-pub(crate) const OP_ALL: i64 = 0x8000_0BFF;
+pub(crate) const OP_ALL: i64 = 0x8000_0050;
 
 pub(crate) const VERIFY_DEFAULT: i64 = 0;
 pub(crate) const VERIFY_CRL_CHECK_LEAF: i64 = 0x4;
@@ -264,8 +264,15 @@ impl SslContextState {
             check_hostname,
             minimum_version: min_ver,
             maximum_version: max_ver,
-            options: OP_ALL | OP_NO_SSLV2 | OP_NO_SSLV3 | OP_NO_COMPRESSION,
-            verify_flags: VERIFY_X509_STRICT | VERIFY_X509_TRUSTED_FIRST,
+            options: OP_ALL
+                | OP_NO_SSLV2
+                | OP_NO_SSLV3
+                | OP_NO_COMPRESSION
+                | OP_CIPHER_SERVER_PREFERENCE
+                | OP_SINGLE_DH_USE
+                | OP_SINGLE_ECDH_USE
+                | OP_ENABLE_MIDDLEBOX_COMPAT,
+            verify_flags: VERIFY_X509_TRUSTED_FIRST,
             alpn_protocols: Vec::new(),
             tls12_ciphers: evaluate_cipher_string(DEFAULT_CIPHER_STRING)
                 .map(|(ciphers, _)| ciphers)
@@ -834,6 +841,25 @@ impl ServerCertVerifier for ChainOnlyServerCertVerifier {
 }
 
 // ── Python SSL exception helpers ─────────────────────────────────────────────
+
+/// A plain 1-argument `SSLError(msg)` (`PyErr_SetString(PySSLErrorObject, msg)`),
+/// used e.g. by `MemoryBIO.write()` after `write_eof()`.
+pub(crate) fn raise_ssl_error_msg(interp: &mut Interpreter, msg: &str) -> PyError {
+    let Ok(ssl_mod) = interp.load_module("ssl") else {
+        return PyError::named("OSError", msg);
+    };
+    let Ok(cls) = interp.get_attr(&ssl_mod, "SSLError") else {
+        return PyError::named("OSError", msg);
+    };
+    let args = [ExpandedCallArg {
+        name: None,
+        value: Value::string(msg),
+    }];
+    match interp.call_function_expanded(cls, &args) {
+        Ok(inst) => PyError::raised(inst),
+        Err(_) => PyError::named("OSError", msg),
+    }
+}
 
 pub(crate) fn raise_ssl_error(
     interp: &mut Interpreter,

@@ -1706,9 +1706,9 @@ pub(crate) fn u16_arg(
     let value = module_one(name, args)?;
     let index = index_of(interp, &value)?;
     match int_i64(&index) {
-        Some(n) if i32::try_from(n).is_err() => Err(PyError::named(
+        Some(n) if std::ffi::c_long::try_from(n).is_err() => Err(PyError::named(
             "OverflowError",
-            "Python int too large to convert to C int",
+            "Python int too large to convert to C long",
         )),
         Some(n) if n < 0 => Err(PyError::named(
             "OverflowError",
@@ -1721,7 +1721,7 @@ pub(crate) fn u16_arg(
         )),
         None => Err(PyError::named(
             "OverflowError",
-            "Python int too large to convert to C int",
+            "Python int too large to convert to C long",
         )),
     }
 }
