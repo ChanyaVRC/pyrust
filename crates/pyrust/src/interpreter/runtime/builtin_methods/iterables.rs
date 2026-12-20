@@ -44,13 +44,19 @@ impl Interpreter {
         if let Some(target_id) = target_list.value_id()
             && builtin_data_backing(iterable).is_some_and(|b| b.value_id() == Some(target_id))
         {
-            let snapshot = self.collect_iterable(iterable)?;
+            let snapshot = self.collect_sequence_constructor_iterable(iterable)?;
             target_list.list_extend(snapshot)?;
             return Ok(());
         }
         let iterator = match self.mapping_proxy_iterator_with_length_hint(iterable)? {
             Some(iterator) => iterator,
-            None => make_iterator(self, iterable)?,
+            None => {
+                let iterator = make_iterator(self, iterable)?;
+                if self.instance_has_length_hint_slot(iterable) {
+                    let _ = self.object_length_hint(iterable, 8)?;
+                }
+                iterator
+            }
         };
         while let Some(item) = self.try_call_next(&iterator)? {
             target_list.list_push(item)?;

@@ -520,6 +520,77 @@ fn set_binary_op_from_items(
     }))
 }
 
+/// Unwrap a `set`, `frozenset`, or subclass thereof to its underlying
+/// `ValueKind::Set` or `frozenset` `BuiltinObject` without cloning the table.
+fn live_set_backing(v: &Value) -> Option<Value> {
+    if matches!(v.kind(), ValueKind::Set(_)) || pyrust_builtins::frozenset::as_items(v).is_some() {
+        return Some(v.clone());
+    }
+    builtin_data_backing(v).and_then(|backing| live_set_backing(&backing))
+}
+
+/// Check whether every element of `subset` (walked live by index) is contained
+/// in `superset` (probed live on each step), mirroring CPython's `set_issubset`.
+fn live_set_is_subset(interp: &mut Interpreter, subset: &Value, superset: &Value) -> Result<bool> {
+    let subset_has_obj = if let Some(s) = subset.as_set() {
+        set_has_object_key(&s)
+    } else if let Some(fs) = pyrust_builtins::frozenset::as_items(subset) {
+        set_has_object_key(&fs)
+    } else {
+        true
+    };
+    let superset_has_obj = if let Some(s) = superset.as_set() {
+        set_has_object_key(&s)
+    } else if let Some(fs) = pyrust_builtins::frozenset::as_items(superset) {
+        set_has_object_key(&fs)
+    } else {
+        true
+    };
+    if !subset_has_obj && !superset_has_obj {
+        let contained = |sub: &PySet| -> bool {
+            if let Some(sup) = superset.as_set() {
+                sub.iter().all(|k| sup.contains(k))
+            } else if let Some(sup) = pyrust_builtins::frozenset::as_items(superset) {
+                sub.iter().all(|k| sup.contains(k))
+            } else {
+                false
+            }
+        };
+        return if let Some(sub) = subset.as_set() {
+            Ok(contained(&sub))
+        } else if let Some(sub) = pyrust_builtins::frozenset::as_items(subset) {
+            Ok(contained(&sub))
+        } else {
+            Ok(false)
+        };
+    }
+
+    let mut pos = 0usize;
+    loop {
+        let next_key = if let Some(sub) = subset.as_set() {
+            sub.get_index(pos).cloned()
+        } else if let Some(sub) = pyrust_builtins::frozenset::as_items(subset) {
+            sub.get_index(pos).cloned()
+        } else {
+            None
+        };
+        let Some(k) = next_key else {
+            return Ok(true);
+        };
+        pos += 1;
+        let found = if matches!(superset.kind(), ValueKind::Set(_)) {
+            interp.set_lookup(superset, &k)?.is_some()
+        } else if let Some(sup) = pyrust_builtins::frozenset::as_items(superset) {
+            interp.set_lookup_in(&sup, &k)?.is_some()
+        } else {
+            false
+        };
+        if !found {
+            return Ok(false);
+        }
+    }
+}
+
 /// Set/frozenset subset-relation comparison.
 ///
 /// Returns `Some(Ok(bool))` when both `left` and `right` are set/frozenset
@@ -592,51 +663,55 @@ pub(super) fn set_subset_cmp(
     // Both operands must be set-like (set/frozenset/subclass or a set-like dict
     // view, issue #1891); otherwise fall through to the normal comparison path
     // so it raises the `'<=' not supported between …` TypeError.
-    let (a, _) = match interp.coerce_set_operand(left)? {
-        Ok(items) => items,
-        Err(e) => return Some(Err(e)),
+    let (Some(left_len), Some(right_len)) = (set_comparison_len(left), set_comparison_len(right))
+    else {
+        return None;
     };
-    let (b, _) = match interp.coerce_set_operand(right)? {
-        Ok(items) => items,
-        Err(e) => return Some(Err(e)),
-    };
-    // Fast path: all-primitive operands — raw `contains` is exact (issue #1907).
-    let needs_eq = set_has_object_key(&a) || set_has_object_key(&b);
-    let (is_subset, is_superset) = if !needs_eq {
-        (
-            a.iter().all(|k| b.contains(k)),
-            b.iter().all(|k| a.contains(k)),
-        )
-    } else {
-        // Slow path: membership via `set_lookup_in` so user `__eq__` decides.
-        let compute = (|| -> Result<(bool, bool)> {
-            let mut subset = true;
-            for k in a.iter() {
-                if interp.set_lookup_in(&b, k)?.is_none() {
-                    subset = false;
-                    break;
-                }
-            }
-            let mut superset = true;
-            for k in b.iter() {
-                if interp.set_lookup_in(&a, k)?.is_none() {
-                    superset = false;
-                    break;
-                }
-            }
-            Ok((subset, superset))
-        })();
-        match compute {
-            Ok(pair) => pair,
-            Err(e) => return Some(Err(e)),
-        }
-    };
-    let result = match op {
-        BinaryOp::Lt => is_subset && !is_superset,
-        BinaryOp::Le => is_subset,
-        BinaryOp::Gt => is_superset && !is_subset,
-        BinaryOp::Ge => is_superset,
+    let impossible = match op {
+        BinaryOp::Lt => left_len >= right_len,
+        BinaryOp::Le => left_len > right_len,
+        BinaryOp::Gt => left_len <= right_len,
+        BinaryOp::Ge => left_len < right_len,
         _ => unreachable!("set_subset_cmp called with non-comparison op"),
     };
-    Some(Ok(Value::bool_(result)))
+    if impossible {
+        return Some(Ok(Value::bool_(false)));
+    }
+    let (subset_val, superset_val) = match op {
+        BinaryOp::Lt | BinaryOp::Le => (left, right),
+        BinaryOp::Gt | BinaryOp::Ge => (right, left),
+        _ => unreachable!("set_subset_cmp called with non-comparison op"),
+    };
+    if let (Some(sub_live), Some(sup_live)) =
+        (live_set_backing(subset_val), live_set_backing(superset_val))
+    {
+        return Some(live_set_is_subset(interp, &sub_live, &sup_live).map(Value::bool_));
+    }
+
+    let (sub_items, _) = match interp.coerce_set_operand(subset_val)? {
+        Ok(items) => items,
+        Err(e) => return Some(Err(e)),
+    };
+    let (sup_items, _) = match interp.coerce_set_operand(superset_val)? {
+        Ok(items) => items,
+        Err(e) => return Some(Err(e)),
+    };
+    let needs_eq = set_has_object_key(&sub_items) || set_has_object_key(&sup_items);
+    let is_subset = if !needs_eq {
+        sub_items.iter().all(|k| sup_items.contains(k))
+    } else {
+        let mut ok = true;
+        for k in sub_items.iter() {
+            match interp.set_lookup_in(&sup_items, k) {
+                Ok(Some(_)) => {}
+                Ok(None) => {
+                    ok = false;
+                    break;
+                }
+                Err(e) => return Some(Err(e)),
+            }
+        }
+        ok
+    };
+    Some(Ok(Value::bool_(is_subset)))
 }

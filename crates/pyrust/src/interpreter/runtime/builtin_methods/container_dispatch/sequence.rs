@@ -63,10 +63,7 @@ impl Interpreter {
                     })
                     .unwrap_or(false);
                 if needs_dispatch {
-                    let snapshot = receiver.list_with(|items| items.to_vec()).ok_or_else(|| {
-                        pyrust_core::type_err!("list.index receiver is not a list")
-                    })?;
-                    self.call_seq_count(snapshot, &pos, "list")
+                    self.call_list_count(&receiver, &pos)
                 } else {
                     pyrust_builtins::list::call_resolved(spec.method(), &receiver, pos, kw)
                 }

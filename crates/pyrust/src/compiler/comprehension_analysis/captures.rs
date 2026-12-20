@@ -286,15 +286,19 @@ fn promote_comp_captures(
             && let Some(c) = &first.cond
         {
             collect_free_var_reads_in_expr(c, &mut inner_uses);
+            collect_transitive_free_vars_in_expr(c, &mut inner_uses);
         }
         for clause in clauses.iter().skip(1) {
             collect_free_var_reads_in_expr(&clause.iter, &mut inner_uses);
+            collect_transitive_free_vars_in_expr(&clause.iter, &mut inner_uses);
             if let Some(c) = &clause.cond {
                 collect_free_var_reads_in_expr(c, &mut inner_uses);
+                collect_transitive_free_vars_in_expr(c, &mut inner_uses);
             }
         }
         for expr in result_exprs {
             collect_free_var_reads_in_expr(expr, &mut inner_uses);
+            collect_transitive_free_vars_in_expr(expr, &mut inner_uses);
         }
         // Remove names bound by the comprehension's own clause targets.
         for name in inner_uses {
@@ -335,6 +339,7 @@ fn lambda_captures_in_expr(
             if !is_class_scope {
                 let mut body_uses = HashSet::new();
                 collect_free_var_reads_in_expr(body, &mut body_uses);
+                collect_transitive_free_vars_in_expr(body, &mut body_uses);
                 for param in params {
                     body_uses.remove(param.name.as_str());
                 }
