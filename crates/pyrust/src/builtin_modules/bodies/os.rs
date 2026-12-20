@@ -320,7 +320,9 @@ pyrust_module! {
     fn getppid(args) -> Result<Value> { system::getppid(args, FN_NAME) }
     fn cpu_count(args) -> Result<Value> { system::cpu_count(args, FN_NAME) }
     fn urandom(args) -> Result<Value> { system::urandom(args, FN_NAME) }
-    fn strerror(args) -> Result<Value> { system::strerror(args, FN_NAME) }
+    fn strerror(#[positional_only] code: PyIndex) -> Result<Value> {
+        system::strerror(code)
+    }
     fn get_terminal_size(args) -> Result<Value> { system::get_terminal_size(args, FN_NAME) }
     fn system(command: PyStr<'_>) -> Result<Value> { process::system(_interp, &command) }
     fn popen(

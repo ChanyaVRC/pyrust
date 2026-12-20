@@ -1,6 +1,7 @@
 //! Process identity, host capabilities, entropy, and terminal queries.
 
 use crate::error::{PyError, Result};
+use crate::interpreter::builtin_args::PyIndex;
 use crate::interpreter::{ExpandedCallArg, reject_keyword_args_expanded};
 use crate::value::Value;
 
@@ -49,19 +50,17 @@ pub(super) fn urandom(args: &[ExpandedCallArg], fn_name: &str) -> Result<Value> 
     Ok(Value::bytes(os_urandom(size as usize)?))
 }
 
-pub(super) fn strerror(args: &[ExpandedCallArg], fn_name: &str) -> Result<Value> {
-    reject_keyword_args_expanded(fn_name, args)?;
-    if args.len() != 1 {
-        return Err(PyError::named(
-            "TypeError",
-            format!(
-                "{fn_name}() takes exactly 1 argument ({} given)",
-                args.len()
-            ),
-        ));
-    }
-    let code = require_int(fn_name, &args[0].value, "code")?;
-    Ok(Value::string(pyrust_core::crt_strerror(code as i32)))
+pub(super) fn strerror(code: PyIndex) -> Result<Value> {
+    let code = code
+        .as_i64()
+        .and_then(|n| i32::try_from(n).ok())
+        .ok_or_else(|| {
+            PyError::named(
+                "OverflowError",
+                "Python int too large to convert to C int".to_string(),
+            )
+        })?;
+    Ok(Value::string(pyrust_core::crt_strerror(code)))
 }
 
 pub(super) fn get_terminal_size(args: &[ExpandedCallArg], fn_name: &str) -> Result<Value> {

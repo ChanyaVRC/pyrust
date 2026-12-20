@@ -181,7 +181,7 @@ pub(crate) fn exception_reduce_args(exception: &Rc<RefCell<PyInstance>>) -> Valu
     else {
         return args;
     };
-    if items.len() < 2 || !classify_exception_class(&inst.class).os_error {
+    if items.len() != 2 || !classify_exception_class(&inst.class).os_error {
         return args;
     }
     let mut rebuilt = vec![items[0].clone(), items[1].clone(), filename.clone()];

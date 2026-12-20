@@ -984,7 +984,27 @@ pub fn errno_to_oserror_class(errno: i64) -> Option<&'static str> {
             _ => None,
         }
     }
-    #[cfg(not(windows))]
+    #[cfg(target_os = "macos")]
+    {
+        match errno {
+            1 | 13 => Some("PermissionError"),
+            2 => Some("FileNotFoundError"),
+            3 => Some("ProcessLookupError"),
+            4 => Some("InterruptedError"),
+            10 => Some("ChildProcessError"),
+            35 | 36 | 37 => Some("BlockingIOError"),
+            17 => Some("FileExistsError"),
+            20 => Some("NotADirectoryError"),
+            21 => Some("IsADirectoryError"),
+            32 | 58 => Some("BrokenPipeError"),
+            53 => Some("ConnectionAbortedError"),
+            54 => Some("ConnectionResetError"),
+            60 => Some("TimeoutError"),
+            61 => Some("ConnectionRefusedError"),
+            _ => None,
+        }
+    }
+    #[cfg(not(any(windows, target_os = "macos")))]
     {
         match errno {
             1 | 13 => Some("PermissionError"),
