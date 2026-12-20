@@ -1172,6 +1172,47 @@ mod tests {
     }
 
     #[test]
+    fn errno_to_oserror_class_matches_host_platform() {
+        use super::errno_to_oserror_class;
+        assert_eq!(errno_to_oserror_class(1), Some("PermissionError"));
+        assert_eq!(errno_to_oserror_class(2), Some("FileNotFoundError"));
+        assert_eq!(errno_to_oserror_class(13), Some("PermissionError"));
+        assert_eq!(errno_to_oserror_class(17), Some("FileExistsError"));
+        assert_eq!(errno_to_oserror_class(20), Some("NotADirectoryError"));
+        assert_eq!(errno_to_oserror_class(21), Some("IsADirectoryError"));
+        assert_eq!(errno_to_oserror_class(32), Some("BrokenPipeError"));
+        assert_eq!(errno_to_oserror_class(22), None);
+        assert_eq!(errno_to_oserror_class(999_999), None);
+
+        #[cfg(windows)]
+        {
+            assert_eq!(errno_to_oserror_class(11), Some("BlockingIOError"));
+            assert_eq!(errno_to_oserror_class(10035), Some("BlockingIOError"));
+            assert_eq!(errno_to_oserror_class(10058), Some("BrokenPipeError"));
+            assert_eq!(errno_to_oserror_class(10060), Some("TimeoutError"));
+            assert_eq!(
+                errno_to_oserror_class(10061),
+                Some("ConnectionRefusedError")
+            );
+        }
+        #[cfg(target_os = "macos")]
+        {
+            assert_eq!(errno_to_oserror_class(11), None); // EDEADLK on Darwin
+            assert_eq!(errno_to_oserror_class(35), Some("BlockingIOError"));
+            assert_eq!(errno_to_oserror_class(58), Some("BrokenPipeError"));
+            assert_eq!(errno_to_oserror_class(60), Some("TimeoutError"));
+            assert_eq!(errno_to_oserror_class(61), Some("ConnectionRefusedError"));
+        }
+        #[cfg(not(any(windows, target_os = "macos")))]
+        {
+            assert_eq!(errno_to_oserror_class(11), Some("BlockingIOError"));
+            assert_eq!(errno_to_oserror_class(108), Some("BrokenPipeError"));
+            assert_eq!(errno_to_oserror_class(110), Some("TimeoutError"));
+            assert_eq!(errno_to_oserror_class(111), Some("ConnectionRefusedError"));
+        }
+    }
+
+    #[test]
     fn pyerror_and_result_sizes_stay_compact() {
         assert_eq!(
             size_of::<PyError>(),
