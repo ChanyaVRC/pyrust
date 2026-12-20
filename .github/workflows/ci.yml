@@ -74,9 +74,6 @@ jobs:
 
   unit_and_integration:
     runs-on: ${{ matrix.os }}
-    # macOS coverage is informational until the platform failures it exposed are fixed
-    # (see PR #4285 for the list); Linux and Windows stay blocking.
-    continue-on-error: ${{ matrix.os == 'macos-latest' }}
     strategy:
       fail-fast: false
       matrix:
@@ -121,14 +118,15 @@ jobs:
       # the full CPython-vs-PyRust sweep twice per OS. `--skip` is a libtest
       # filter applied to each test binary, so binaries without that test are
       # unaffected.
+      # macOS test results are informational until the pre-existing macOS failures
+      # exposed by this coverage are fixed (see PR #4285); the macOS job still builds,
+      # and the step shows as failed in the log. Linux and Windows stay blocking.
       - name: Run unit and integration tests (parity runs in its own job)
+        continue-on-error: ${{ matrix.os == 'macos-latest' }}
         run: cargo test --verbose --no-fail-fast -- --skip compare_against_python_reference_for_all_py_tests
 
   parity:
     runs-on: ${{ matrix.os }}
-    # macOS coverage is informational until the platform failures it exposed are fixed
-    # (see PR #4285 for the list); Linux and Windows stay blocking.
-    continue-on-error: ${{ matrix.os == 'macos-latest' }}
     strategy:
       fail-fast: false
       matrix:
@@ -155,7 +153,10 @@ jobs:
       - name: Build
         run: cargo build --verbose
 
+      # macOS parity is informational until the pre-existing macOS divergences are fixed
+      # (see PR #4285). Linux and Windows stay blocking.
       - name: Run Python parity test
+        continue-on-error: ${{ matrix.os == 'macos-latest' }}
         run: cargo test --test parity_compare --verbose
 
   # Shipped binaries are built with `lto = "fat"` + `codegen-units = 1`
