@@ -88,7 +88,11 @@ impl Interpreter {
     /// next global lookup exactly as they do in CPython.
     #[cold]
     #[inline(never)]
-    fn resolve_global_via_builtins(&self, name: &str, globals: &Value) -> Result<GlobalResolution> {
+    fn resolve_global_via_builtins(
+        &mut self,
+        name: &str,
+        globals: &Value,
+    ) -> Result<GlobalResolution> {
         let configured = globals
             .dict_with(|dict| dict.get(&StrKey("__builtins__")).cloned())
             .flatten();
@@ -125,10 +129,20 @@ impl Interpreter {
                 };
                 Ok(GlobalResolution { value, cache })
             }
-            _ => Err(pyrust_core::type_err!(
-                "'{}' object is not subscriptable",
-                value_type_name_str(&builtins_value),
-            )),
+            // Any other mapping (a `dict` subclass, a user `__getitem__`
+            // object) is subscripted per lookup like CPython's
+            // `PyObject_GetItem(builtins, name)`; a `KeyError` becomes
+            // `NameError`, every other error propagates. Never cacheable.
+            _ => {
+                let provider = builtins_value.clone();
+                match self.load_name_from_mapping_locals(&provider, name)? {
+                    Some(value) => Ok(GlobalResolution {
+                        value,
+                        cache: GlobalResolutionCache::None,
+                    }),
+                    None => Err(undefined_name(name)),
+                }
+            }
         }
     }
 }

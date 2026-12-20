@@ -343,8 +343,7 @@ mod namespaces {
         env_assign_local, get_int_max_str_digits, invoke_class_method, is_cached_builtins_module,
         lookup_class_attr, lookup_name_in_env, lookup_name_in_env_as_free, lookup_name_in_module,
         lookup_value_special_method, module_env, module_type_singleton, object_class_singleton,
-        set_int_max_str_digits, unbound_binding_error, value_type_name_str, values_are_identical,
-        vm_read,
+        set_int_max_str_digits, unbound_binding_error, values_are_identical, vm_read,
     };
     include!("runtime/namespaces.rs");
 }
