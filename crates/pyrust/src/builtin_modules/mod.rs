@@ -414,6 +414,7 @@ macro_rules! pyrust_builtin_modules {
                 "importlib.metadata._text" => {
                     return importlib_metadata_text::post_load_init(interp, module);
                 }
+                "_imp" => return _imp::post_load_init(interp, module),
                 "_frozen_importlib" => return _frozen_importlib::post_load_init(interp, module),
                 "_frozen_importlib_external" => {
                     return _frozen_importlib_external::post_load_init(interp, module);

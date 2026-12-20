@@ -498,7 +498,7 @@ fn missing_option_arguments_and_unknown_flags_exit_with_code_2() {
         (&["-c"][..], "Argument expected for the -c option"),
         (&["-m"][..], "Argument expected for the -m option"),
         (&["-Z"][..], "Unknown option: -Z"),
-        (&["--unknown-flag"][..], "Unknown option: --unknown-flag"),
+        (&["--unknown-flag"][..], "unknown option --unknown-flag"),
     ] {
         let output = run_cli(None, args);
         assert_eq!(

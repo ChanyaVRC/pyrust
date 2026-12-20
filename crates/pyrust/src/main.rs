@@ -74,7 +74,7 @@ impl CliUsageError {
     fn usage_line(prog: &str) -> String {
         format!(
             "usage: {prog} [option] ... [-c cmd | -m mod | file | -] [arg] ...\n\
-             Try `{prog} -h' for more information."
+             Try `python -h' for more information."
         )
     }
 
@@ -89,8 +89,13 @@ impl CliUsageError {
     }
 
     fn unknown_option(opt: &str, prog: &str) -> Self {
+        let header = if opt.starts_with("--") {
+            format!("unknown option {opt}")
+        } else {
+            format!("Unknown option: {opt}")
+        };
         Self {
-            message: format!("Unknown option: {opt}\n{}", Self::usage_line(prog)),
+            message: format!("{header}\n{}", Self::usage_line(prog)),
             exit_code: 2,
         }
     }
@@ -380,32 +385,34 @@ where
         }
         if arg == "--help" {
             help_mode = Some(HelpMode::Main);
-            i += 1;
-            continue;
+            break;
         }
         if arg == "--help-env" {
             help_mode = Some(HelpMode::Env);
-            i += 1;
-            continue;
+            break;
         }
         if arg == "--help-xoptions" {
             help_mode = Some(HelpMode::XOptions);
-            i += 1;
-            continue;
+            break;
         }
         if arg == "--help-all" {
             help_mode = Some(HelpMode::All);
-            i += 1;
-            continue;
+            break;
         }
         if arg == "--check-hash-based-pycs" {
             let Some(val) = args.get(i + 1) else {
-                return Err(CliUsageError::missing_arg("--check-hash-based-pycs", prog));
+                return Err(CliUsageError {
+                    message: format!(
+                        "Argument expected for the --check-hash-based-pycs options\n{}",
+                        CliUsageError::usage_line(prog)
+                    ),
+                    exit_code: 2,
+                });
             };
             if !matches!(val.as_str(), "default" | "always" | "never") {
                 return Err(CliUsageError {
                     message: format!(
-                        "unknown option --check-hash-based-pycs={val}\n{}",
+                        "--check-hash-based-pycs must be one of 'default', 'always', or 'never'\n{}",
                         CliUsageError::usage_line(prog)
                     ),
                     exit_code: 2,
@@ -487,7 +494,7 @@ where
                         j += 1;
                     }
                     b'B' => {
-                        config.dont_write_bytecode += 1;
+                        config.dont_write_bytecode = 1;
                         j += 1;
                     }
                     b'd' => {
@@ -495,12 +502,13 @@ where
                         j += 1;
                     }
                     b'E' => {
-                        config.ignore_environment += 1;
+                        config.ignore_environment = 1;
                         j += 1;
                     }
                     b'h' | b'?' => {
                         help_mode = Some(HelpMode::Main);
-                        j += 1;
+                        terminated = true;
+                        break;
                     }
                     b'i' => {
                         config.inspect += 1;
@@ -508,11 +516,20 @@ where
                         j += 1;
                     }
                     b'I' => {
-                        config.isolated += 1;
-                        config.ignore_environment += 1;
-                        config.no_user_site += 1;
+                        config.isolated = 1;
+                        config.ignore_environment = 1;
+                        config.no_user_site = 1;
                         config.safe_path = true;
                         j += 1;
+                    }
+                    b'J' => {
+                        return Err(CliUsageError {
+                            message: format!(
+                                "-J is reserved for Jython\n{}",
+                                CliUsageError::usage_line(prog)
+                            ),
+                            exit_code: 2,
+                        });
                     }
                     b'O' => {
                         config.optimize += 1;
@@ -532,11 +549,11 @@ where
                         j += 1;
                     }
                     b's' => {
-                        config.no_user_site += 1;
+                        config.no_user_site = 1;
                         j += 1;
                     }
                     b'S' => {
-                        config.no_site += 1;
+                        config.no_site = 1;
                         j += 1;
                     }
                     b'u' => {
@@ -653,31 +670,29 @@ where
     let mut env_warnoptions: Vec<String> = Vec::new();
     if config.ignore_environment == 0 && config.isolated == 0 {
         if let Some(v) = get_env("PYTHONDEBUG") {
-            config.debug += parse_env_count(&v);
+            config.debug = config.debug.max(parse_env_count(&v));
         }
         if let Some(v) = get_env("PYTHONINSPECT")
-            && !v.is_empty()
+            && parse_env_count(&v) > 0
             && config.inspect == 0
         {
             config.inspect = 1;
         }
         if let Some(v) = get_env("PYTHONOPTIMIZE") {
-            config.optimize += parse_env_count(&v);
+            config.optimize = config.optimize.max(parse_env_count(&v));
         }
         if let Some(v) = get_env("PYTHONDONTWRITEBYTECODE")
-            && !v.is_empty()
-            && config.dont_write_bytecode == 0
+            && parse_env_count(&v) > 0
         {
             config.dont_write_bytecode = 1;
         }
         if let Some(v) = get_env("PYTHONNOUSERSITE")
-            && !v.is_empty()
-            && config.no_user_site == 0
+            && parse_env_count(&v) > 0
         {
             config.no_user_site = 1;
         }
         if let Some(v) = get_env("PYTHONVERBOSE") {
-            config.verbose += parse_env_count(&v);
+            config.verbose = config.verbose.max(parse_env_count(&v));
         }
         // `_Py_get_env_flag`: "0" leaves stdio buffered; any other value,
         // including one that is not a number, unbuffers it.
@@ -2135,7 +2150,33 @@ mod tests {
 
         let unknown_long = parse_no_env(&["pyrust", "--bogus"]).unwrap_err();
         assert_eq!(unknown_long.exit_code, 2);
-        assert!(unknown_long.message.contains("Unknown option: --bogus"));
+        assert!(unknown_long.message.contains("unknown option --bogus"));
+
+        let jython_flag = parse_no_env(&["pyrust", "-J"]).unwrap_err();
+        assert_eq!(jython_flag.exit_code, 2);
+        assert!(jython_flag.message.contains("-J is reserved for Jython"));
+
+        let bad_pyc_sep =
+            parse_no_env(&["pyrust", "--check-hash-based-pycs", "bogus"]).unwrap_err();
+        assert_eq!(bad_pyc_sep.exit_code, 2);
+        assert!(
+            bad_pyc_sep
+                .message
+                .contains("--check-hash-based-pycs must be one of 'default', 'always', or 'never'")
+        );
+
+        let missing_pyc = parse_no_env(&["pyrust", "--check-hash-based-pycs"]).unwrap_err();
+        assert_eq!(missing_pyc.exit_code, 2);
+        assert!(
+            missing_pyc
+                .message
+                .contains("Argument expected for the --check-hash-based-pycs options")
+        );
+
+        assert_eq!(
+            parse_no_env(&["pyrust", "-?", "--bogus"]).unwrap().action,
+            CliAction::PrintHelp
+        );
 
         let version_then_unknown = parse_no_env(&["pyrust", "-V", "--bogus"]).unwrap_err();
         assert_eq!(version_then_unknown.exit_code, 2);
