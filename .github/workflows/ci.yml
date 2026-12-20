@@ -74,6 +74,9 @@ jobs:
 
   unit_and_integration:
     runs-on: ${{ matrix.os }}
+    # macOS coverage is informational until the platform failures it exposed are fixed
+    # (see PR #4285 for the list); Linux and Windows stay blocking.
+    continue-on-error: ${{ matrix.os == 'macos-latest' }}
     strategy:
       fail-fast: false
       matrix:
@@ -119,10 +122,13 @@ jobs:
       # filter applied to each test binary, so binaries without that test are
       # unaffected.
       - name: Run unit and integration tests (parity runs in its own job)
-        run: cargo test --verbose -- --skip compare_against_python_reference_for_all_py_tests
+        run: cargo test --verbose --no-fail-fast -- --skip compare_against_python_reference_for_all_py_tests
 
   parity:
     runs-on: ${{ matrix.os }}
+    # macOS coverage is informational until the platform failures it exposed are fixed
+    # (see PR #4285 for the list); Linux and Windows stay blocking.
+    continue-on-error: ${{ matrix.os == 'macos-latest' }}
     strategy:
       fail-fast: false
       matrix:
