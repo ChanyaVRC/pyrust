@@ -7,8 +7,9 @@ use crate::ast::CaretSpan;
 use crate::bytecode::{Insn, Reg};
 
 use crate::mir::insn_info::jump_offset_mut;
-use crate::mir::ir::{BlockId, MirFn, Terminator, Val};
+use crate::mir::ir::{BlockId, MirFn, MirOp, Terminator, Val};
 use crate::mir::verify::DominatorTree;
+use crate::value::Value;
 
 /// Resolve a set of parallel register copies `(dst, src)` into a cycle-safe
 /// sequence of `Insn::Move` instructions using `cycle_tmp` to break swap cycles
@@ -68,6 +69,9 @@ pub(super) struct EdgeTrampoline {
     pub(super) target: BlockId,
     pub(super) lineno: u32,
     pub(super) col_span: CaretSpan,
+    /// When true, emit a standalone `Insn::ReturnNone` attributed to `(lineno, col_span)`
+    /// instead of copying registers and jumping to `target`.
+    pub(super) return_none: bool,
 }
 
 /// Trampoline placement tables ensuring forward edges remain strictly forward
@@ -78,6 +82,35 @@ pub(super) struct TrampolinePlan {
     pub(super) has_back_tramp_after: Vec<bool>,
     pub(super) fwd_tramps_before: Vec<Vec<(usize, EdgeTrampoline)>>,
     pub(super) tramp_pc: Vec<usize>,
+    /// Inherited `(lineno, col_span)` for each synthetic fall-off-the-end
+    /// `ReturnNone` block (`term_lineno == 0`) targeted by a taken branch edge.
+    pub(super) synthetic_ret_loc: Vec<Option<(u32, CaretSpan)>>,
+}
+
+/// Return true when `target` is a synthetic fall-off-the-end `ReturnNone`
+/// block (`term_lineno == 0`, no params, `exc_depth == 0`, no non-elided body
+/// instructions).
+pub(super) fn is_synthetic_return_none_block(
+    func: &MirFn,
+    const_val_of: &[Option<Value>],
+    target: BlockId,
+) -> bool {
+    let b = &func.blocks[target.0 as usize];
+    if b.term_lineno != 0 || !b.params.is_empty() || b.exc_depth != 0 {
+        return false;
+    }
+    let Terminator::Return(rv) = b.term else {
+        return false;
+    };
+    if !const_val_of[rv.0 as usize]
+        .as_ref()
+        .is_some_and(Value::is_none)
+    {
+        return false;
+    }
+    b.instrs
+        .iter()
+        .all(|inst| inst.def == Some(rv) && matches!(&inst.op, MirOp::Const(v) if v.is_none()))
 }
 
 /// Compute the non-trivial parallel register copies required along a CFG edge
@@ -109,6 +142,7 @@ pub(super) fn plan_trampolines(
     func: &MirFn,
     dom: &DominatorTree,
     val_to_reg: &[Reg],
+    const_val_of: &[Option<Value>],
 ) -> TrampolinePlan {
     let nb = func.blocks.len();
     let mut rpo_pos: Vec<usize> = vec![usize::MAX; nb];
@@ -118,11 +152,26 @@ pub(super) fn plan_trampolines(
 
     let mut has_fwd_tramp_before = vec![false; nb];
     let mut has_back_tramp_after = vec![false; nb];
+    let mut synthetic_ret_loc: Vec<Option<(u32, CaretSpan)>> = vec![None; nb];
 
     for (order_idx, &bb_id) in dom.rpo.iter().enumerate() {
         let bi = bb_id.0 as usize;
-        let mut note_tramp = |target: BlockId, args: &[Val]| {
-            if !edge_copies(func, val_to_reg, target, args).is_empty() {
+        let tln = func.blocks[bi].term_lineno;
+        let tsp = func.blocks[bi].term_col_span;
+        let mut note_tramp = |target: BlockId, args: &[Val], allow_synthetic_ret: bool| {
+            let needs_copy_tramp = !edge_copies(func, val_to_reg, target, args).is_empty();
+            let needs_syn_tramp = allow_synthetic_ret
+                && !needs_copy_tramp
+                && tln != 0
+                && is_synthetic_return_none_block(func, const_val_of, target)
+                && match synthetic_ret_loc[target.0 as usize] {
+                    None => {
+                        synthetic_ret_loc[target.0 as usize] = Some((tln, tsp));
+                        false
+                    }
+                    Some((existing_ln, _)) => existing_ln != tln,
+                };
+            if needs_copy_tramp || needs_syn_tramp {
                 if rpo_pos[target.0 as usize] > order_idx {
                     has_fwd_tramp_before[target.0 as usize] = true;
                 } else {
@@ -138,19 +187,19 @@ pub(super) fn plan_trampolines(
                 else_args,
                 ..
             } => {
-                note_tramp(*else_bb, else_args);
+                note_tramp(*else_bb, else_args, true);
                 if dom.rpo.get(order_idx + 1) == Some(else_bb) {
-                    note_tramp(*then_bb, then_args);
+                    note_tramp(*then_bb, then_args, true);
                 }
             }
             Terminator::ForIter {
                 exit_bb, exit_args, ..
-            } => note_tramp(*exit_bb, exit_args),
+            } => note_tramp(*exit_bb, exit_args, true),
             Terminator::SetupExcept {
                 handler_bb,
                 handler_args,
                 ..
-            } => note_tramp(*handler_bb, handler_args),
+            } => note_tramp(*handler_bb, handler_args, false),
             Terminator::MatchExcept {
                 nomatch_bb,
                 nomatch_args,
@@ -160,7 +209,7 @@ pub(super) fn plan_trampolines(
                 nomatch_bb,
                 nomatch_args,
                 ..
-            } => note_tramp(*nomatch_bb, nomatch_args),
+            } => note_tramp(*nomatch_bb, nomatch_args, true),
             _ => {}
         }
     }
@@ -171,6 +220,7 @@ pub(super) fn plan_trampolines(
         has_back_tramp_after,
         fwd_tramps_before: (0..nb).map(|_| Vec::new()).collect(),
         tramp_pc: Vec::new(),
+        synthetic_ret_loc,
     }
 }
 

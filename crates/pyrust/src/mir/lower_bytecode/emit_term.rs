@@ -96,7 +96,14 @@ impl BytecodeEmitter<'_> {
                     .as_ref()
                     .is_some_and(Value::is_none)
                 {
-                    self.emit(Insn::ReturnNone, tln, tsp);
+                    let (ret_ln, ret_sp) = if tln == 0
+                        && let Some(loc) = self.tramps.synthetic_ret_loc[block.id.0 as usize]
+                    {
+                        loc
+                    } else {
+                        (tln, tsp)
+                    };
+                    self.emit(Insn::ReturnNone, ret_ln, ret_sp);
                 } else {
                     self.emit(Insn::Return(self.reg_of(*v)), tln, tsp);
                 }

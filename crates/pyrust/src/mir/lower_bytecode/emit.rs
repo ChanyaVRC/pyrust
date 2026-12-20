@@ -13,7 +13,7 @@ use crate::mir::verify::DominatorTree;
 use super::coalesce::can_coalesce_op_into_reg;
 use super::de_ssa::{
     EdgeTrampoline, JumpPatch, PatchTarget, TrampolinePlan, edge_copies, emit_parallel_copies,
-    patch_jumps, plan_trampolines,
+    is_synthetic_return_none_block, patch_jumps, plan_trampolines,
 };
 use super::regalloc::RegAllocResult;
 
@@ -131,7 +131,7 @@ pub(super) fn emit_mir_bytecode(
         })
         .collect();
 
-    let tramps = plan_trampolines(func, dom, &alloc.val_to_reg);
+    let tramps = plan_trampolines(func, dom, &alloc.val_to_reg, &const_val_of);
     let cycle_tmp = alloc.ssa_reg_end;
     let mut emitter = BytecodeEmitter {
         func,
@@ -191,7 +191,7 @@ pub(super) struct BytecodeEmitter<'a> {
     pub(super) col_table: Vec<CaretSpan>,
     pub(super) block_pc: Vec<usize>,
     pub(super) patches: Vec<JumpPatch>,
-    tramps: TrampolinePlan,
+    pub(super) tramps: TrampolinePlan,
     active_override: Option<(Val, Reg)>,
 }
 
@@ -262,6 +262,27 @@ impl BytecodeEmitter<'_> {
         sp: CaretSpan,
     ) -> PatchTarget {
         if copies.is_empty() {
+            if ln != 0
+                && is_synthetic_return_none_block(self.func, &self.const_val_of, target)
+                && self.tramps.synthetic_ret_loc[target.0 as usize]
+                    .is_some_and(|(existing_ln, _)| existing_ln != ln)
+            {
+                let tid = self.tramps.tramp_pc.len();
+                self.tramps.tramp_pc.push(usize::MAX);
+                let tr = EdgeTrampoline {
+                    copies,
+                    target,
+                    lineno: ln,
+                    col_span: sp,
+                    return_none: true,
+                };
+                if self.tramps.rpo_pos[target.0 as usize] > order_idx {
+                    self.tramps.fwd_tramps_before[target.0 as usize].push((tid, tr));
+                } else {
+                    local_back_tramps.push((tid, tr));
+                }
+                return PatchTarget::Trampoline(tid);
+            }
             return PatchTarget::Block(target);
         }
         let tid = self.tramps.tramp_pc.len();
@@ -271,6 +292,7 @@ impl BytecodeEmitter<'_> {
             target,
             lineno: ln,
             col_span: sp,
+            return_none: false,
         };
         if self.tramps.rpo_pos[target.0 as usize] > order_idx {
             self.tramps.fwd_tramps_before[target.0 as usize].push((tid, tr));
@@ -289,6 +311,12 @@ impl BytecodeEmitter<'_> {
         sp: CaretSpan,
     ) {
         self.emit_copies(copies, ln, sp);
+        if copies.is_empty()
+            && is_synthetic_return_none_block(self.func, &self.const_val_of, target)
+        {
+            self.emit(Insn::ReturnNone, ln, sp);
+            return;
+        }
         if next_bb != Some(target) {
             self.emit_jump_to(PatchTarget::Block(target), ln, sp);
         }
@@ -308,9 +336,13 @@ impl BytecodeEmitter<'_> {
             let fwd_count = incoming_fwd.len();
             for (ti, (tid, tr)) in incoming_fwd.into_iter().enumerate() {
                 self.tramps.tramp_pc[tid] = self.insns.len();
-                self.emit_copies(&tr.copies, tr.lineno, tr.col_span);
-                if ti + 1 < fwd_count {
-                    self.emit_jump_to(PatchTarget::Block(tr.target), tr.lineno, tr.col_span);
+                if tr.return_none {
+                    self.emit(Insn::ReturnNone, tr.lineno, tr.col_span);
+                } else {
+                    self.emit_copies(&tr.copies, tr.lineno, tr.col_span);
+                    if ti + 1 < fwd_count {
+                        self.emit_jump_to(PatchTarget::Block(tr.target), tr.lineno, tr.col_span);
+                    }
                 }
             }
 
@@ -386,8 +418,12 @@ impl BytecodeEmitter<'_> {
             // Emit back-edge trampolines originating from `bb_id` directly after it.
             for (tid, tr) in local_back_tramps {
                 self.tramps.tramp_pc[tid] = self.insns.len();
-                self.emit_copies(&tr.copies, tr.lineno, tr.col_span);
-                self.emit_jump_to(PatchTarget::Block(tr.target), tr.lineno, tr.col_span);
+                if tr.return_none {
+                    self.emit(Insn::ReturnNone, tr.lineno, tr.col_span);
+                } else {
+                    self.emit_copies(&tr.copies, tr.lineno, tr.col_span);
+                    self.emit_jump_to(PatchTarget::Block(tr.target), tr.lineno, tr.col_span);
+                }
             }
         }
     }
