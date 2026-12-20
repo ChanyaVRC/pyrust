@@ -1,5 +1,6 @@
 #!/usr/bin/env python3
 import argparse
+import difflib
 import html
 import json
 import math
@@ -31,7 +32,54 @@ def collect_scripts(root: Path) -> list[Path]:
     return scripts
 
 
+class StdoutMismatchError(Exception):
+    """Base and PR binaries printed different stdout for the same script."""
+
+
+_MISMATCH_CONTEXT_LINES = 40
+
+
+def format_stdout_mismatch(
+    script: str, base_label: str, pr_label: str, base_out: str, pr_out: str
+) -> str:
+    """Build a clear, bounded unified diff excerpt for a stdout mismatch."""
+    diff = list(
+        difflib.unified_diff(
+            base_out.splitlines(),
+            pr_out.splitlines(),
+            fromfile=f"base stdout ({base_label})",
+            tofile=f"pr stdout ({pr_label})",
+            lineterm="",
+        )
+    )
+    shown = diff[:_MISMATCH_CONTEXT_LINES]
+    omitted = len(diff) - len(shown)
+    if omitted > 0:
+        shown.append(f"... ({omitted} more diff lines omitted)")
+    if not shown:
+        # Same lines but different bytes (e.g. trailing newline / CR differences).
+        shown = [f"base repr: {base_out[-200:]!r}", f"pr repr:   {pr_out[-200:]!r}"]
+    return (
+        f"stdout mismatch between base and PR binaries for {script}\n"
+        "A benchmark speedup that changes program output is a wrong-answer bug.\n"
+        + "\n".join(shown)
+    )
+
+
+def check_stdout_equal(
+    script: Path, base_bin: Path, pr_bin: Path, base_out: str, pr_out: str
+) -> None:
+    if base_out != pr_out:
+        raise StdoutMismatchError(
+            format_stdout_mismatch(str(script), str(base_bin), str(pr_bin), base_out, pr_out)
+        )
+
+
 def run_once(program: Path, script: Path) -> float:
+    return run_once_capture(program, script)[0]
+
+
+def run_once_capture(program: Path, script: Path) -> "tuple[float, str]":
     start = time.perf_counter()
     completed = subprocess.run(
         [str(program), str(script)],
@@ -48,7 +96,7 @@ def run_once(program: Path, script: Path) -> float:
             f"stdout:\n{completed.stdout}\n"
             f"stderr:\n{completed.stderr}"
         )
-    return elapsed
+    return elapsed, completed.stdout
 
 
 @dataclass
@@ -165,23 +213,29 @@ def benchmark(
     if warmup:
         for script in scripts:
             run_once(python_bin, script)
-            run_once(pyrust_bin, script)
+            _, pr_out = run_once_capture(pyrust_bin, script)
             if base_bin:
                 try:
-                    run_once(base_bin, script)
+                    _, base_out = run_once_capture(base_bin, script)
                 except RuntimeError:
                     base_unsupported.add(script)
+                else:
+                    check_stdout_equal(script, base_bin, pyrust_bin, base_out, pr_out)
 
     for _ in range(iterations):
         for script in scripts:
             stats[script].py_samples.append(run_once(python_bin, script))
-            stats[script].rs_samples.append(run_once(pyrust_bin, script))
+            rs_elapsed, pr_out = run_once_capture(pyrust_bin, script)
+            stats[script].rs_samples.append(rs_elapsed)
             if base_bin and script not in base_unsupported:
                 try:
-                    stats[script].base_samples.append(run_once(base_bin, script))
+                    base_elapsed, base_out = run_once_capture(base_bin, script)
                 except RuntimeError:
                     base_unsupported.add(script)
                     stats[script].base_samples.clear()
+                else:
+                    check_stdout_equal(script, base_bin, pyrust_bin, base_out, pr_out)
+                    stats[script].base_samples.append(base_elapsed)
 
     rows = [stats[script] for script in scripts]
     rows.sort(key=lambda row: row.rs_avg_ms, reverse=True)
@@ -662,15 +716,19 @@ def main() -> int:
 
     scripts = collect_scripts(root)
     benchmark_start = time.perf_counter()
-    rows = benchmark(
-        root=root,
-        python_bin=python_bin,
-        pyrust_bin=pyrust_bin,
-        scripts=scripts,
-        iterations=args.iterations,
-        warmup=not args.no_warmup,
-        base_bin=base_bin,
-    )
+    try:
+        rows = benchmark(
+            root=root,
+            python_bin=python_bin,
+            pyrust_bin=pyrust_bin,
+            scripts=scripts,
+            iterations=args.iterations,
+            warmup=not args.no_warmup,
+            base_bin=base_bin,
+        )
+    except StdoutMismatchError as exc:
+        print(f"error: {exc}", file=sys.stderr)
+        return 1
     benchmark_elapsed = (time.perf_counter() - benchmark_start) * 1000.0
 
     print_environment(python_bin, pyrust_bin, base_bin, rows, args.iterations, warmup=not args.no_warmup)
