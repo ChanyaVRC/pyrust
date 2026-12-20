@@ -595,12 +595,8 @@ pub(crate) fn collect_cycles(
         return 0;
     };
 
-    let callbacks = if mode == CollectCallbacks::Gc {
-        current_callbacks_snapshot(interp)
-    } else {
-        Vec::new()
-    };
-    invoke_gc_callbacks(interp, &callbacks, "start", generation, 0, 0);
+    let with_callbacks = mode == CollectCallbacks::Gc;
+    invoke_gc_callbacks(interp, with_callbacks, "start", generation, 0, 0);
     let drain_weakref_callbacks = |interp: &mut Interpreter| {
         if !pyrust_core::has_pending_weakref_callbacks() {
             return;
@@ -691,7 +687,7 @@ pub(crate) fn collect_cycles(
 
     invoke_gc_callbacks(
         interp,
-        &callbacks,
+        with_callbacks,
         "stop",
         generation,
         collected,
@@ -740,13 +736,13 @@ pub(crate) fn collect_automatic(interp: &mut Interpreter) -> i64 {
 
 fn invoke_gc_callbacks(
     interp: &mut Interpreter,
-    callbacks: &[Value],
+    enabled: bool,
     phase: &str,
     generation: i64,
     collected: i64,
     uncollectable: i64,
 ) {
-    if callbacks.is_empty() {
+    if !enabled || !has_gc_callbacks(interp) {
         return;
     }
     // CPython's `invoke_gc_callback` hands every callback of a phase the same
@@ -765,9 +761,14 @@ fn invoke_gc_callbacks(
             value: Value::dict(info),
         },
     ];
-    for cb in callbacks {
+    // CPython walks the live `gc.callbacks` list by index for each phase, so a
+    // callback that removes itself during "start" is absent at "stop", and one
+    // that mutates the list shifts the positions still to be visited.
+    let mut index = 0;
+    while let Some(cb) = current_callbacks_snapshot(interp).get(index).cloned() {
         // A failing callback is reported with `PyErr_WriteUnraisable(cb)`.
-        interp.call_reporting_unraisable(cb.clone(), &args);
+        interp.call_reporting_unraisable(cb, &args);
+        index += 1;
     }
 }
 
