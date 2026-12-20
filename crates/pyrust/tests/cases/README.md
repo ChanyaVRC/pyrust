@@ -30,10 +30,10 @@ normalization).
 Group by the *mechanism under test*, not by the syntax that happens to appear
 in the script:
 
-- `language/`: statements, control flow, operators, functions, f-strings
+- `language/`, `functions/`: statements, control flow, operators, functions, f-strings
 - `scoping/`: name resolution, closures, global/nonlocal
-- `arithmetic/`, `ops/`: numeric semantics and operator dispatch
-- `sequences/`, `builtins/`, `collections/`, `dunder/`, `method_dispatch/`:
+- `arithmetic/`, `ops/`, `operators/`: numeric semantics and operator dispatch
+- `sequences/`, `string/`, `types/`, `builtins/`, `collections/`, `dunder/`, `method_dispatch/`:
   built-in types, their methods, and data-model protocol dispatch
 - `classes/`, `pep695/`, `typing/`: class machinery, generics, typing surface
 - `exceptions/`, `tracebacks/`: raising, handling, groups, traceback and
