@@ -219,7 +219,9 @@ if hasattr(socket, "socketpair"):
         s2.sendall(b"world")
         r2 = s1.recv(16)
         print("socketpair:", r1, r2, s1.family is s2.family,
-              type(s1.getsockname()).__name__, type(s1.getpeername()).__name__)
+              isinstance(s1.family, socket.AddressFamily),
+              s1.getsockname() == s2.getpeername(),
+              s2.getsockname() == s1.getpeername())
     finally:
         s1.close()
         s2.close()

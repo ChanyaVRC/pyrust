@@ -1710,6 +1710,14 @@ pub(crate) fn u16_arg(
             "OverflowError",
             "Python int too large to convert to C long",
         )),
+        Some(n) if n > i64::from(i32::MAX) => Err(PyError::named(
+            "OverflowError",
+            "signed integer is greater than maximum",
+        )),
+        Some(n) if n < i64::from(i32::MIN) => Err(PyError::named(
+            "OverflowError",
+            "signed integer is less than minimum",
+        )),
         Some(n) if n < 0 => Err(PyError::named(
             "OverflowError",
             format!("{name}: can't convert negative Python int to C 16-bit unsigned integer"),
