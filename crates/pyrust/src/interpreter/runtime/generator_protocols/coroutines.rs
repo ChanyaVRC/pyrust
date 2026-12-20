@@ -469,10 +469,14 @@ impl Interpreter {
             (send_value, throw_exc)
         };
         if frame.done {
-            // `aclose()` on an already-finished async generator is a silent
-            // no-op (the awaitable completes with None); `__anext__`/`asend`
-            // raise StopAsyncIteration.
-            let result = if is_aclose {
+            // `aclose()` / `athrow()` on an already-finished async generator
+            // complete with `StopIteration` (returning `None` from `await`),
+            // while `__anext__`/`asend` raise `StopAsyncIteration`. A direct
+            // `awaitable.throw(exc)` call (`!enforce_running_owner`) propagates
+            // `exc` directly, matching CPython 3.12.
+            let result = if !enforce_running_owner && let Some(exc) = throw_exc {
+                Err(exc)
+            } else if is_close_or_throw {
                 Err(self.make_stop_iteration())
             } else {
                 Err(self.make_stop_async_iteration())

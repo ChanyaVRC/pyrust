@@ -1841,7 +1841,7 @@ pub(crate) struct TimeoutState {
     pub(crate) status: TimeoutStatus,
     pub(crate) timeout_handler: Option<Value>,
     pub(crate) task: Option<Value>,
-    pub(crate) when: Option<f64>,
+    pub(crate) when: Value,
     pub(crate) cancelling_at_enter: usize,
 }
 
