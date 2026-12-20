@@ -3,7 +3,7 @@
 
 import sys
 
-module_name = "syntax_error_import_helper"
+module_name = "_syntax_error_import_helper"
 
 try:
     __import__(module_name)
