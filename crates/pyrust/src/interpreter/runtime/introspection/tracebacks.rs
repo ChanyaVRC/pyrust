@@ -375,12 +375,14 @@ impl Interpreter {
                     // Materialization may happen through another Interpreter after
                     // an imported child has been dropped. Retain this frame's own
                     // `co_filename` (including nested `exec`/`eval` frames, G13,
-                    // #4049) instead of consulting the later materializer.
+                    // #4049) and compiled `FnCode` (for `dis` on module tracebacks,
+                    // #4270) instead of consulting the later materializer.
                     filename: last_view
                         .and_then(|view| view.script_filename())
                         .cloned()
                         .or_else(|| self.cold.script_filename.clone())
                         .unwrap_or_else(|| std::sync::Arc::from("<unknown>")),
+                    code: last_view.and_then(|view| view.script_code().cloned()),
                 },
             };
             (catch_code, catch_globals)
@@ -664,13 +666,14 @@ impl Interpreter {
                 }
                 (
                     None,
-                    TracebackCatchCodeSnapshot::Module { filename },
+                    TracebackCatchCodeSnapshot::Module { filename, code },
                     CatchFrameLocals::Module,
                 ) => {
                     let script_filename = view
                         .script_filename()
                         .or(self.cold.script_filename.as_ref());
                     if !(Rc::ptr_eq(state.catch_globals.environment(), script_env)
+                        && code.as_ref().map(Rc::as_ptr) == view.script_code().map(Rc::as_ptr)
                         && script_filename.map_or(filename.as_ref() == "<unknown>", |current| {
                             std::sync::Arc::ptr_eq(current, filename) || current == filename
                         }))
@@ -788,13 +791,14 @@ impl Interpreter {
                 }
                 (
                     None,
-                    TracebackCatchCodeSnapshot::Module { filename },
+                    TracebackCatchCodeSnapshot::Module { filename, code },
                     CatchFrameLocals::Module,
                 ) => {
                     let script_filename = view
                         .script_filename()
                         .or(self.cold.script_filename.as_ref());
                     if !(Rc::ptr_eq(state.catch_globals.environment(), script_env)
+                        && code.as_ref().map(Rc::as_ptr) == view.script_code().map(Rc::as_ptr)
                         && script_filename.map_or(filename.as_ref() == "<unknown>", |current| {
                             std::sync::Arc::ptr_eq(current, filename) || current == filename
                         }))
@@ -1362,6 +1366,7 @@ enum TracebackCatchCodeSnapshot {
     },
     Module {
         filename: std::sync::Arc<str>,
+        code: Option<Rc<crate::bytecode::FnCode>>,
     },
 }
 
@@ -1386,13 +1391,24 @@ impl TracebackCatchCodeSnapshot {
                 filename.to_string(),
                 0,
             ),
-            Self::Module { filename } => code_obj::code_with_loc(
-                "<module>".to_string(),
-                0,
-                Vec::new(),
-                filename.to_string(),
-                0,
-            ),
+            Self::Module { filename, code } => {
+                if let Some(fncode) = code {
+                    build_synthesized_code_from_fncode(
+                        "<module>".to_string(),
+                        filename.to_string(),
+                        fncode,
+                        Some(Rc::clone(fncode) as Rc<dyn std::any::Any>),
+                    )
+                } else {
+                    code_obj::code_with_loc(
+                        "<module>".to_string(),
+                        0,
+                        Vec::new(),
+                        filename.to_string(),
+                        0,
+                    )
+                }
+            }
         }
     }
 }
@@ -1716,6 +1732,7 @@ impl pyrust_core::BuiltinTypeOps for DeferredTracebackOps {
                     &mut s.catch_code,
                     TracebackCatchCodeSnapshot::Module {
                         filename: std::sync::Arc::from(""),
+                        code: None,
                     },
                 ),
                 std::mem::replace(&mut s.catch_locals, CatchFrameLocals::Module),
@@ -1743,6 +1760,7 @@ mod parked_traceback_handle_tests {
             frames: Vec::new(),
             catch_code: TracebackCatchCodeSnapshot::Module {
                 filename: std::sync::Arc::from("<test>"),
+                code: None,
             },
             catch_lineno: lineno,
             catch_globals: pyrust_core::FrameGlobals::for_environment(&interp.env),

@@ -808,7 +808,15 @@ impl AstAnalyzer {
                     .unwrap_or_default();
                 match ctx_kind.as_str() {
                     "Store" | "Del" => self.add_def(&id, DEF_LOCAL),
-                    _ => self.add_def(&id, USE),
+                    _ => {
+                        self.add_def(&id, USE);
+                        // CPython 3.12 (`symtable.c`): referencing `super` inside a
+                        // function scope implicitly adds a `USE` of `__class__` so
+                        // zero-argument `super()` captures the enclosing class cell.
+                        if id == "super" && self.current_mut().block_type == TYPE_FUNCTION {
+                            self.current_mut().add_flag("__class__", USE);
+                        }
+                    }
                 }
             }
             "NamedExpr" => {
@@ -889,20 +897,9 @@ impl AstAnalyzer {
             }
             "ListComp" | "SetComp" | "DictComp" => {
                 let generators = ast_list(expr, "generators");
-                let has_async = generators.iter().any(|g| ast_bool(g, "is_async"));
-                // PEP 709 (Python 3.12): synchronous list/set/dict comprehensions
-                // are inlined into the enclosing scope; async comprehensions use
-                // a separate comprehension scope.
-                if !has_async {
-                    self.visit_comprehension_inlined(expr, &kind, &generators);
-                } else {
-                    let cname = match kind.as_str() {
-                        "ListComp" => "listcomp",
-                        "SetComp" => "setcomp",
-                        _ => "dictcomp",
-                    };
-                    self.visit_comprehension_block(expr, &kind, cname, &generators);
-                }
+                // PEP 709 (Python 3.12): list, set, and dict comprehensions
+                // (both sync and async) are inlined into the enclosing scope.
+                self.visit_comprehension_inlined(expr, &kind, &generators);
             }
             "GeneratorExp" => {
                 let generators = ast_list(expr, "generators");

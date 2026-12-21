@@ -1381,7 +1381,7 @@ impl Interpreter {
             regs_len,
             Rc::clone(&local_index),
             Rc::clone(&self.env),
-            std::sync::Arc::clone(&code.filename),
+            Rc::clone(&code),
         ));
         // SAFETY: regs_ptr is valid for regs_len Values for the lifetime of
         // `regs` (a local RegsBuf that outlives this call).  No &mut [Value]

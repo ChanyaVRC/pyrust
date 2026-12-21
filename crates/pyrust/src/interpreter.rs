@@ -1601,8 +1601,10 @@ pub(crate) struct ScriptFrameMeta {
     /// Root environment for this script frame so namespace-sensitive helpers
     /// distinguish an imported function's globals from the caller's script registers.
     pub(crate) env: EnvRef,
-    /// Code object `co_filename` for this script / `exec` / `eval` frame (G13, #4049).
-    pub(crate) filename: std::sync::Arc<str>,
+    /// Compiled `FnCode` for this script / `exec` / `eval` frame (also carries
+    /// `co_filename`, G13 #4049, and backs `dis.Bytecode.from_traceback` /
+    /// `dis.distb` on module frames, #4270).
+    pub(crate) code: Rc<crate::bytecode::FnCode>,
 }
 
 /// Compact ownership tag for [`VmFrameView`] (#3159).
@@ -1710,7 +1712,7 @@ impl VmFrameView {
         regs_len: usize,
         local_index: Rc<HashMap<String, crate::bytecode::Reg>>,
         env: EnvRef,
-        filename: std::sync::Arc<str>,
+        code: Rc<crate::bytecode::FnCode>,
     ) -> Self {
         Self {
             regs_ptr,
@@ -1719,7 +1721,7 @@ impl VmFrameView {
             owner: FrameOwner::Script(Box::new(ScriptFrameMeta {
                 local_index,
                 env,
-                filename,
+                code,
             })),
         }
     }
@@ -1769,7 +1771,15 @@ impl VmFrameView {
     #[inline]
     pub(crate) fn script_filename(&self) -> Option<&std::sync::Arc<str>> {
         match &self.owner {
-            FrameOwner::Script(meta) => Some(&meta.filename),
+            FrameOwner::Script(meta) => Some(&meta.code.filename),
+            _ => None,
+        }
+    }
+
+    #[inline]
+    pub(crate) fn script_code(&self) -> Option<&Rc<crate::bytecode::FnCode>> {
+        match &self.owner {
+            FrameOwner::Script(meta) => Some(&meta.code),
             _ => None,
         }
     }
