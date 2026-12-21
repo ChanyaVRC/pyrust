@@ -160,8 +160,12 @@ impl Interpreter {
         // `hash()` builtin uses) rather than `object.__hash__`, so a scalar
         // subclass instance (`int.__hash__(MyInt(5))`) hashes its backing value
         // to `5` as CPython does — `object.__hash__` returns the identity hash.
+        // The slot wrapper is the primitive's own hash: for a subclass instance
+        // it must hash the backing value, never re-enter an overriding
+        // `__hash__` (`str.__hash__(self)` inside `def __hash__(self)`).
         if method == "__hash__" {
-            let h = hash_value_with_interp(self, &self_arg.value)?;
+            let target = builtin_data_backing(&self_arg.value);
+            let h = hash_value_with_interp(self, target.as_ref().unwrap_or(&self_arg.value))?;
             return Ok(Value::int(h));
         }
         if method == "__repr__" {

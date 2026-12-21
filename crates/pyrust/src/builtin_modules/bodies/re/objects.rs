@@ -575,6 +575,7 @@ static MATCH_DATA_OPS: InlineNativeStateOps = InlineNativeStateOps {
     copy_storage: None,
     loop_step: None,
     loop_step_next_name: None,
+    loop_step_admits_class: None,
     gc_traverse: None,
     gc_clear: None,
     recycle: Some(match_data_recycle),

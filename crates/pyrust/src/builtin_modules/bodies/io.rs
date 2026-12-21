@@ -452,8 +452,7 @@ pyrust_module! {
         }
 
         fn __next__(args) -> Result<Value> {
-            let _ = _interp;
-            string_io::next(args, FN_NAME)
+            string_io::next(_interp, args, FN_NAME)
         }
 
         fn __repr__(args) -> Result<Value> {

@@ -388,6 +388,7 @@ static BYTESIO_STATE_OPS: InlineNativeStateOps = InlineNativeStateOps {
     copy_storage: Some(bytesio_copy_storage),
     loop_step: Some(bytesio_loop_step),
     loop_step_next_name: Some(super::__pyfn_BytesIO____next___NAME),
+    loop_step_admits_class: None,
     gc_traverse: None,
     gc_clear: None,
     recycle: Some(bytesio_recycle_storage),

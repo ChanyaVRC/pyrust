@@ -999,7 +999,10 @@ fn classify_native_step(instance: &Rc<RefCell<PyInstance>>) -> Option<Box<Native
         let step = ops.loop_step()?;
         (Rc::clone(&inst.class), ops, Rc::clone(state), step)
     };
-    let (class_version, epoch) = native_step_class_stamp(&class, ops.loop_step_next_name()?)?;
+    let (class_version, epoch) =
+        native_step_class_stamp(&class, ops.loop_step_next_name()?, |c| {
+            ops.loop_step_admits_class(c)
+        })?;
     Some(Box::new(NativeStepCursor {
         iterator: Rc::clone(instance),
         state,
@@ -1016,14 +1019,21 @@ fn classify_native_step(instance: &Rc<RefCell<PyInstance>>) -> Option<Box<Native
 fn classify_inline_native_step(
     instance: &Rc<RefCell<PyInstance>>,
 ) -> Option<Box<InlineNativeStepCursor>> {
-    let (class, state, step, expected) = {
+    let (class, state, step, expected, admits) = {
         let inst = instance.try_borrow().ok()?;
         let cell = inst.attrs.native_state_inline_ops()?;
         let step = cell.ops.loop_step?;
         let expected = cell.ops.loop_step_next_name?;
-        (Rc::clone(&inst.class), Rc::clone(cell), step, expected)
+        (
+            Rc::clone(&inst.class),
+            Rc::clone(cell),
+            step,
+            expected,
+            cell.ops.loop_step_admits_class,
+        )
     };
-    let (class_version, epoch) = native_step_class_stamp(&class, expected)?;
+    let (class_version, epoch) =
+        native_step_class_stamp(&class, expected, |c| admits.is_none_or(|f| f(c)))?;
     Some(Box::new(InlineNativeStepCursor {
         iterator: Rc::clone(instance),
         state,
@@ -1044,8 +1054,15 @@ fn classify_inline_native_step(
 fn native_step_class_stamp(
     class: &Rc<RefCell<PyClass>>,
     expected: &'static str,
+    admits_class: impl FnOnce(&PyClass) -> bool,
 ) -> Option<(u64, u64)> {
-    let class_version = class.try_borrow().ok()?.mutation_version.get();
+    let class_version = {
+        let class = class.try_borrow().ok()?;
+        if !admits_class(&class) {
+            return None;
+        }
+        class.mutation_version.get()
+    };
     let next = lookup_class_attr(class, "__next__")?;
     let ValueKind::BuiltinFunction(name) = next.kind() else {
         return None;
@@ -1099,7 +1116,9 @@ fn revalidate_native_step(cursor: &mut NativeStepCursor) -> bool {
     let Some(expected) = cursor.ops.loop_step_next_name() else {
         return false;
     };
-    let Some((class_version, epoch)) = native_step_class_stamp(&class, expected) else {
+    let Some((class_version, epoch)) =
+        native_step_class_stamp(&class, expected, |c| cursor.ops.loop_step_admits_class(c))
+    else {
         return false;
     };
     cursor.class = Rc::downgrade(&class);
@@ -1148,7 +1167,10 @@ fn revalidate_inline_native_step(cursor: &mut InlineNativeStepCursor) -> bool {
     let Some(expected) = cursor.state.ops.loop_step_next_name else {
         return false;
     };
-    let Some((class_version, epoch)) = native_step_class_stamp(&class, expected) else {
+    let admits = cursor.state.ops.loop_step_admits_class;
+    let Some((class_version, epoch)) =
+        native_step_class_stamp(&class, expected, |c| admits.is_none_or(|f| f(c)))
+    else {
         return false;
     };
     cursor.class = Rc::downgrade(&class);
