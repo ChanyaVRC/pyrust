@@ -7,6 +7,12 @@
 //! Regeneration: run the helper documented in PR for #2040/#2047/#2048/#2051
 //! against `python3.12` and replace the tables below.
 
+mod case_15_0;
+pub use case_15_0::{
+    is_case_ignorable, is_cased, is_lower, is_title, is_upper, push_lowercase, push_uppercase,
+    to_lower_first, to_upper_first,
+};
+
 /// Binary-search a sorted, non-overlapping list of inclusive `(lo, hi)` ranges.
 #[inline]
 fn in_ranges(cp: u32, ranges: &[(u32, u32)]) -> bool {
@@ -2271,6 +2277,7 @@ mod tests {
         assert_sorted_disjoint(XID_CONTINUE_RANGES);
         assert_sorted_disjoint(NUMERIC_RANGES);
         assert_sorted_disjoint(UNICODE_16_PLUS_RANGES);
+        case_15_0::assert_case_tables_valid();
     }
 
     #[test]
@@ -2298,5 +2305,24 @@ mod tests {
         assert_eq!(casefold_exception('µ'), Some("μ"));
         assert_eq!(casefold_exception('ς'), Some("σ"));
         assert_eq!(casefold_exception('a'), None);
+
+        // Unicode 15.0 casing predicates and mappings
+        assert!(is_lower('\u{0295}')); // Ll in Unicode 15.0
+        assert!(!is_upper('\u{A7DD}')); // unassigned in Unicode 15.0
+        assert!(is_title('\u{01C5}')); // ǅ
+        assert!(is_cased('\u{01C5}'));
+        assert!(is_cased('\u{216B}')); // Ⅻ (Uppercase)
+        assert!(!is_cased('\u{4E00}')); // CJK ideograph is uncased
+        assert!(is_case_ignorable('\u{0301}')); // combining acute
+        assert!(is_case_ignorable('\'')); // Single_Quote
+
+        let mut buf = String::new();
+        push_uppercase(&mut buf, '\u{019B}');
+        assert_eq!(buf, "\u{019B}"); // unchanged in Unicode 15.0
+        buf.clear();
+        push_lowercase(&mut buf, '\u{0130}');
+        assert_eq!(buf, "i\u{0307}");
+        assert_eq!(to_upper_first('\u{00DF}'), 'S');
+        assert_eq!(to_lower_first('\u{0130}'), 'i');
     }
 }

@@ -1,5 +1,48 @@
-/// Unicode full case-folding (CaseFolding.txt status F and S).
-/// Handles multi-char expansions (ß→ss, ligatures) that Rust's `to_lowercase` misses.
+/// Unicode `Final_Sigma` context check matching CPython's `handle_capital_sigma`:
+/// U+03A3 (`Σ`) lowercases to `ς` (U+03C2) iff preceded by a `Cased` character
+/// (skipping any `Case_Ignorable` characters) and NOT followed by a `Cased`
+/// character (skipping any `Case_Ignorable` characters).
+fn is_final_sigma(text: &str, sigma_byte_idx: usize) -> bool {
+    let before = &text[..sigma_byte_idx];
+    let mut cased_before = false;
+    for c in before.chars().rev() {
+        if unicode_data::is_case_ignorable(c) {
+            continue;
+        }
+        cased_before = unicode_data::is_cased(c);
+        break;
+    }
+    if !cased_before {
+        return false;
+    }
+    let after = &text[sigma_byte_idx + '\u{03A3}'.len_utf8()..];
+    for c in after.chars() {
+        if unicode_data::is_case_ignorable(c) {
+            continue;
+        }
+        return !unicode_data::is_cased(c);
+    }
+    true
+}
+
+/// Append the Unicode 15.0.0 full lowercase mapping of `c` at `byte_idx` within
+/// surrogate-free `text`, applying the Greek `Final_Sigma` rule for `U+03A3`.
+#[inline]
+fn push_lowercase_in_context(text: &str, byte_idx: usize, c: char, out: &mut String) {
+    if c == '\u{03A3}' {
+        out.push(if is_final_sigma(text, byte_idx) {
+            '\u{03C2}'
+        } else {
+            '\u{03C3}'
+        });
+    } else {
+        unicode_data::push_lowercase(out, c);
+    }
+}
+
+/// Unicode full case-folding (CaseFolding.txt status F and S, Unicode 15.0.0).
+/// Handles multi-char expansions (ß→ss, ligatures) and stays pinned to Unicode
+/// 15.0.0 regardless of `rustc`'s `std::char` Unicode version.
 fn unicode_casefold(s: &str, is_ascii: bool) -> String {
     if is_ascii {
         return s.to_ascii_lowercase();
@@ -10,38 +53,36 @@ fn unicode_casefold(s: &str, is_ascii: bool) -> String {
     map_str_segments(s, |text, out| {
         for c in text.chars() {
             // CaseFolding.txt full folding: for most characters the fold equals
-            // the lowercase mapping, so use to_lowercase and override only the
-            // documented exceptions (µ→μ, ς→σ, ß→ss, ﬆ→st, Cherokee, …) where
-            // fold ≠ lowercase.
+            // the Unicode 15.0.0 lowercase mapping, overriding only the
+            // documented exceptions (µ→μ, ς→σ, ß→ss, ﬆ→st, Cherokee, …).
             match unicode_data::casefold_exception(c) {
                 Some(folded) => out.push_str(folded),
-                None => out.extend(c.to_lowercase()),
+                None => unicode_data::push_lowercase(out, c),
             }
         }
     })
 }
 
-/// `str.upper()` for a non-ASCII receiver.  `str::to_uppercase` decodes
-/// `char`s, so lone surrogates (which CPython leaves unchanged) are copied
-/// around it rather than fed to it (#3315).
+/// `str.upper()` for a non-ASCII receiver (Unicode 15.0.0). Lone surrogates
+/// (which CPython leaves unchanged) are copied through unchanged (#3315).
 pub fn unicode_upper(s: &str) -> String {
-    if str_has_surrogates(s) {
-        map_str_segments(s, |text, out| out.push_str(&text.to_uppercase()))
-    } else {
-        s.to_uppercase()
-    }
+    map_str_segments(s, |text, out| {
+        for c in text.chars() {
+            unicode_data::push_uppercase(out, c);
+        }
+    })
 }
 
-/// `str.lower()` for a non-ASCII receiver.  A surrogate is neither cased nor
-/// case-ignorable, so for the Final_Sigma rule it ends the context scan
-/// exactly as a string boundary does: lowercasing each surrogate-free run on
-/// its own matches CPython's `handle_capital_sigma` (#3315).
+/// `str.lower()` for a non-ASCII receiver (Unicode 15.0.0).  A surrogate is
+/// neither cased nor case-ignorable, so for the Final_Sigma rule it ends the
+/// context scan exactly as a string boundary does: lowercasing each
+/// surrogate-free run on its own matches CPython's `handle_capital_sigma` (#3315).
 pub fn unicode_lower(s: &str) -> String {
-    if str_has_surrogates(s) {
-        map_str_segments(s, |text, out| out.push_str(&text.to_lowercase()))
-    } else {
-        s.to_lowercase()
-    }
+    map_str_segments(s, |text, out| {
+        for (idx, c) in text.char_indices() {
+            push_lowercase_in_context(text, idx, c, out);
+        }
+    })
 }
 
 fn swapcase(s: &str, is_ascii: bool) -> String {
@@ -60,12 +101,15 @@ fn swapcase(s: &str, is_ascii: bool) -> String {
             .collect();
     }
     // Surrogates are uncased: copied through unchanged (#3315).
+    // CPython's `do_swapcase` maps Uppercase -> context-aware Lowercase (so
+    // `Final_Sigma` applies), Lowercase -> Uppercase, and leaves Titlecase (`Lt`)
+    // and uncased codepoints unchanged.
     map_str_segments(s, |text, out| {
-        for c in text.chars() {
-            if c.is_uppercase() {
-                out.extend(c.to_lowercase());
-            } else if c.is_lowercase() {
-                out.extend(c.to_uppercase());
+        for (idx, c) in text.char_indices() {
+            if unicode_data::is_upper(c) {
+                push_lowercase_in_context(text, idx, c, out);
+            } else if unicode_data::is_lower(c) {
+                unicode_data::push_uppercase(out, c);
             } else {
                 out.push(c);
             }
@@ -92,35 +136,34 @@ fn titlecase(s: &str, is_ascii: bool) -> String {
         }
         return out;
     }
-    // A lone surrogate is not alphabetic, so it resets `prev_cased` exactly
-    // like the start of the string: each surrogate-free run is title-cased
-    // with fresh state and the surrogates are copied through (#3315).
+    // A lone surrogate is not cased, so it resets `prev_cased` exactly like the
+    // start of the string: each surrogate-free run is title-cased with fresh
+    // state and the surrogates are copied through (#3315).
+    // CPython's `do_title` tracks `_PyUnicode_IsCased(ch)` (not `isalpha`, so
+    // uncased letters like CJK reset word boundaries while cased non-letters
+    // like Roman numerals `Ⅻ` and circled letters `ⓐ` participate), and applies
+    // context-aware `Final_Sigma` lowercasing after cased characters.
     map_str_segments(s, |text, out| {
         let mut prev_cased = false;
-        for c in text.chars() {
-            if c.is_alphabetic() {
-                if prev_cased {
-                    out.extend(c.to_lowercase());
-                } else {
-                    push_titlecase(out, c);
-                }
-                prev_cased = true;
+        for (idx, c) in text.char_indices() {
+            if prev_cased {
+                push_lowercase_in_context(text, idx, c, out);
             } else {
-                out.push(c);
-                prev_cased = false;
+                push_titlecase(out, c);
             }
+            prev_cased = unicode_data::is_cased(c);
         }
     })
 }
 
-/// Push the Unicode titlecase form of `c` onto `out`. Unlike `char::to_uppercase`,
-/// this maps Lt digraphs to their titlecase form (ǆ→ǅ, ǳ→ǲ, …) and applies the
-/// SpecialCasing titlecase entries (ß→Ss, ﬀ→Ff, …); for all other characters the
-/// titlecase mapping equals the uppercase mapping.
+/// Push the Unicode 15.0.0 titlecase form of `c` onto `out`. Unlike
+/// `push_uppercase`, this maps Lt digraphs to their titlecase form (ǆ→ǅ, ǳ→ǲ, …)
+/// and applies SpecialCasing titlecase entries (ß→Ss, ﬀ→Ff, …); for all other
+/// characters the titlecase mapping equals the Unicode 15.0.0 uppercase mapping.
 fn push_titlecase(out: &mut String, c: char) {
     match unicode_data::to_titlecase(c) {
         Some(t) => out.push_str(t),
-        None => out.extend(c.to_uppercase()),
+        None => unicode_data::push_uppercase(out, c),
     }
 }
 
@@ -141,15 +184,10 @@ fn str_islower(s: &str, is_ascii: bool) -> bool {
     let mut has_cased = false;
     for n in cesu8_codepoints(s) {
         let Some(c) = char::from_u32(n) else { continue };
-        // char::is_*case tracks a newer Unicode than CPython 3.12 (Unicode 15.0);
-        // codepoints assigned in 16.0+ were Cn in 15.0 and have no case.
-        if unicode_data::is_assigned_after_15_0(c) {
-            continue;
-        }
-        if c.is_uppercase() {
+        if unicode_data::is_upper(c) || unicode_data::is_title(c) {
             return false;
         }
-        if c.is_lowercase() {
+        if unicode_data::is_lower(c) {
             has_cased = true;
         }
     }
@@ -173,15 +211,10 @@ fn str_isupper(s: &str, is_ascii: bool) -> bool {
     let mut has_cased = false;
     for n in cesu8_codepoints(s) {
         let Some(c) = char::from_u32(n) else { continue };
-        // char::is_*case tracks a newer Unicode than CPython 3.12 (Unicode 15.0);
-        // codepoints assigned in 16.0+ were Cn in 15.0 and have no case.
-        if unicode_data::is_assigned_after_15_0(c) {
-            continue;
-        }
-        if c.is_lowercase() {
+        if unicode_data::is_lower(c) || unicode_data::is_title(c) {
             return false;
         }
-        if c.is_uppercase() {
+        if unicode_data::is_upper(c) {
             has_cased = true;
         }
     }
@@ -222,23 +255,13 @@ fn str_istitle(s: &str, is_ascii: bool) -> bool {
                 continue;
             }
         };
-        // char::is_*case / general_category track a newer Unicode than CPython
-        // 3.12 (Unicode 15.0); codepoints assigned in 16.0+ were Cn in 15.0, so
-        // treat them as uncased separators.
-        if unicode_data::is_assigned_after_15_0(c) {
-            prev_cased = false;
-            continue;
-        }
-        // CPython's unicode_istitle treats titlecase (Lt) characters like
-        // uppercase: they must start a word (follow a non-cased character).
-        // Rust's char::is_uppercase covers only Lu, so test Lt explicitly.
-        if c.is_uppercase() || c.general_category() == GeneralCategory::TitlecaseLetter {
+        if unicode_data::is_upper(c) || unicode_data::is_title(c) {
             if prev_cased {
                 return false; // uppercase/titlecase after cased (must follow non-cased)
             }
             prev_cased = true;
             has_cased = true;
-        } else if c.is_lowercase() {
+        } else if unicode_data::is_lower(c) {
             if !prev_cased {
                 return false; // lowercase after non-cased
             }
