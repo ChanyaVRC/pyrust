@@ -433,6 +433,17 @@ impl GeneratorFrame {
         }
     }
 
+    /// True when an async-generator awaitable currently owns this generator
+    /// (including while suspended at an inner `await`).
+    #[inline]
+    pub(crate) fn has_async_gen_running_owner(&self) -> bool {
+        self.cold
+            .try_borrow()
+            .ok()
+            .and_then(|cold| cold.as_deref().map(|c| c.async_gen_running_owner.is_some()))
+            .unwrap_or(false)
+    }
+
     /// Inspect the current async-generator running owner without allocating.
     #[inline]
     pub(crate) fn async_gen_running_owner(&mut self) -> Option<&std::rc::Weak<GeneratorCell>> {

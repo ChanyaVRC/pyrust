@@ -1809,14 +1809,15 @@ pyrust_module! {
             #[positional_only] self_val: PyValueRef<'_>,
             when: OptValueRef<'_>,
         ) -> Result<Value> {
-            let w = opt_none_or_f64(when, "Timeout", "when")?;
+            let _ = opt_none_or_f64(when, "Timeout", "when")?;
+            let when_val = opt_value_cloned(when).unwrap_or_else(Value::none);
             set_state(
                 self_val.0,
                 TimeoutState {
                     status: TimeoutStatus::Created,
                     timeout_handler: None,
                     task: None,
-                    when: w,
+                    when: when_val,
                     cancelling_at_enter: 0,
                 },
             )?;
@@ -1825,7 +1826,7 @@ pyrust_module! {
 
         fn when(#[state] st: &TimeoutState) -> Result<Value> {
             let _ = _interp;
-            Ok(st.when.map(Value::float).unwrap_or_else(Value::none))
+            Ok(st.when.clone())
         }
 
         fn reschedule(
@@ -1833,6 +1834,7 @@ pyrust_module! {
             when: OptValueRef<'_>,
         ) -> Result<Value> {
             let new_when = opt_none_or_f64(when, "reschedule", "when")?;
+            let new_when_val = opt_value_cloned(when).unwrap_or_else(Value::none);
             let old_handler = with_state_mut(self_val.0, |st| {
                 if st.status != TimeoutStatus::Entered {
                     if st.status == TimeoutStatus::Created {
@@ -1846,7 +1848,7 @@ pyrust_module! {
                         format!("Cannot change state of {} Timeout", st.status.as_str()),
                     ));
                 }
-                st.when = new_when;
+                st.when = new_when_val;
                 Ok(st.timeout_handler.take())
             })?;
             if let Some(h) = old_handler {
@@ -1878,11 +1880,21 @@ pyrust_module! {
         }
 
         fn __repr__(#[state] st: &TimeoutState) -> Result<Value> {
-            let _ = _interp;
             if st.status == TimeoutStatus::Entered {
-                let w_str = match st.when {
-                    Some(w) => format!("{}", (w * 1000.0).round() / 1000.0),
-                    None => "None".to_string(),
+                let w_str = if st.when.is_none() {
+                    "None".to_string()
+                } else {
+                    let rounded = asyncio_rt::call_pos(
+                        _interp,
+                        Value::builtin_function("round"),
+                        &[st.when.clone(), Value::int(3)],
+                    )?;
+                    let s = asyncio_rt::call_pos(
+                        _interp,
+                        Value::builtin_function("str"),
+                        &[rounded],
+                    )?;
+                    s.as_str().unwrap_or("None").to_owned()
                 };
                 Ok(Value::string(format!(
                     "<Timeout [{}] when={w_str}>",

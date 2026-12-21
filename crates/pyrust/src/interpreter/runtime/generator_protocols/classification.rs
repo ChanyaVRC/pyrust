@@ -16,7 +16,9 @@ pub(crate) fn is_coroutine_value(value: &Value) -> bool {
 }
 
 /// True while a frame object's body is on the call stack — CPython's
-/// `gi_running` / `cr_running` / `ag_running`.
+/// `gi_running` / `cr_running` / `ag_running` — or, for an async generator,
+/// while an `asend`/`athrow`/`aclose` step owns its inner-`await` suspension
+/// (`ag_running_async` in CPython 3.12).
 ///
 /// A resume checks the state out of its cell in one of two ways: the native
 /// path holds the cell mutably borrowed for the duration, and the gen-drive
@@ -25,7 +27,13 @@ pub(crate) fn is_coroutine_value(value: &Value) -> bool {
 /// (#2285).
 pub(crate) fn generator_is_running(cell: &Rc<GeneratorCell>) -> bool {
     match cell.try_borrow() {
-        Ok(state) => state.is::<GenDriving>(),
+        Ok(state) => {
+            state.is::<GenDriving>()
+                || (cell.kind() == GeneratorKind::AsyncGenerator
+                    && state
+                        .downcast_ref::<GeneratorFrame>()
+                        .is_some_and(GeneratorFrame::has_async_gen_running_owner))
+        }
         Err(_) => true,
     }
 }

@@ -1074,19 +1074,19 @@ fn step_body(
                     .map(|t| t.num_cancels_requested)
                     .unwrap_or(0))
             })?;
-            let when = with_native_state_mut::<TimeoutState, _>(timeout_obj, "Timeout", |st| {
-                if st.status != TimeoutStatus::Created {
-                    return Err(PyError::named(
-                        "RuntimeError",
-                        "Timeout has already been entered",
-                    ));
-                }
-                st.status = TimeoutStatus::Entered;
-                st.task = Some(task);
-                st.cancelling_at_enter = cancelling;
-                Ok(st.when)
-            })?;
-            let when_val = when.map(Value::float).unwrap_or_else(Value::none);
+            let when_val =
+                with_native_state_mut::<TimeoutState, _>(timeout_obj, "Timeout", |st| {
+                    if st.status != TimeoutStatus::Created {
+                        return Err(PyError::named(
+                            "RuntimeError",
+                            "Timeout has already been entered",
+                        ));
+                    }
+                    st.status = TimeoutStatus::Entered;
+                    st.task = Some(task);
+                    st.cancelling_at_enter = cancelling;
+                    Ok(st.when.clone())
+                })?;
             call_method(interp, timeout_obj, "reschedule", &[when_val])?;
             Ok(CoroStep::Returned(timeout_obj.clone()))
         }
