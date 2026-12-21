@@ -1253,3 +1253,16 @@ fn bind_method_object(function: Value, instance: Value) -> Value {
     }
     pyrust_builtins::classmethod::bound_method_any(function, instance)
 }
+
+impl Interpreter {
+    /// Wrap a `CellSlot` into a Python `cell` object (`__classcell__` adapter
+    /// for generic class construction).
+    pub(crate) fn make_class_cell_value(slot: pyrust_core::CellSlot) -> Value {
+        pyrust_builtins::cell::cell(slot)
+    }
+
+    /// Extract the underlying `CellSlot` if `value` is a Python `cell` object.
+    pub(crate) fn extract_class_cell_slot(value: &Value) -> Option<pyrust_core::CellSlot> {
+        pyrust_builtins::cell::cell_slot(value)
+    }
+}

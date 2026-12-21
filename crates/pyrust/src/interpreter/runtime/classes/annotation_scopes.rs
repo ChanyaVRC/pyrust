@@ -13,9 +13,10 @@ impl Interpreter {
         class_name: std::sync::Arc<str>,
         filename: std::sync::Arc<str>,
         log_stores: bool,
+        prepared_namespace: Option<Value>,
     ) {
         let store_log = log_stores.then(Vec::new);
-        if !has_type_alias {
+        if !has_type_alias && prepared_namespace.is_none() {
             self.cold
                 .class_annotation_scopes
                 .push(ActiveClassAnnotationScopes {
@@ -27,6 +28,7 @@ impl Interpreter {
                     filename,
                     live_namespace: RefCell::new(None),
                     store_log,
+                    prepared_namespace: None,
                 });
             return;
         }
@@ -47,6 +49,7 @@ impl Interpreter {
                 filename,
                 live_namespace: RefCell::new(None),
                 store_log,
+                prepared_namespace,
             });
     }
 
@@ -95,87 +98,102 @@ impl Interpreter {
     }
 
     /// Record one class-body store and mirror it into every type-alias
-    /// annotation environment created by this exact class body.
+    /// annotation environment (and any live custom `__prepare__` namespace)
+    /// owned by this exact class body.
     pub(crate) fn record_class_namespace_store(
         &mut self,
         regs: &RegSlice,
         slot: crate::bytecode::Reg,
-    ) {
+    ) -> Result<()> {
         if let Some(order) = self.cold.class_store_order.last_mut()
             && !order.contains(&slot)
         {
             order.push(slot);
         }
-        let Some(active) = self.cold.class_annotation_scopes.last_mut() else {
-            return;
-        };
-        if let Some(log) = active.store_log.as_mut()
-            && let Some(value) = regs.get(slot as usize).filter(|value| !value.is_unset())
-        {
-            log.push((slot, Some(value.clone())));
-        }
-        if let Some(namespace) = active.live_namespace.get_mut().as_ref()
-            && let Some(name) = namespace
+        let mut live_write: Option<(Value, String, Value)> = None;
+        if let Some(active) = self.cold.class_annotation_scopes.last_mut() {
+            if let Some(log) = active.store_log.as_mut()
+                && let Some(value) = regs.get(slot as usize).filter(|value| !value.is_unset())
+            {
+                log.push((slot, Some(value.clone())));
+            }
+            if let Some(namespace) = active.live_namespace.get_mut().as_ref()
+                && let Some(name) = namespace
+                    .slot_names
+                    .get(slot as usize)
+                    .and_then(Option::as_deref)
+                && let Some(value) = regs.get(slot as usize).filter(|value| !value.is_unset())
+            {
+                namespace
+                    .value
+                    .dict_insert(PyKey::str_from(name), value.clone())
+                    .expect("live class namespace is a dict");
+            }
+            if let Some(name) = active
                 .slot_names
                 .get(slot as usize)
                 .and_then(Option::as_deref)
-            && let Some(value) = regs.get(slot as usize).filter(|value| !value.is_unset())
-        {
-            namespace
-                .value
-                .dict_insert(PyKey::str_from(name), value.clone())
-                .expect("live class namespace is a dict");
+                && let Some(value) = regs.get(slot as usize).filter(|value| !value.is_unset())
+            {
+                if let Some(ref prepared) = active.prepared_namespace {
+                    live_write = Some((prepared.clone(), name.to_string(), value.clone()));
+                }
+                active.scopes.retain(|scope| {
+                    let Some(scope) = scope.upgrade() else {
+                        return false;
+                    };
+                    scope
+                        .borrow_mut()
+                        .set_class_annotation_binding(name, value.clone());
+                    true
+                });
+            }
         }
-        let Some(name) = active
-            .slot_names
-            .get(slot as usize)
-            .and_then(Option::as_deref)
-        else {
-            return;
-        };
-        let Some(value) = regs.get(slot as usize).filter(|value| !value.is_unset()) else {
-            return;
-        };
-        active.scopes.retain(|scope| {
-            let Some(scope) = scope.upgrade() else {
-                return false;
-            };
-            scope
-                .borrow_mut()
-                .set_class_annotation_binding(name, value.clone());
-            true
-        });
+        if let Some((prepared, name, value)) = live_write {
+            self.namespace_set_item(&prepared, &name, value)?;
+        }
+        Ok(())
     }
 
-    /// Record one class-body deletion in ordering/type-alias state. DeleteLocal
+    /// Record one class-body deletion in ordering/type-alias state and
+    /// forward it live to any custom `__prepare__` namespace. DeleteLocal
     /// already removed an exposed binding from the live class dict.
-    pub(crate) fn record_class_namespace_delete(&mut self, slot: crate::bytecode::Reg) {
+    pub(crate) fn record_class_namespace_delete(
+        &mut self,
+        slot: crate::bytecode::Reg,
+    ) -> Result<()> {
         if let Some(order) = self.cold.class_store_order.last_mut() {
             order.retain(|stored| *stored != slot);
         }
-        let Some(active) = self.cold.class_annotation_scopes.last_mut() else {
-            return;
-        };
-        if active.qualname_slot == Some(slot) {
-            active.qualname_was_deleted = true;
+        let mut live_del: Option<(Value, String)> = None;
+        if let Some(active) = self.cold.class_annotation_scopes.last_mut() {
+            if active.qualname_slot == Some(slot) {
+                active.qualname_was_deleted = true;
+            }
+            if let Some(log) = active.store_log.as_mut() {
+                log.push((slot, None));
+            }
+            if let Some(name) = active
+                .slot_names
+                .get(slot as usize)
+                .and_then(Option::as_deref)
+            {
+                if let Some(ref prepared) = active.prepared_namespace {
+                    live_del = Some((prepared.clone(), name.to_string()));
+                }
+                active.scopes.retain(|scope| {
+                    let Some(scope) = scope.upgrade() else {
+                        return false;
+                    };
+                    scope.borrow_mut().remove_class_annotation_binding(name);
+                    true
+                });
+            }
         }
-        if let Some(log) = active.store_log.as_mut() {
-            log.push((slot, None));
+        if let Some((prepared, name)) = live_del {
+            self.namespace_del_item(&prepared, &name)?;
         }
-        let Some(name) = active
-            .slot_names
-            .get(slot as usize)
-            .and_then(Option::as_deref)
-        else {
-            return;
-        };
-        active.scopes.retain(|scope| {
-            let Some(scope) = scope.upgrade() else {
-                return false;
-            };
-            scope.borrow_mut().remove_class_annotation_binding(name);
-            true
-        });
+        Ok(())
     }
 
     /// Pop the active class-body state: its annotation scopes, the live

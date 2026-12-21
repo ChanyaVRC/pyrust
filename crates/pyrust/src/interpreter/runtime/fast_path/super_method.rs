@@ -224,6 +224,33 @@ impl Interpreter {
         target.map(|function| (function, receiver))
     }
 
+    /// CPython 3.12 `LOAD_SUPER_ATTR` loads the first positional parameter via
+    /// `LOAD_FAST`/`LOAD_DEREF` before dispatching `super().attr`, so a deleted
+    /// `self` inside a method raises `UnboundLocalError` rather than
+    /// `RuntimeError: super(): arg[0] deleted`.
+    #[cold]
+    #[inline(never)]
+    fn check_super_attr_deleted_first_arg(&self, callee: &Value) -> Result<()> {
+        let is_builtin_super = matches!(
+            callee.as_some().and_then(Value::as_opaque),
+            Some(pyrust_core::Opaque::PyClass(cls))
+                if crate::interpreter::BuiltinTypeClass::Super.is_singleton(cls)
+        );
+        if is_builtin_super
+            && let crate::interpreter::ZeroArgSuperFirstArg::Deleted(param_name) =
+                crate::interpreter::resolve_zero_arg_super_first_arg_status(self)
+            && crate::interpreter::lookup_name_in_env(&self.env, "__class__")?.is_some()
+        {
+            return Err(PyError::named(
+                "UnboundLocalError",
+                format!(
+                    "cannot access local variable '{param_name}' where it is not associated with a value"
+                ),
+            ));
+        }
+        Ok(())
+    }
+
     /// Generic form of `Insn::LoadSuperMethod`: call `R[callee]` with no
     /// arguments, exactly as the `Call(callee, 0)` this instruction replaces.
     #[inline(never)]
@@ -236,6 +263,7 @@ impl Interpreter {
         call_site_pc: usize,
     ) -> Result<Value> {
         let function = vm_read(regs, callee, num_locals)?;
+        self.check_super_attr_deleted_first_arg(&function)?;
         // Same dispatch ladder as the plain `Call` arm: a cached vectorcall
         // entry runs directly, and a profiled builtin call stays observable by
         // bypassing the call-site cache.
@@ -385,6 +413,12 @@ impl Interpreter {
             self.cold
                 .call_site_lines
                 .push((regs.non_null_ptr().as_ptr(), cur_line));
+        }
+        if let Err(e) = self.check_super_attr_deleted_first_arg(&callee) {
+            if cur_line != 0 {
+                self.cold.call_site_lines.pop();
+            }
+            return Err(e);
         }
         let proxy_res = {
             let profile_disabled = self.vm_hooks_flags & VM_HOOK_PROFILE == 0;
