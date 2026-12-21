@@ -124,6 +124,7 @@ struct ParsedExpr {
 enum ExprTag {
     Other,
     Name,
+    NamedExpr,
     Attribute,
     Subscript,
     Tuple,
@@ -2003,7 +2004,7 @@ impl<'a> AstParser<'a> {
 
     fn parse_match(&mut self) -> Result<ParsedStmt, AstSyntaxError> {
         let start = Span::from_tok(&self.bump()); // match
-        let subject = self.parse_expr_or_star_tuple(false)?;
+        let subject = self.parse_named_expr_or_star_tuple()?;
         self.expect_exact(TOK_COLON, "':'")?;
         self.expect_exact(TOK_NEWLINE, "newline")?;
         self.skip_newlines();
@@ -2017,7 +2018,7 @@ impl<'a> AstParser<'a> {
             let (pat, _) = self.parse_patterns()?;
             let guard = if self.is_kw("if") {
                 self.bump();
-                self.parse_expr()?.node
+                self.parse_named_expr()?.node
             } else {
                 Value::none()
             };
@@ -2651,7 +2652,68 @@ impl<'a> AstParser<'a> {
         })
     }
 
+    fn parse_named_expr_or_star_tuple(&mut self) -> Result<ParsedExpr, AstSyntaxError> {
+        let first = self.parse_star_named_expr()?;
+        if !self.is_exact(TOK_COMMA) {
+            return Ok(first);
+        }
+        let start = first.span;
+        let mut elts = vec![first.node];
+        let mut end_sp = start;
+        while self.is_exact(TOK_COMMA) {
+            end_sp = Span::from_tok(&self.bump());
+            if self.at_stmt_end()
+                || self.is_exact(TOK_EQUAL)
+                || self.is_exact(TOK_COLON)
+                || self.is_exact(TOK_RPAR)
+                || self.is_exact(TOK_RSQB)
+                || self.is_exact(TOK_RBRACE)
+            {
+                break;
+            }
+            let item = self.parse_star_named_expr()?;
+            end_sp = item.span;
+            elts.push(item.node);
+        }
+        let sp = start.merge(end_sp);
+        Ok(ParsedExpr {
+            node: self.classes.make(
+                "Tuple",
+                &[
+                    ("elts", Value::list(elts)),
+                    ("ctx", self.classes.singleton("Load")),
+                ],
+                Some(sp),
+            ),
+            span: sp,
+            parenthesized: false,
+            kind: ExprTag::Tuple,
+        })
+    }
+
     fn parse_star_or_expr(&mut self) -> Result<ParsedExpr, AstSyntaxError> {
+        if self.is_exact(TOK_STAR) {
+            let start = Span::from_tok(&self.bump());
+            let inner = self.parse_bitor()?;
+            let sp = start.merge(inner.span);
+            return Ok(ParsedExpr {
+                node: self.classes.make(
+                    "Starred",
+                    &[
+                        ("value", inner.node),
+                        ("ctx", self.classes.singleton("Load")),
+                    ],
+                    Some(sp),
+                ),
+                span: sp,
+                parenthesized: false,
+                kind: ExprTag::Starred,
+            });
+        }
+        self.parse_expr()
+    }
+
+    fn parse_star_named_expr(&mut self) -> Result<ParsedExpr, AstSyntaxError> {
         if self.is_exact(TOK_STAR) {
             let start = Span::from_tok(&self.bump());
             let inner = self.parse_bitor()?;
@@ -2738,7 +2800,7 @@ impl<'a> AstParser<'a> {
                 ),
                 span: sp,
                 parenthesized: false,
-                kind: ExprTag::Other,
+                kind: ExprTag::NamedExpr,
             });
         }
         Ok(expr)
@@ -3327,12 +3389,15 @@ impl<'a> AstParser<'a> {
             let sp = Span::from_tok(self.cur());
             (Value::none(), sp)
         } else {
-            let first = self.parse_star_or_expr()?;
+            let first = self.parse_star_named_expr()?;
             if !self.is_exact(TOK_COLON) {
                 return Ok(first);
             }
-            // `a[*x:1]` — a starred expression cannot be a slice bound.
-            if first.kind == ExprTag::Starred {
+            // `a[*x:1]` or `a[x := 1:2]` — neither starred nor unparenthesized
+            // assignment expressions are permitted as slice bounds.
+            if first.kind == ExprTag::Starred
+                || (first.kind == ExprTag::NamedExpr && !first.parenthesized)
+            {
                 return Err(self.err_at_span(first.span, "invalid syntax"));
             }
             (first.node, first.span)
@@ -3848,12 +3913,13 @@ impl<'a> AstParser<'a> {
 
         if self.is_kw("yield") {
             let mut y = self.parse_yield_expr()?;
-            self.expect_exact(TOK_RPAR, "')'")?;
+            let end = Span::from_tok(&self.expect_exact(TOK_RPAR, "')'")?);
+            y.span = start.merge(end);
             y.parenthesized = true;
             return Ok(y);
         }
 
-        let first = self.parse_star_or_expr()?;
+        let first = self.parse_star_named_expr()?;
 
         // Generator expression: `(elt for ...)`
         if self.is_comp_start() {
@@ -3886,7 +3952,7 @@ impl<'a> AstParser<'a> {
                 if self.is_exact(TOK_RPAR) {
                     break;
                 }
-                elts.push(self.parse_star_or_expr()?.node);
+                elts.push(self.parse_star_named_expr()?.node);
             }
             let end = Span::from_tok(&self.expect_exact(TOK_RPAR, "')'")?);
             let sp = start.merge(end);
@@ -3909,10 +3975,10 @@ impl<'a> AstParser<'a> {
             return Err(self.err_at_span(first.span, "can't use starred expression here"));
         }
 
-        self.expect_exact(TOK_RPAR, "')'")?;
+        let end = Span::from_tok(&self.expect_exact(TOK_RPAR, "')'")?);
         Ok(ParsedExpr {
             node: first.node,
-            span: first.span,
+            span: start.merge(end),
             parenthesized: true,
             kind: first.kind,
         })
@@ -3938,7 +4004,7 @@ impl<'a> AstParser<'a> {
             });
         }
 
-        let first = self.parse_star_or_expr()?;
+        let first = self.parse_star_named_expr()?;
         if self.is_comp_start() {
             if first.kind == ExprTag::Starred {
                 return Err(self.err_at_span(
@@ -3967,7 +4033,7 @@ impl<'a> AstParser<'a> {
             if self.is_exact(TOK_RSQB) {
                 break;
             }
-            elts.push(self.parse_star_or_expr()?.node);
+            elts.push(self.parse_star_named_expr()?.node);
         }
         let end = Span::from_tok(&self.expect_exact(TOK_RSQB, "']'")?);
         let sp = start.merge(end);
@@ -4043,11 +4109,13 @@ impl<'a> AstParser<'a> {
             });
         }
 
-        let first = self.parse_star_or_expr()?;
+        let first = self.parse_star_named_expr()?;
 
         // Dict or DictComp (`key: value`)
         if self.is_exact(TOK_COLON) {
-            if first.kind == ExprTag::Starred {
+            if first.kind == ExprTag::Starred
+                || (first.kind == ExprTag::NamedExpr && !first.parenthesized)
+            {
                 return Err(self.err_at_span(first.span, "invalid syntax"));
             }
             self.bump();
@@ -4134,7 +4202,7 @@ impl<'a> AstParser<'a> {
             if self.is_exact(TOK_RBRACE) {
                 break;
             }
-            elts.push(self.parse_star_or_expr()?.node);
+            elts.push(self.parse_star_named_expr()?.node);
         }
         let end = Span::from_tok(&self.expect_exact(TOK_RBRACE, "'}'")?);
         let sp = start.merge(end);

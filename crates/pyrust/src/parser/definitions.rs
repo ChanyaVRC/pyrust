@@ -28,7 +28,7 @@ impl Parser {
             let inner = self.parse_postfix()?;
             (inner, true)
         } else {
-            (self.parse_expr()?, false)
+            (self.parse_expr_no_walrus()?, false)
         };
 
         // Check for more comma-separated items (tuple or unpack target).
@@ -50,7 +50,7 @@ impl Parser {
                     items.push(inner);
                     flags.push(true);
                 } else {
-                    items.push(self.parse_expr()?);
+                    items.push(self.parse_expr_no_walrus()?);
                     flags.push(false);
                 }
             }
@@ -78,7 +78,7 @@ impl Parser {
             )
         {
             self.bump(); // consume :
-            let annotation = self.parse_expr()?;
+            let annotation = self.parse_expr_no_walrus()?;
             if self.is(&Token::Assign) {
                 self.bump(); // consume =
                 let rhs = self.parse_expr_or_tuple()?;
@@ -168,7 +168,7 @@ impl Parser {
                     let inner = self.parse_postfix()?;
                     (inner, true)
                 } else {
-                    (self.parse_expr()?, false)
+                    (self.parse_expr_no_walrus()?, false)
                 };
                 let mut next_had_comma = false;
                 let (next_items, next_flags) = if self.is(&Token::Comma) {
@@ -186,7 +186,7 @@ impl Parser {
                             items.push(inner);
                             flags.push(true);
                         } else {
-                            items.push(self.parse_expr()?);
+                            items.push(self.parse_expr_no_walrus()?);
                             flags.push(false);
                         }
                     }
@@ -341,7 +341,7 @@ impl Parser {
         // Optional return annotation
         let return_annotation = if self.is(&Token::Arrow) {
             self.bump();
-            Some(self.parse_expr()?)
+            Some(self.parse_expr_no_walrus()?)
         } else {
             None
         };
@@ -420,14 +420,14 @@ impl Parser {
                 // and CPython does include it in __annotations__; retain it.
                 let annotation = if self.is(&Token::Colon) {
                     self.bump();
-                    Some(self.parse_expr()?)
+                    Some(self.parse_expr_no_walrus()?)
                 } else {
                     None
                 };
                 let default = if self.is(&Token::Assign) {
                     self.bump();
                     seen_default = true;
-                    Some(self.parse_expr()?)
+                    Some(self.parse_expr_no_walrus()?)
                 } else {
                     None
                 };
@@ -465,9 +465,9 @@ impl Parser {
                         self.bump();
                         if self.is(&Token::Star) {
                             self.bump();
-                            Some(Expr::Starred(Box::new(self.parse_expr()?)))
+                            Some(Expr::Starred(Box::new(self.parse_expr_no_walrus()?)))
                         } else {
-                            Some(self.parse_expr()?)
+                            Some(self.parse_expr_no_walrus()?)
                         }
                     } else {
                         None
@@ -492,14 +492,14 @@ impl Parser {
                         // Optional annotation
                         let annotation = if self.is(&Token::Colon) {
                             self.bump();
-                            Some(self.parse_expr()?)
+                            Some(self.parse_expr_no_walrus()?)
                         } else {
                             None
                         };
                         let default = if self.is(&Token::Assign) {
                             self.bump();
                             seen_default = true;
-                            Some(self.parse_expr()?)
+                            Some(self.parse_expr_no_walrus()?)
                         } else {
                             if seen_default && !seen_args && !seen_star {
                                 // CPython reports it on the parameter (#3402).
@@ -585,7 +585,7 @@ impl Parser {
                     if is_kwarg {
                         let key = self.expect_ident("class keyword")?;
                         self.expect(&Token::Assign)?;
-                        let value = self.parse_expr()?;
+                        let value = self.parse_expr_no_walrus()?;
                         if key == "metaclass" {
                             if metaclass.is_some() {
                                 return Err(PyError::parse(

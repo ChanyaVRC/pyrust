@@ -23,7 +23,7 @@ impl Parser {
     /// also produces a tuple (single-element when only one item precedes it).
     /// This matches CPython's grammar for `return` and `yield` value positions.
     fn parse_expr_or_tuple(&mut self) -> Result<Expr> {
-        let first = self.parse_seq_item()?;
+        let first = self.parse_seq_item_no_walrus()?;
         if !self.is(&Token::Comma) {
             return Ok(first);
         }
@@ -34,7 +34,7 @@ impl Parser {
             if self.at_stmt_end() {
                 break; // trailing comma — stop here, still produce a tuple
             }
-            items.push(self.parse_seq_item()?);
+            items.push(self.parse_seq_item_no_walrus()?);
         }
         Ok(Expr::Tuple(items))
     }
@@ -81,7 +81,7 @@ impl Parser {
         if self.is(&Token::Yield) {
             return Err(PyError::parse("invalid syntax".to_string()));
         }
-        self.parse_expr()
+        self.parse_expr_no_walrus()
     }
 
     fn parse_expr_no_walrus(&mut self) -> Result<Expr> {
@@ -118,7 +118,7 @@ impl Parser {
         self.bump(); // consume `yield`
         if self.is(&Token::From) {
             self.bump(); // consume `from`
-            let iter = self.parse_expr()?;
+            let iter = self.parse_expr_no_walrus()?;
             let span = self.make_whole_span(kw_col, kw_lineno);
             return Ok(Expr::YieldFrom {
                 expr: Box::new(iter),

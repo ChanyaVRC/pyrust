@@ -366,10 +366,10 @@ impl Parser {
                 span: None,
             })
         } else {
-            let expr = Some(self.parse_expr()?);
+            let expr = Some(self.parse_expr_no_walrus()?);
             let cause = if self.is(&Token::From) {
                 self.bump();
-                Some(self.parse_expr()?)
+                Some(self.parse_expr_no_walrus()?)
             } else {
                 None
             };
@@ -408,10 +408,10 @@ impl Parser {
 
     fn parse_assert(&mut self) -> Result<Stmt> {
         self.expect(&Token::Assert)?;
-        let test = self.parse_expr()?;
+        let test = self.parse_expr_no_walrus()?;
         let msg = if self.is(&Token::Comma) {
             self.bump();
-            Some(self.parse_expr()?)
+            Some(self.parse_expr_no_walrus()?)
         } else {
             None
         };
@@ -436,10 +436,10 @@ impl Parser {
                 if self.is(&Token::RParen) {
                     break;
                 }
-                let expr = self.parse_expr()?;
+                let expr = self.parse_expr_no_walrus()?;
                 let var = if self.is(&Token::As) {
                     self.bump();
-                    Some(expr_to_assign_target(&self.parse_expr()?)?)
+                    Some(expr_to_assign_target(&self.parse_expr_no_walrus()?)?)
                 } else {
                     None
                 };
@@ -453,10 +453,10 @@ impl Parser {
             self.expect(&Token::RParen)?;
         } else {
             loop {
-                let expr = self.parse_expr()?;
+                let expr = self.parse_expr_no_walrus()?;
                 let var = if self.is(&Token::As) {
                     self.bump();
-                    Some(expr_to_assign_target(&self.parse_expr()?)?)
+                    Some(expr_to_assign_target(&self.parse_expr_no_walrus()?)?)
                 } else {
                     None
                 };

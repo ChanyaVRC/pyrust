@@ -96,12 +96,16 @@ impl Parser {
                 saw_star = true;
                 items.push(Expr::Starred(Box::new(self.parse_or()?)));
             } else {
+                let lower_is_paren = self.is(&Token::LParen);
                 let lower = if self.is(&Token::Colon) {
                     None
                 } else {
                     Some(self.parse_expr()?)
                 };
                 if self.is(&Token::Colon) {
+                    if !lower_is_paren && matches!(lower, Some(Expr::Named { .. })) {
+                        return Err(PyError::parse("invalid syntax".to_string()));
+                    }
                     let (lower, upper, step) = self.parse_slice_rest(lower)?;
                     items.push(Expr::SliceLit {
                         lower: lower.map(Box::new),
@@ -171,14 +175,14 @@ impl Parser {
         let upper = if ends(self) || self.is(&Token::Colon) {
             None
         } else {
-            Some(self.parse_expr()?)
+            Some(self.parse_expr_no_walrus()?)
         };
         let step = if self.is(&Token::Colon) {
             self.bump();
             if ends(self) {
                 None
             } else {
-                Some(self.parse_expr()?)
+                Some(self.parse_expr_no_walrus()?)
             }
         } else {
             None
@@ -226,7 +230,7 @@ impl Parser {
                     seen_keyword = true;
                     args.push(CallArg {
                         name: Some(name),
-                        value: self.parse_expr()?,
+                        value: self.parse_expr_no_walrus()?,
                         splat: false,
                         double_splat: false,
                     });
