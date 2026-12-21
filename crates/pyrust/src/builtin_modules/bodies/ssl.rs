@@ -125,23 +125,23 @@ crate::pyrust_int_enum! {
 
 crate::pyrust_int_flag! {
     pub(crate) Options in "ssl" {
-        OP_ALL = crate::builtin_modules::ssl_engine::OP_ALL,
         OP_NO_SSLv2 = crate::builtin_modules::ssl_engine::OP_NO_SSLV2,
-        OP_NO_SSLv3 = crate::builtin_modules::ssl_engine::OP_NO_SSLV3,
-        OP_NO_TLSv1 = crate::builtin_modules::ssl_engine::OP_NO_TLSV1,
-        OP_NO_TLSv1_1 = crate::builtin_modules::ssl_engine::OP_NO_TLSV1_1,
-        OP_NO_TLSv1_2 = crate::builtin_modules::ssl_engine::OP_NO_TLSV1_2,
-        OP_NO_TLSv1_3 = crate::builtin_modules::ssl_engine::OP_NO_TLSV1_3,
-        OP_NO_COMPRESSION = crate::builtin_modules::ssl_engine::OP_NO_COMPRESSION,
-        OP_CIPHER_SERVER_PREFERENCE = crate::builtin_modules::ssl_engine::OP_CIPHER_SERVER_PREFERENCE,
-        OP_ENABLE_MIDDLEBOX_COMPAT = crate::builtin_modules::ssl_engine::OP_ENABLE_MIDDLEBOX_COMPAT,
         OP_SINGLE_DH_USE = crate::builtin_modules::ssl_engine::OP_SINGLE_DH_USE,
         OP_SINGLE_ECDH_USE = crate::builtin_modules::ssl_engine::OP_SINGLE_ECDH_USE,
-        OP_NO_TICKET = crate::builtin_modules::ssl_engine::OP_NO_TICKET,
-        OP_NO_RENEGOTIATION = crate::builtin_modules::ssl_engine::OP_NO_RENEGOTIATION,
-        OP_IGNORE_UNEXPECTED_EOF = crate::builtin_modules::ssl_engine::OP_IGNORE_UNEXPECTED_EOF,
         OP_LEGACY_SERVER_CONNECT = crate::builtin_modules::ssl_engine::OP_LEGACY_SERVER_CONNECT,
         OP_ENABLE_KTLS = super::OP_ENABLE_KTLS,
+        OP_IGNORE_UNEXPECTED_EOF = crate::builtin_modules::ssl_engine::OP_IGNORE_UNEXPECTED_EOF,
+        OP_NO_TICKET = crate::builtin_modules::ssl_engine::OP_NO_TICKET,
+        OP_NO_COMPRESSION = crate::builtin_modules::ssl_engine::OP_NO_COMPRESSION,
+        OP_ENABLE_MIDDLEBOX_COMPAT = crate::builtin_modules::ssl_engine::OP_ENABLE_MIDDLEBOX_COMPAT,
+        OP_CIPHER_SERVER_PREFERENCE = crate::builtin_modules::ssl_engine::OP_CIPHER_SERVER_PREFERENCE,
+        OP_NO_SSLv3 = crate::builtin_modules::ssl_engine::OP_NO_SSLV3,
+        OP_NO_TLSv1 = crate::builtin_modules::ssl_engine::OP_NO_TLSV1,
+        OP_NO_TLSv1_2 = crate::builtin_modules::ssl_engine::OP_NO_TLSV1_2,
+        OP_NO_TLSv1_1 = crate::builtin_modules::ssl_engine::OP_NO_TLSV1_1,
+        OP_NO_TLSv1_3 = crate::builtin_modules::ssl_engine::OP_NO_TLSV1_3,
+        OP_NO_RENEGOTIATION = crate::builtin_modules::ssl_engine::OP_NO_RENEGOTIATION,
+        OP_ALL = crate::builtin_modules::ssl_engine::OP_ALL,
     }
 }
 
@@ -2037,11 +2037,8 @@ pyrust_module! {
             let mut inner = st.inner.borrow_mut();
             if inner.eof_written {
                 drop(inner);
-                return Err(ssl_engine::raise_ssl_error(
+                return Err(ssl_engine::raise_ssl_error_msg(
                     _interp,
-                    "SSLError",
-                    SSL_ERROR_SSL,
-                    "",
                     "cannot write() after write_eof()",
                 ));
             }
@@ -3872,17 +3869,29 @@ pyrust_module! {
         get_default_verify_paths_impl(_interp)
     }
 
-    fn get_protocol_name(protocol_code: PyIndex) -> Result<Value> {
-        let _ = _interp;
-        let code = protocol_code.expect_i64(FN_NAME, "protocol_code")?;
+    fn get_protocol_name(protocol_code: PyValueRef<'_>) -> Result<Value> {
+        let code = match protocol_code.0.kind() {
+            ValueKind::Int(n) => Some(n),
+            ValueKind::Bool(b) => Some(i64::from(b)),
+            ValueKind::Float(f) if f.fract() == 0.0 && f.is_finite() => Some(f as i64),
+            ValueKind::PyInstance(_) => PyIndex::try_from_value_with_interp(
+                _interp,
+                protocol_code.0,
+                FN_NAME,
+                "protocol_code",
+            )
+            .ok()
+            .and_then(|idx| idx.expect_i64(FN_NAME, "protocol_code").ok()),
+            _ => None,
+        };
         let name = match code {
-            PROTOCOL_TLS => "PROTOCOL_TLS",
-            PROTOCOL_TLSV1 => "PROTOCOL_TLSv1",
-            PROTOCOL_TLSV1_1 => "PROTOCOL_TLSv1_1",
-            PROTOCOL_TLSV1_2 => "PROTOCOL_TLSv1_2",
-            PROTOCOL_TLS_CLIENT => "PROTOCOL_TLS_CLIENT",
-            PROTOCOL_TLS_SERVER => "PROTOCOL_TLS_SERVER",
-            _ => return Ok(Value::string(format!("<unknown protocol {code}>"))),
+            Some(PROTOCOL_TLS) => "PROTOCOL_TLS",
+            Some(PROTOCOL_TLSV1) => "PROTOCOL_TLSv1",
+            Some(PROTOCOL_TLSV1_1) => "PROTOCOL_TLSv1_1",
+            Some(PROTOCOL_TLSV1_2) => "PROTOCOL_TLSv1_2",
+            Some(PROTOCOL_TLS_CLIENT) => "PROTOCOL_TLS_CLIENT",
+            Some(PROTOCOL_TLS_SERVER) => "PROTOCOL_TLS_SERVER",
+            _ => "<unknown>",
         };
         Ok(Value::string(name))
     }
