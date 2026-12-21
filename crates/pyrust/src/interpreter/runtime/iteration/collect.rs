@@ -78,7 +78,7 @@ impl Interpreter {
         if state_rc.kind().frame_type_name().is_some() {
             return Ok(());
         }
-        let snapshot = {
+        let object = {
             let state = state_rc
                 .try_borrow()
                 .map_err(|_| pyrust_core::value_err!("generator already executing"))?;
@@ -88,13 +88,13 @@ impl Interpreter {
             if iterator.step >= 0 || iterator.exhausted || iterator.remaining == Some(0) {
                 return Ok(());
             }
-            iterator
-                .length_method
-                .as_ref()
-                .map(|method| (iterator.obj.clone(), method.clone()))
+            iterator.obj.clone()
         };
-        let Some((object, length_method)) = snapshot else {
-            return Ok(());
+        let length_method = match lookup_value_special_method(&object, "__len__") {
+            Some(Ok(method)) => method,
+            Some(Err(error)) if error.class_name_is("TypeError") => return Ok(()),
+            Some(Err(error)) => return Err(error),
+            None => return Ok(()),
         };
         let length = match invoke_class_method(self, length_method, object, &[]) {
             Ok(length) => length,
@@ -274,8 +274,8 @@ impl Interpreter {
             if matches!(&user_iter, ResolvedIterSlot::LookupFailed) {
                 let getitem = lookup_class_attr(&class, "__getitem__");
                 match resolve_iter_fallback(val, getitem)? {
-                    IterFallback::GetItem(method) => {
-                        let iterator = make_getitem_iterator(val.clone(), method);
+                    IterFallback::GetItem => {
+                        let iterator = make_getitem_iterator(val.clone());
                         return self.collect_iterator(&iterator);
                     }
                     IterFallback::NativeBacking(backing) => {
@@ -337,7 +337,7 @@ impl Interpreter {
                 ResolvedIterSlot::LookupFailed | ResolvedIterSlot::Missing => {
                     let getitem = metaclass_dunder_for_call(class, "__getitem__").transpose()?;
                     match resolve_iter_fallback(val, getitem)? {
-                        IterFallback::GetItem(method) => make_getitem_iterator(val.clone(), method),
+                        IterFallback::GetItem => make_getitem_iterator(val.clone()),
                         IterFallback::Missing => {
                             return Err(pyrust_core::type_err!(
                                 "'{}' object is not iterable",

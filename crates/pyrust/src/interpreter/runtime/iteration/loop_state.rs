@@ -622,9 +622,9 @@ impl Interpreter {
                 ResolvedIterSlot::LookupFailed | ResolvedIterSlot::Missing => {
                     let getitem = metaclass_dunder_for_call(&class, "__getitem__").transpose()?;
                     match resolve_iter_fallback(&source, getitem)? {
-                        IterFallback::GetItem(method) => Ok(IterState::UserDefined(
-                            make_getitem_iterator(source, method),
-                        )),
+                        IterFallback::GetItem => {
+                            Ok(IterState::UserDefined(make_getitem_iterator(source)))
+                        }
                         IterFallback::Missing => Err(pyrust_core::type_err!(
                             "'{}' object is not iterable",
                             value_type_name_str(&source)
@@ -694,10 +694,8 @@ impl Interpreter {
             ResolvedIterSlot::LookupFailed => {
                 let getitem = lookup_class_attr(&class, "__getitem__");
                 match resolve_iter_fallback(&source, getitem)? {
-                    IterFallback::GetItem(method) => {
-                        return Ok(IterState::UserDefined(make_getitem_iterator(
-                            source, method,
-                        )));
+                    IterFallback::GetItem => {
+                        return Ok(IterState::UserDefined(make_getitem_iterator(source)));
                     }
                     IterFallback::NativeBacking(backing) => Some(backing),
                     IterFallback::Missing => {

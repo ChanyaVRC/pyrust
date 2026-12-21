@@ -7,14 +7,15 @@ impl Interpreter {
     /// does not evaluate unused indices.
     pub(crate) fn make_getitem_iter(&self, inst_rc: Rc<RefCell<PyInstance>>) -> Result<Value> {
         let class = Rc::clone(&inst_rc.borrow().class);
-        let method_val = lookup_class_attr(&class, "__getitem__").ok_or_else(|| {
-            pyrust_core::type_err!("'{}' object is not iterable", class.borrow().name)
-        })?;
+        if lookup_class_attr(&class, "__getitem__").is_none() {
+            return Err(pyrust_core::type_err!(
+                "'{}' object is not iterable",
+                class.borrow().name
+            ));
+        }
         let obj = Value::py_instance(inst_rc);
         Ok(Value::generator(Box::new(GetItemIter {
             obj,
-            method: method_val,
-            length_method: None,
             index: 0,
             step: 1,
             remaining: None,

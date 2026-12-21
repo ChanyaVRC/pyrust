@@ -705,9 +705,7 @@ impl Interpreter {
                     ResolvedIterSlot::LookupFailed => {
                         let getitem = lookup_class_attr(&class, "__getitem__");
                         match resolve_iter_fallback(&receiver, getitem)? {
-                            IterFallback::GetItem(method) => {
-                                Some(make_getitem_iterator(receiver, method))
-                            }
+                            IterFallback::GetItem => Some(make_getitem_iterator(receiver)),
                             IterFallback::NativeBacking(backing) => {
                                 return self.eval_in(backing, item);
                             }
@@ -721,7 +719,7 @@ impl Interpreter {
                         ));
                     }
                     ResolvedIterSlot::Missing => lookup_class_attr(&class, "__getitem__")
-                        .map(|method| make_getitem_iterator(receiver, method)),
+                        .map(|_| make_getitem_iterator(receiver)),
                 };
                 let iter_val = match iter_val.map(validate_iterator_result).transpose() {
                     Ok(iterator) => iterator,
@@ -803,9 +801,7 @@ impl Interpreter {
                     ResolvedIterSlot::LookupFailed | ResolvedIterSlot::Missing => {
                         let getitem = metaclass_dunder_for_call(cls, "__getitem__").transpose()?;
                         match resolve_iter_fallback(&container, getitem)? {
-                            IterFallback::GetItem(method) => {
-                                Some(make_getitem_iterator(container.clone(), method))
-                            }
+                            IterFallback::GetItem => Some(make_getitem_iterator(container.clone())),
                             IterFallback::Missing => None,
                             IterFallback::NativeBacking(_) => unreachable!(),
                         }
