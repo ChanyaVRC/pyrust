@@ -1185,7 +1185,7 @@ pyrust_module! {
                     1 => "time",
                     2 => "cumulative",
                     _ => {
-                        return Err(PyError::named("KeyError", format!("{code}")));
+                        return Err(PyError::key_error(field[0].clone()));
                     }
                 };
                 vec![mapped.to_string()]
@@ -1219,7 +1219,7 @@ pyrust_module! {
                     } else if let Some(s) = item.as_str() {
                         out.push(s.to_string());
                     } else {
-                        return Err(PyError::named("KeyError", render_value_repr(_interp, item)?));
+                        return Err(PyError::key_error(item.clone()));
                     }
                 }
                 out
@@ -1230,7 +1230,7 @@ pyrust_module! {
             let mut sort_labels: Vec<&str> = Vec::new();
             for w in &words {
                 let Some(def) = abbrevs.get(w) else {
-                    return Err(PyError::named("KeyError", format!("'{w}'")));
+                    return Err(PyError::key_error(Value::string(w)));
                 };
                 specs.extend_from_slice(&def.specs);
                 sort_labels.push(def.label);

@@ -17,7 +17,7 @@ use pyrust_derive::pyrust_module;
 
 use crate::error::{PyError, Result};
 use crate::interpreter::builtin_args::{OptValueRef, OptionalArg, PyBool, PyNumber};
-use crate::interpreter::{ExpandedCallArg, Interpreter, value_type_name_str};
+use crate::interpreter::{ExpandedCallArg, Interpreter};
 use crate::value::{Value, ValueKind};
 
 const MAX_TIMEOUT_SECS: f64 = 1e9;
@@ -59,48 +59,45 @@ fn resolve_file_arg(interp: &mut Interpreter, file: OptValueRef<'_>) -> Result<R
         Some(v) => v.clone(),
     };
 
-    // Integer file descriptor (note: bool is NOT accepted as an fd in CPython).
-    if let ValueKind::Int(fd) = target.kind() {
-        if fd < 0 {
+    // Integer file descriptor (CPython's `PyLong_Check` accepts `int` and `bool`).
+    match target.kind() {
+        ValueKind::Bool(b) => return Ok(ResolvedFile::Fd(i64::from(b))),
+        ValueKind::Int(fd) => {
+            if fd < i64::from(i32::MIN) || fd > i64::from(i32::MAX) {
+                return Err(PyError::named(
+                    "OverflowError",
+                    "Python int too large to convert to C int",
+                ));
+            }
+            if fd < 0 {
+                return Err(PyError::named(
+                    "ValueError",
+                    "file is not a valid file descriptor",
+                ));
+            }
+            return Ok(ResolvedFile::Fd(fd));
+        }
+        ValueKind::BigInt(_) => {
             return Err(PyError::named(
-                "ValueError",
-                "file is not a valid file descriptor",
+                "OverflowError",
+                "Python int too large to convert to C int",
             ));
         }
-        return Ok(ResolvedFile::Fd(fd));
-    }
-    if matches!(target.kind(), ValueKind::Bool(_)) {
-        return Err(PyError::named(
-            "TypeError",
-            "argument must be an int, or have a fileno() method.",
-        ));
+        _ => {}
     }
 
-    let fileno_fn = interp.get_attr(&target, "fileno").map_err(|_| {
-        PyError::named(
-            "TypeError",
-            "argument must be an int, or have a fileno() method.",
-        )
-    })?;
+    let fileno_fn = interp.get_attr(&target, "fileno")?;
     let fd_val = interp.call_function_expanded(fileno_fn, &[])?;
     let fd = match fd_val.kind() {
-        ValueKind::Int(n) => n,
+        ValueKind::Bool(b) => i64::from(b),
+        ValueKind::Int(n) if (0..=i64::from(i32::MAX)).contains(&n) => n,
         _ => {
             return Err(PyError::named(
-                "TypeError",
-                format!(
-                    "fileno() returned a non-integer (type {})",
-                    value_type_name_str(&fd_val)
-                ),
+                "RuntimeError",
+                "file.fileno() is not a valid file descriptor",
             ));
         }
     };
-    if fd < 0 {
-        return Err(PyError::named(
-            "ValueError",
-            "file is not a valid file descriptor",
-        ));
-    }
     Ok(ResolvedFile::PyFile(target, fd))
 }
 
