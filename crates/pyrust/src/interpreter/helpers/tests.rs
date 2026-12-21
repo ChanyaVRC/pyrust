@@ -588,3 +588,63 @@ mod object_id_tests {
         assert_ne!(first.object_id(), same_payload_other_type.object_id());
     }
 }
+
+#[cfg(test)]
+mod numeric_math_tests {
+    use super::{modpow_i64, py_round_half_even_checked, round_float_ndigits};
+    use crate::value::{PyBigInt, ValueKind};
+    use num_traits::FromPrimitive;
+
+    #[test]
+    fn round_half_even_checked_handles_i64_boundaries_and_bigints() {
+        // -2^63 fits in i64::MIN; 2^63 overflows i64 and must produce BigInt.
+        let neg_2_63 = py_round_half_even_checked(-9_223_372_036_854_775_808.0).unwrap();
+        assert!(matches!(neg_2_63.kind(), ValueKind::Int(i64::MIN)));
+
+        let pos_2_63 = py_round_half_even_checked(9_223_372_036_854_775_808.0).unwrap();
+        let expected_pos_2_63 = PyBigInt::from(1u128 << 63);
+        assert!(
+            matches!(pos_2_63.kind(), ValueKind::BigInt(b) if *b == expected_pos_2_63),
+            "expected BigInt(2^63), got {pos_2_63:?}"
+        );
+
+        let max_f64 = py_round_half_even_checked(f64::MAX).unwrap();
+        let expected_max = PyBigInt::from_f64(f64::MAX).unwrap();
+        assert!(matches!(max_f64.kind(), ValueKind::BigInt(b) if *b == expected_max));
+
+        let min_f64 = py_round_half_even_checked(-f64::MAX).unwrap();
+        let expected_min = PyBigInt::from_f64(-f64::MAX).unwrap();
+        assert!(matches!(min_f64.kind(), ValueKind::BigInt(b) if *b == expected_min));
+    }
+
+    #[test]
+    fn round_float_ndigits_avoids_double_rounding_for_large_negative_ndigits() {
+        let a = round_float_ndigits(1.2345678901234567e50, -35).unwrap();
+        assert!(
+            matches!(a.kind(), ValueKind::Float(f) if f.to_bits() == 1.234567890123457e50_f64.to_bits()),
+            "expected 1.234567890123457e50, got {a:?}"
+        );
+
+        let b = round_float_ndigits(3.141592653589793e100, -84).unwrap();
+        assert!(
+            matches!(b.kind(), ValueKind::Float(f) if f.to_bits() == 3.141592653589793e100_f64.to_bits()),
+            "expected 3.141592653589793e100, got {b:?}"
+        );
+
+        assert!(round_float_ndigits(f64::MAX, -308).is_err());
+        let neg_zero = round_float_ndigits(-f64::MAX, -309).unwrap();
+        assert!(matches!(neg_zero.kind(), ValueKind::Float(f) if f == 0.0 && f.is_sign_negative()));
+    }
+
+    #[test]
+    fn modpow_i64_matches_python_negative_modulus_semantics() {
+        assert_eq!(modpow_i64(0, 0, -1), 0);
+        assert_eq!(modpow_i64(2, 0, -1), 0);
+        assert_eq!(modpow_i64(0, 0, -7), -6);
+        assert_eq!(modpow_i64(3, 2, -97), -88);
+        assert_eq!(modpow_i64(-5, 2, -97), -72);
+        assert_eq!(modpow_i64(0, 2, -97), 0);
+        assert_eq!(modpow_i64(1, 0, i64::MIN), i64::MIN + 1);
+        assert_eq!(modpow_i64(i64::MIN, 1, i64::MIN), 0);
+    }
+}

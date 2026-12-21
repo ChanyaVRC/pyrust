@@ -25,8 +25,11 @@ pub(crate) fn py_round_half_even(v: f64) -> i64 {
 /// - `OverflowError("cannot convert float infinity to integer")` for ±inf
 /// - `ValueError("cannot convert float NaN to integer")` for NaN
 ///
-/// Finite inputs delegate to [`py_round_half_even`].
-pub(crate) fn py_round_half_even_checked(v: f64) -> crate::error::Result<i64> {
+/// Values in `[-2^63, 2^63)` fit in `i64` and delegate to [`py_round_half_even`];
+/// larger finite floats are already exact integers (since `|v| >= 2^52`) and
+/// convert directly to `BigInt` without saturating to `i64::MAX`/`i64::MIN`.
+pub(crate) fn py_round_half_even_checked(v: f64) -> crate::error::Result<Value> {
+    use num_traits::FromPrimitive;
     if v.is_nan() {
         return Err(crate::error::PyError::named(
             "ValueError",
@@ -39,7 +42,16 @@ pub(crate) fn py_round_half_even_checked(v: f64) -> crate::error::Result<i64> {
             "cannot convert float infinity to integer".to_string(),
         ));
     }
-    Ok(py_round_half_even(v))
+    // `2^63` (`9223372036854775808.0`) and `-2^63` are exact in IEEE 754 f64.
+    // Every finite float in `[-2^63, 2^63)` rounds to an integer that fits in `i64`.
+    const TWO_POW_63: f64 = 9_223_372_036_854_775_808.0;
+    if (-TWO_POW_63..TWO_POW_63).contains(&v) {
+        return Ok(Value::int(py_round_half_even(v)));
+    }
+    // `|v| >= 2^63 > 2^52`, so `v` has no fractional part and is strictly
+    // outside `i64` range.
+    let big = PyBigInt::from_f64(v).expect("finite f64 must convert to BigInt");
+    Ok(Value::bigint(big))
 }
 
 /// Round an f64 to `ndigits` decimal places using CPython's half-even semantics.
@@ -90,10 +102,9 @@ pub(crate) fn round_float_ndigits(v: f64, n: i32) -> crate::error::Result<Value>
     // n < 0: round to nearest 10^(-n).  Use exact big-integer arithmetic.
     let neg_n = (-n) as u32;
 
-    // 10^neg_n as a float: guard against factor overflow.
-    let factor = 10f64.powf(neg_n as f64);
-    if factor.is_infinite() {
-        // 10^neg_n doesn't fit in f64 — any finite v rounds to signed zero.
+    // The largest finite f64 is ~1.7977e308 < 0.5 * 10^309, so any neg_n > 308
+    // strictly rounds every finite f64 to signed zero.
+    if neg_n > 308 {
         return Ok(Value::float(if v.is_sign_negative() {
             -0.0f64
         } else {
@@ -162,13 +173,25 @@ pub(crate) fn round_float_ndigits(v: f64, n: i32) -> crate::error::Result<Value>
         }
     };
 
-    // result = q_rounded * 10^neg_n as f64.
-    // q_rounded is small (it is floor(|v| / 10^neg_n) ± 1), so converting to f64
-    // via to_f64() is accurate for reasonable inputs.  The result is then multiplied
-    // by the float factor (which is exact for powers of 10 that fit in f64).
-    use num_traits::ToPrimitive;
-    let q_f64 = q_rounded.to_f64().unwrap_or(f64::INFINITY);
-    let result = q_f64 * factor;
+    // Sign: negative zero is preserved when |v| rounds to zero and v was negative.
+    if q_rounded.is_zero() {
+        return Ok(Value::float(if sign_neg { -0.0f64 } else { 0.0f64 }));
+    }
+
+    // Parse the exact decimal value `±q_rounded * 10^neg_n` directly to `f64`
+    // in a single rounding step. Multiplying `q_rounded.to_f64() * 10^neg_n`
+    // double-rounds whenever `neg_n >= 23` (where 10^neg_n is inexact in f64)
+    // or `q_rounded` exceeds 53 significant bits.
+    let dec = if sign_neg {
+        format!("-{q_rounded}e{neg_n}")
+    } else {
+        format!("{q_rounded}e{neg_n}")
+    };
+    let result: f64 = dec.parse().unwrap_or(if sign_neg {
+        f64::NEG_INFINITY
+    } else {
+        f64::INFINITY
+    });
 
     // Overflow check: if the rounded result doesn't fit in f64.
     if v.is_finite() && result.is_infinite() {
@@ -177,15 +200,6 @@ pub(crate) fn round_float_ndigits(v: f64, n: i32) -> crate::error::Result<Value>
             "rounded value too large to represent".to_string(),
         ));
     }
-
-    // Sign: negative zero is preserved when |v| rounds to zero and v was negative.
-    let result = if result == 0.0 {
-        if sign_neg { -0.0f64 } else { 0.0f64 }
-    } else if sign_neg {
-        -result
-    } else {
-        result
-    };
 
     Ok(Value::float(result))
 }
@@ -259,27 +273,33 @@ pub(crate) fn modpow_bigint(base: &PyBigInt, exp: &PyBigInt, modulus: &PyBigInt)
     }
 }
 
-/// Modular exponentiation: (base^exp) % modulus for i64.
+/// Modular exponentiation: (base^exp) % modulus for i64, matching Python's
+/// floored-modulo sign semantics (result in `[0, m)` when `m > 0`, and in
+/// `(m, 0]` when `m < 0`).
 ///
-/// Intermediate products are widened to i128 to prevent overflow when
-/// `modulus` is large (up to ~2^62).  `(i64::MAX)^2 ≈ 2^126 < i128::MAX`,
-/// so all intermediates fit exactly.  Issue #1697.
+/// Intermediate products are widened to `u128` to prevent overflow for any
+/// non-zero `i64` modulus (including `i64::MIN`, where
+/// `(|m| - 1)^2 < 2^126 < u128::MAX`).  Issue #1697, #4276.
 pub(crate) fn modpow_i64(base: i64, exp: u64, modulus: i64) -> i64 {
-    if modulus == 1 {
+    let abs_m = modulus.unsigned_abs() as u128;
+    if abs_m == 1 {
         return 0;
     }
-    let m = modulus as i128;
-    let mut result: i128 = 1;
-    let mut base = ((base as i128 % m) + m) % m;
-    let mut exp = exp;
-    while exp > 0 {
-        if exp % 2 == 1 {
-            result = (result * base) % m;
+    let mut result: u128 = 1;
+    let mut b: u128 = (base as i128).rem_euclid(abs_m as i128) as u128;
+    let mut e = exp;
+    while e > 0 {
+        if e & 1 == 1 {
+            result = (result * b) % abs_m;
         }
-        exp >>= 1;
-        base = (base * base) % m;
+        e >>= 1;
+        b = (b * b) % abs_m;
     }
-    result as i64
+    if modulus < 0 && result != 0 {
+        ((result as i128) + (modulus as i128)) as i64
+    } else {
+        result as i64
+    }
 }
 
 /// Modular inverse of `value` modulo `|modulus|` using the extended Euclidean
