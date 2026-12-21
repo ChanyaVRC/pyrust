@@ -519,8 +519,8 @@ impl Interpreter {
                     return Ok(Some(left.clone()));
                 }
                 BinaryOp::Mul => {
-                    let exports =
-                        pyrust_builtins::bytearray::as_bytearray_buffer(left).map(|(_, exp)| exp);
+                    let exports = pyrust_builtins::bytearray::as_bytearray_buffer(&backing)
+                        .map(|(_, exp)| exp);
                     if let Some(n) = int_repeat_count(right) {
                         if let Some(ref exp) = exports
                             && (n != 1 && !data_rc.borrow().is_empty())
