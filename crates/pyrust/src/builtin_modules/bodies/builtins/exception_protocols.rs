@@ -56,6 +56,16 @@ pyrust_module! {
         Ok(Value::none())
     }
 
+    /// `BaseExceptionGroup.__new__(cls, message, exceptions)` — PEP 654
+    /// allocator and validator, enabling `super().__new__(cls, msg, excs)` in
+    /// custom `BaseExceptionGroup` / `ExceptionGroup` subclasses.
+    ///
+    /// CPython signature: `BaseExceptionGroup.__new__(*args, **kwargs)`
+    #[py_name = "BaseExceptionGroup.__new__"]
+    fn base_exception_group_new(args) -> Result<Value> {
+        _interp.base_exception_group_new_builtin(args)
+    }
+
     /// `OSError.__new__(cls, *args, **kwargs)` — CPython 3.12 `OSError_new`:
     /// parses the constructor arguments and applies errno-based subclass
     /// dispatch, unless `cls` overrides `__init__` but not `__new__`, in which

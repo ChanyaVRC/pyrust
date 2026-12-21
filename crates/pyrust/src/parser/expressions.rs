@@ -165,7 +165,10 @@ impl Parser {
         let expr = self.parse_or()?;
         // Walrus operator: NAME := expr
         if allow_walrus && self.is(&Token::Walrus) {
-            if let Expr::Var(name, _) = expr {
+            let is_parenthesized = matches!(self.tokens.get(expr_start), Some(Token::LParen));
+            if let Expr::Var(name, _) = expr
+                && !is_parenthesized
+            {
                 if name == "__debug__" {
                     return Err(PyError::parse("cannot assign to __debug__".to_string()));
                 }
@@ -175,11 +178,39 @@ impl Parser {
                     target: name,
                     value: Box::new(value),
                 });
-            } else {
-                return Err(PyError::parse(
-                    "walrus operator ':=' requires a name on the left-hand side".to_string(),
-                ));
             }
+            let target_kind = match &expr {
+                Expr::Var(_, _) => "name",
+                Expr::Bool(true) => "True",
+                Expr::Bool(false) => "False",
+                Expr::None => "None",
+                Expr::Int(_)
+                | Expr::BigInt(_)
+                | Expr::Float(_)
+                | Expr::Complex(_, _)
+                | Expr::Str(_)
+                | Expr::Bytes(_)
+                | Expr::Ellipsis => "literal",
+                Expr::FString(_) => "f-string expression",
+                Expr::Attr { .. } => "attribute",
+                Expr::Index { .. } | Expr::Slice { .. } => "subscript",
+                Expr::Tuple(_) => "tuple",
+                Expr::List(_) => "list",
+                Expr::Set(_) => "set display",
+                Expr::Dict(_) => "dict display",
+                Expr::Call { .. } => "function call",
+                _ => "expression",
+            };
+            let (err_start, err_end) = self.strip_grouping_parens(expr_start, self.pos);
+            let err = PyError::parse(format!(
+                "cannot use assignment expressions with {target_kind}"
+            ));
+            if let Some((_, delim_line, _)) = self.fstring_delim {
+                return Err(
+                    self.locate_error_at_tokenizer_line(err, err_start, err_end, delim_line)
+                );
+            }
+            return Err(self.locate_error_at(err, err_start, err_end));
         }
         // Ternary: expr if cond else other
         if self.is(&Token::If) {

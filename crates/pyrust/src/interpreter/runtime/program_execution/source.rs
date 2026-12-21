@@ -140,6 +140,54 @@ impl Interpreter {
             .map_err(lex_parse_to_exc)
     }
 
+    /// Run the main lexer/parser (without emitting warnings) to produce an exact
+    /// CPython 3.12 `SyntaxError` diagnostic when `ast.parse` rejects source in
+    /// `exec`/`eval`/`single` mode.
+    pub(crate) fn diagnose_syntax_error_for_ast(
+        &self,
+        source: &str,
+        filename: &str,
+        mode: &str,
+    ) -> Option<PyError> {
+        let source_mode = match mode {
+            "exec" => SourceMode::Exec,
+            "eval" => SourceMode::Eval,
+            "single" => SourceMode::Single,
+            _ => return None,
+        };
+        let origin = SyntaxErrorSource {
+            source,
+            filename,
+            mode: source_mode,
+        };
+        let lexer = match crate::lexer::Lexer::new(source) {
+            Ok(lexer) => lexer,
+            Err(e) => return Some(resolve_syntax_error(e, origin)),
+        };
+        let (tokens, line_nos, cols, cols_end) = lexer.into_tokens_with_pos();
+        let mut parser = crate::parser::Parser::new_with_pos(tokens, line_nos, cols, cols_end);
+        let res = match source_mode {
+            SourceMode::Exec => parser.parse_program_with_linenos(),
+            SourceMode::Eval => match parser.parse_eval_with_linenos() {
+                Ok(parsed) => trailing_indent_error(source).map_or(Ok(parsed), Err),
+                Err(e) if is_empty_input_error(&e) => {
+                    Err(trailing_indent_error(source).unwrap_or(e))
+                }
+                Err(e) => Err(e),
+            },
+            SourceMode::Single => {
+                let ends_with_newline = source.ends_with('\n') || source.ends_with('\r');
+                parser
+                    .parse_single_with_linenos(ends_with_newline)
+                    .map_err(|e| match trailing_indent_error(source) {
+                        Some(indent) if is_empty_input_error(&e) => indent,
+                        _ => e,
+                    })
+            }
+        };
+        res.err().map(|e| resolve_syntax_error(e, origin))
+    }
+
     /// Execute a source string as statements, optionally in an explicit
     /// namespace.
     ///

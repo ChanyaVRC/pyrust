@@ -69,7 +69,12 @@ fn format_as_string(value: &Value, fs: &FormatSpec, type_name: &str) -> Result<S
             "Unknown format code 's' for object of type '{type_name}'"
         ));
     }
-    if fs.sign.is_some() {
+    if let Some(sign) = fs.sign {
+        if sign == ' ' {
+            return Err(pyrust_core::value_err!(
+                "Space not allowed in string format specifier"
+            ));
+        }
         return Err(pyrust_core::value_err!(
             "Sign not allowed in string format specifier"
         ));

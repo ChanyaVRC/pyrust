@@ -3691,7 +3691,7 @@ impl<'a> AstParser<'a> {
                     .map_err(|msg| self.err_at_span(sp, &msg))?;
                 parts.push((Value::none(), sp, Some(decoded)));
             } else if self.is_exact(TOK_LBRACE) {
-                let (field_parts, _) = self.parse_fstring_field(is_raw)?;
+                let (field_parts, _) = self.parse_fstring_field(0)?;
                 parts.extend(field_parts);
             } else if self.is_exact(TOK_RBRACE) {
                 return Err(self.err_here("f-string: single '}' is not allowed"));
@@ -3705,7 +3705,7 @@ impl<'a> AstParser<'a> {
 
     fn parse_fstring_field(
         &mut self,
-        is_raw: bool,
+        spec_depth: usize,
     ) -> Result<(Vec<FStringPartItem>, Span), AstSyntaxError> {
         let lbrace = self.expect_exact(TOK_LBRACE, "'{'")?;
         let field_start = Span::from_tok(&lbrace);
@@ -3769,11 +3769,15 @@ impl<'a> AstParser<'a> {
                     let tok = self.bump();
                     let sp = Span::from_tok(&tok);
                     spec_end = sp;
-                    let decoded = decode_fstring_middle(&tok.string, is_raw)
+                    // CPython 3.12 decodes escapes in format specs even for raw f-strings.
+                    let decoded = decode_fstring_middle(&tok.string, false)
                         .map_err(|msg| self.err_at_span(sp, &msg))?;
                     spec_parts.push((Value::none(), sp, Some(decoded)));
                 } else if self.is_exact(TOK_LBRACE) {
-                    let (nested, n_sp) = self.parse_fstring_field(is_raw)?;
+                    if spec_depth >= 2 {
+                        return Err(self.err_here("f-string: expressions nested too deeply"));
+                    }
+                    let (nested, n_sp) = self.parse_fstring_field(spec_depth + 1)?;
                     spec_end = n_sp;
                     spec_parts.extend(nested);
                 } else {

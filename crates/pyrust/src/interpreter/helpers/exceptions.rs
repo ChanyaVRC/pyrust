@@ -1295,6 +1295,11 @@ fn build_exc_classes() -> Vec<ExcClassEntry> {
     // ExceptionGroup(message, exceptions)    — only accepts Exception subclasses;
     //   inherits from both BaseExceptionGroup (primary) and Exception (extra base).
     let base_exception_group = mk("BaseExceptionGroup", Some(Rc::clone(&base_exception)));
+    install_slot(
+        &base_exception_group,
+        "__new__",
+        "BaseExceptionGroup.__new__",
+    );
     // PEP 654: install `derive`, `subgroup`, and `split` on BaseExceptionGroup
     // so every group subclass inherits them.  These are intercepted in
     // `call_function_expanded` (they need interpreter access to call user

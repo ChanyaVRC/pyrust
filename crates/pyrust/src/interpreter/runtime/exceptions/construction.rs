@@ -222,127 +222,8 @@ impl Interpreter {
             self.validate_unicode_translate_args(&mut values)?;
         }
         // PEP 654 (Python 3.11+): BaseExceptionGroup and ExceptionGroup validation.
-        // CPython validates in BaseExceptionGroup.__new__:
-        //  - message must be a str
-        //  - exceptions must be a non-empty sequence of BaseException instances
-        //  - If calling ExceptionGroup, all exceptions must be Exception subclasses
-        //  - If calling BaseExceptionGroup and all exceptions are Exception subclasses,
-        //    the returned type is silently promoted to ExceptionGroup.
-        let is_base_exception_group = kinds.base_exception_group;
-        if is_base_exception_group {
-            // Validate arg count.
-            if values.len() != 2 {
-                return Err(pyrust_core::type_err!(&format!(
-                    "BaseExceptionGroup.__new__() takes exactly 2 arguments ({} given)",
-                    values.len()
-                )));
-            }
-            // Validate message is a str.
-            // CPython: "BaseExceptionGroup.__new__() argument 1 must be str, not <type>"
-            if !matches!(values[0].kind(), ValueKind::Str(_)) {
-                return Err(pyrust_core::type_err!(&format!(
-                    "BaseExceptionGroup.__new__() argument 1 must be str, not {}",
-                    pyrust_core::builtin_type_name(&values[0])
-                )));
-            }
-            // Validate exceptions is a non-empty sequence.
-            let exc_items: Option<Vec<Value>> = values[1]
-                .as_tuple()
-                .map(|s| s.to_vec())
-                .or_else(|| values[1].as_list().map(|s| s.to_vec()));
-            let exc_items = if let Some(items) = exc_items {
-                items
-            } else {
-                // CPython raises TypeError for non-sequence second argument
-                // (e.g. an integer, a generator/iterator), and ValueError
-                // for a sequence whose items are not exceptions (e.g. a string
-                // whose characters are not exceptions).
-                // Match CPython: str is a sequence, so each character is
-                // checked and produces ValueError; everything else is TypeError.
-                if let ValueKind::Str(s) = values[1].kind() {
-                    if s.is_empty() {
-                        return Err(pyrust_core::value_err!(
-                            "second argument (exceptions) must be a non-empty sequence"
-                        ));
-                    }
-                    return Err(pyrust_core::value_err!(
-                        "Item 0 of second argument (exceptions) is not an exception"
-                    ));
-                }
-                return Err(pyrust_core::type_err!(
-                    "second argument (exceptions) must be a sequence"
-                ));
-            };
-            if exc_items.is_empty() {
-                return Err(pyrust_core::value_err!(
-                    "second argument (exceptions) must be a non-empty sequence"
-                ));
-            }
-            // Validate each exception is a BaseException instance.
-            for (i, exc_val) in exc_items.iter().enumerate() {
-                let ok = if let ValueKind::PyInstance(inst_rc) = exc_val.kind() {
-                    pyrust_core::class_chain_contains_builtin_exception(
-                        &inst_rc.borrow().class,
-                        "BaseException",
-                    )
-                } else {
-                    false
-                };
-                if !ok {
-                    return Err(pyrust_core::value_err!(&format!(
-                        "Item {} of second argument (exceptions) is not an exception",
-                        i
-                    )));
-                }
-            }
-            // If ExceptionGroup, all exceptions must be Exception (not just BaseException).
-            let is_eg =
-                pyrust_core::class_chain_contains_builtin_exception(&class, "ExceptionGroup");
-            if is_eg {
-                for exc_val in &exc_items {
-                    if let ValueKind::PyInstance(inst_rc) = exc_val.kind()
-                        && !pyrust_core::class_chain_contains_builtin_exception(
-                            &inst_rc.borrow().class,
-                            "Exception",
-                        )
-                    {
-                        let message = {
-                            let borrowed = class.borrow();
-                            if borrowed.builtin_exception_name == Some("ExceptionGroup") {
-                                "Cannot nest BaseExceptions in an ExceptionGroup".to_string()
-                            } else {
-                                format!("Cannot nest BaseExceptions in '{}'", borrowed.name)
-                            }
-                        };
-                        return Err(pyrust_core::type_err!("{message}"));
-                    }
-                }
-            }
-            // CPython: if calling BaseExceptionGroup and all exceptions are Exception
-            // subclasses, the returned type is ExceptionGroup.
-            let is_beg = class.borrow().builtin_exception_name == Some("BaseExceptionGroup");
-            let actual_class = if is_beg {
-                let all_exceptions = exc_items.iter().all(|exc_val| {
-                    if let ValueKind::PyInstance(inst_rc) = exc_val.kind() {
-                        pyrust_core::class_chain_contains_builtin_exception(
-                            &inst_rc.borrow().class,
-                            "Exception",
-                        )
-                    } else {
-                        false
-                    }
-                });
-                if all_exceptions {
-                    // Promote to ExceptionGroup.
-                    lookup_exc_class("ExceptionGroup").unwrap_or(class)
-                } else {
-                    class
-                }
-            } else {
-                class
-            };
-            let instance = instantiate_exception(actual_class, values);
-            return Ok(instance);
+        if kinds.base_exception_group {
+            return self.construct_base_exception_group(class, values);
         }
         // Reuse the `kinds` classification computed above instead of running a
         // second MRO walk inside `instantiate_exception` (perf: one classify per
@@ -377,6 +258,156 @@ impl Interpreter {
             }
         }
         Ok(instance)
+    }
+
+    /// PEP 654 shared `BaseExceptionGroup` / `ExceptionGroup` validation and
+    /// allocation, backing `construct_exception_instance`,
+    /// `BaseExceptionGroup.__new__`, and `BaseExceptionGroup.derive`.
+    pub(super) fn construct_base_exception_group(
+        &self,
+        class: Rc<RefCell<PyClass>>,
+        values: Vec<Value>,
+    ) -> Result<Value> {
+        // Validate arg count.
+        if values.len() != 2 {
+            return Err(pyrust_core::type_err!(&format!(
+                "BaseExceptionGroup.__new__() takes exactly 2 arguments ({} given)",
+                values.len()
+            )));
+        }
+        // Validate message is a str.
+        if !matches!(values[0].kind(), ValueKind::Str(_)) {
+            return Err(pyrust_core::type_err!(&format!(
+                "BaseExceptionGroup.__new__() argument 1 must be str, not {}",
+                pyrust_core::builtin_type_name(&values[0])
+            )));
+        }
+        // Validate exceptions is a non-empty sequence.
+        let exc_items: Option<Vec<Value>> = values[1]
+            .as_tuple()
+            .map(|s| s.to_vec())
+            .or_else(|| values[1].as_list().map(|s| s.to_vec()));
+        let exc_items = if let Some(items) = exc_items {
+            items
+        } else {
+            if let ValueKind::Str(s) = values[1].kind() {
+                if s.is_empty() {
+                    return Err(pyrust_core::value_err!(
+                        "second argument (exceptions) must be a non-empty sequence"
+                    ));
+                }
+                return Err(pyrust_core::value_err!(
+                    "Item 0 of second argument (exceptions) is not an exception"
+                ));
+            }
+            return Err(pyrust_core::type_err!(
+                "second argument (exceptions) must be a sequence"
+            ));
+        };
+        if exc_items.is_empty() {
+            return Err(pyrust_core::value_err!(
+                "second argument (exceptions) must be a non-empty sequence"
+            ));
+        }
+        // Validate each exception is a BaseException instance.
+        for (i, exc_val) in exc_items.iter().enumerate() {
+            let ok = if let ValueKind::PyInstance(inst_rc) = exc_val.kind() {
+                pyrust_core::class_chain_contains_builtin_exception(
+                    &inst_rc.borrow().class,
+                    "BaseException",
+                )
+            } else {
+                false
+            };
+            if !ok {
+                return Err(pyrust_core::value_err!(&format!(
+                    "Item {} of second argument (exceptions) is not an exception",
+                    i
+                )));
+            }
+        }
+        // If ExceptionGroup, all exceptions must be Exception (not just BaseException).
+        let is_eg = pyrust_core::class_chain_contains_builtin_exception(&class, "ExceptionGroup");
+        if is_eg {
+            for exc_val in &exc_items {
+                if let ValueKind::PyInstance(inst_rc) = exc_val.kind()
+                    && !pyrust_core::class_chain_contains_builtin_exception(
+                        &inst_rc.borrow().class,
+                        "Exception",
+                    )
+                {
+                    let message = {
+                        let borrowed = class.borrow();
+                        if borrowed.builtin_exception_name == Some("ExceptionGroup") {
+                            "Cannot nest BaseExceptions in an ExceptionGroup".to_string()
+                        } else {
+                            format!("Cannot nest BaseExceptions in '{}'", borrowed.name)
+                        }
+                    };
+                    return Err(pyrust_core::type_err!("{message}"));
+                }
+            }
+        }
+        // CPython: if calling exact BaseExceptionGroup and all exceptions are
+        // Exception subclasses, the returned type is promoted to ExceptionGroup.
+        let is_beg = class.borrow().builtin_exception_name == Some("BaseExceptionGroup");
+        let actual_class = if is_beg {
+            let all_exceptions = exc_items.iter().all(|exc_val| {
+                if let ValueKind::PyInstance(inst_rc) = exc_val.kind() {
+                    pyrust_core::class_chain_contains_builtin_exception(
+                        &inst_rc.borrow().class,
+                        "Exception",
+                    )
+                } else {
+                    false
+                }
+            });
+            if all_exceptions {
+                lookup_exc_class("ExceptionGroup").unwrap_or(class)
+            } else {
+                class
+            }
+        } else {
+            class
+        };
+        Ok(instantiate_exception(actual_class, values))
+    }
+
+    /// `BaseExceptionGroup.__new__(cls, message, exceptions)` — CPython 3.12
+    /// `BaseExceptionGroup_new`, enabling `super().__new__(cls, msg, excs)` in
+    /// custom `BaseExceptionGroup` / `ExceptionGroup` subclasses.
+    pub(crate) fn base_exception_group_new_builtin(
+        &mut self,
+        args: &[ExpandedCallArg],
+    ) -> Result<Value> {
+        let class = match args.first().map(|arg| arg.value.kind()) {
+            Some(ValueKind::PyClass(class)) => Rc::clone(class),
+            Some(_) => {
+                return Err(pyrust_core::type_err!(
+                    "BaseExceptionGroup.__new__(X): X is not a type object ({})",
+                    pyrust_core::builtin_type_name(&args[0].value)
+                ));
+            }
+            None => {
+                return Err(pyrust_core::type_err!(
+                    "BaseExceptionGroup.__new__(): not enough arguments"
+                ));
+            }
+        };
+        let is_beg_subtype = lookup_exc_class("BaseExceptionGroup")
+            .is_some_and(|beg| class_is_subclass_of(&class, &beg));
+        if !is_beg_subtype {
+            let class_name = class.borrow().name.clone();
+            return Err(pyrust_core::type_err!(
+                "BaseExceptionGroup.__new__({class_name}): {class_name} is not a subtype of BaseExceptionGroup"
+            ));
+        }
+        let values: Vec<Value> = args[1..]
+            .iter()
+            .filter(|arg| arg.name.is_none())
+            .map(|arg| arg.value.clone())
+            .collect();
+        self.construct_base_exception_group(class, values)
     }
 
     /// `OSError.__new__(cls, *args, **kwargs)` — CPython 3.12 `OSError_new`.

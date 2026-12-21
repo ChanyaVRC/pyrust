@@ -108,16 +108,9 @@ impl Interpreter {
             .get_slot("message")
             .cloned()
             .unwrap_or_else(|| Value::string(String::new()));
-        let excs: Vec<Value> = if let Some(t) = args[1].value.as_tuple() {
-            t.to_vec()
-        } else if let Some(l) = args[1].value.as_list() {
-            l.to_vec()
-        } else {
-            return Err(pyrust_core::type_err!(
-                "second argument (exceptions) must be a sequence"
-            ));
-        };
-        Ok(self.make_derived_group(message, excs))
+        let beg_cls =
+            lookup_exc_class("BaseExceptionGroup").expect("BaseExceptionGroup class must exist");
+        self.construct_base_exception_group(beg_cls, vec![message, args[1].value.clone()])
     }
 
     /// Construct a `BaseExceptionGroup`/`ExceptionGroup` value directly,
@@ -350,6 +343,21 @@ impl Interpreter {
                 self.make_derived_group(message, excs)
             }
         };
+        // CPython's `exceptiongroup_subset` validates that `derive()` returned
+        // a `BaseExceptionGroup` instance before copying metadata onto it.
+        let is_beg = matches!(
+            derived.kind(),
+            ValueKind::PyInstance(i)
+                if pyrust_core::class_chain_contains_builtin_exception(
+                    &i.borrow().class,
+                    "BaseExceptionGroup",
+                )
+        );
+        if !is_beg {
+            return Err(pyrust_core::type_err!(
+                "derive must return an instance of BaseExceptionGroup"
+            ));
+        }
         // Copy metadata from the source group onto the derived group.  Skip the
         // copy when a misbehaving user `derive` returns the source object itself
         // (same RefCell) — the values are already present and re-borrowing
@@ -358,6 +366,20 @@ impl Interpreter {
             (group.kind(), derived.kind())
             && !Rc::ptr_eq(src, dst)
         {
+            // `__notes__` is an ordinary `__dict__` attribute in CPython
+            // (`add_note` stores it there), so a `__dict__` swap drops it and
+            // the derived group must not inherit stale pre-swap notes.
+            // CPython's `copy_metadata` copies it via `PySequence_Check` ->
+            // `PySequence_List` so mutating the derived group's `__notes__`
+            // never mutates the source group, and non-sequence `__notes__`
+            // values are silently ignored.
+            let notes_copy = {
+                let raw_notes = src.borrow().attrs.get_cloned("__notes__");
+                match raw_notes {
+                    Some(v) => self.copy_exception_notes_sequence(&v)?,
+                    None => None,
+                }
+            };
             let src_b = src.borrow();
             let mut dst_b = dst.borrow_mut();
             // `__traceback__` / `__cause__` / `__context__` are real C-level
@@ -380,15 +402,42 @@ impl Interpreter {
             dst_b
                 .attrs
                 .insert_slot("__suppress_context__", Value::bool_(true));
-            // `__notes__`, by contrast, is an ordinary `__dict__` attribute in
-            // CPython (`add_note` stores it there), so a `__dict__` swap drops
-            // it and the derived group must not inherit the stale pre-swap notes.
-            // Read dict-only so behaviour matches CPython for dict-backed groups.
-            if let Some(v) = src_b.attrs.get_cloned("__notes__") {
-                dst_b.attrs.insert("__notes__", v);
+            if let Some(notes) = notes_copy {
+                dst_b.attrs.insert("__notes__", notes);
             }
         }
         Ok(derived)
+    }
+
+    /// Mirror CPython's `PySequence_Check(notes)` -> `PySequence_List(notes)`
+    /// for copying `__notes__` onto a derived `BaseExceptionGroup`.
+    fn copy_exception_notes_sequence(&mut self, notes: &Value) -> Result<Option<Value>> {
+        match notes.kind() {
+            ValueKind::List(items) => Ok(Some(Value::list(items.to_vec()))),
+            ValueKind::Tuple(items) => Ok(Some(Value::list(items.to_vec()))),
+            ValueKind::Str(s) => Ok(Some(Value::list(
+                s.chars().map(|c| Value::string(c.to_string())).collect(),
+            ))),
+            ValueKind::Bytes(b) => Ok(Some(Value::list(
+                b.iter().map(|&x| Value::int(i64::from(x))).collect(),
+            ))),
+            ValueKind::Range { .. } | ValueKind::BigRange { .. } => {
+                Ok(Some(Value::list(self.collect_iterable(notes)?)))
+            }
+            ValueKind::PyInstance(inst) => {
+                let cls = Rc::clone(&inst.borrow().class);
+                let is_dict_subclass = class_is_subclass_of(
+                    &cls,
+                    &canonical_class_by_tag(pyrust_core::CanonicalClassTag::Dict),
+                );
+                if !is_dict_subclass && lookup_class_attr(&cls, "__getitem__").is_some() {
+                    Ok(Some(Value::list(self.collect_iterable(notes)?)))
+                } else {
+                    Ok(None)
+                }
+            }
+            _ => Ok(None),
+        }
     }
 
     pub(super) fn exception_matches(&self, exception: &Value, kind: &Value) -> Result<bool> {
