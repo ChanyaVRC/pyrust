@@ -984,7 +984,27 @@ pub fn errno_to_oserror_class(errno: i64) -> Option<&'static str> {
             _ => None,
         }
     }
-    #[cfg(not(windows))]
+    #[cfg(target_os = "macos")]
+    {
+        match errno {
+            1 | 13 => Some("PermissionError"),
+            2 => Some("FileNotFoundError"),
+            3 => Some("ProcessLookupError"),
+            4 => Some("InterruptedError"),
+            10 => Some("ChildProcessError"),
+            35 | 36 | 37 => Some("BlockingIOError"),
+            17 => Some("FileExistsError"),
+            20 => Some("NotADirectoryError"),
+            21 => Some("IsADirectoryError"),
+            32 | 58 => Some("BrokenPipeError"),
+            53 => Some("ConnectionAbortedError"),
+            54 => Some("ConnectionResetError"),
+            60 => Some("TimeoutError"),
+            61 => Some("ConnectionRefusedError"),
+            _ => None,
+        }
+    }
+    #[cfg(not(any(windows, target_os = "macos")))]
     {
         match errno {
             1 | 13 => Some("PermissionError"),
@@ -1149,6 +1169,47 @@ mod tests {
         assert_eq!(winerror_to_errno(10022), 22); // WSAEINVAL -> EINVAL
         assert_eq!(winerror_to_errno(10061), 10061); // WSAECONNREFUSED -> pass through
         assert_eq!(winerror_to_errno(0x8007_0002), 2); // HRESULT_FROM_WIN32(2) -> ENOENT
+    }
+
+    #[test]
+    fn errno_to_oserror_class_matches_host_platform() {
+        use super::errno_to_oserror_class;
+        assert_eq!(errno_to_oserror_class(1), Some("PermissionError"));
+        assert_eq!(errno_to_oserror_class(2), Some("FileNotFoundError"));
+        assert_eq!(errno_to_oserror_class(13), Some("PermissionError"));
+        assert_eq!(errno_to_oserror_class(17), Some("FileExistsError"));
+        assert_eq!(errno_to_oserror_class(20), Some("NotADirectoryError"));
+        assert_eq!(errno_to_oserror_class(21), Some("IsADirectoryError"));
+        assert_eq!(errno_to_oserror_class(32), Some("BrokenPipeError"));
+        assert_eq!(errno_to_oserror_class(22), None);
+        assert_eq!(errno_to_oserror_class(999_999), None);
+
+        #[cfg(windows)]
+        {
+            assert_eq!(errno_to_oserror_class(11), Some("BlockingIOError"));
+            assert_eq!(errno_to_oserror_class(10035), Some("BlockingIOError"));
+            assert_eq!(errno_to_oserror_class(10058), Some("BrokenPipeError"));
+            assert_eq!(errno_to_oserror_class(10060), Some("TimeoutError"));
+            assert_eq!(
+                errno_to_oserror_class(10061),
+                Some("ConnectionRefusedError")
+            );
+        }
+        #[cfg(target_os = "macos")]
+        {
+            assert_eq!(errno_to_oserror_class(11), None); // EDEADLK on Darwin
+            assert_eq!(errno_to_oserror_class(35), Some("BlockingIOError"));
+            assert_eq!(errno_to_oserror_class(58), Some("BrokenPipeError"));
+            assert_eq!(errno_to_oserror_class(60), Some("TimeoutError"));
+            assert_eq!(errno_to_oserror_class(61), Some("ConnectionRefusedError"));
+        }
+        #[cfg(not(any(windows, target_os = "macos")))]
+        {
+            assert_eq!(errno_to_oserror_class(11), Some("BlockingIOError"));
+            assert_eq!(errno_to_oserror_class(108), Some("BrokenPipeError"));
+            assert_eq!(errno_to_oserror_class(110), Some("TimeoutError"));
+            assert_eq!(errno_to_oserror_class(111), Some("ConnectionRefusedError"));
+        }
     }
 
     #[test]
