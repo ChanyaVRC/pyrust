@@ -10,6 +10,25 @@ normalization).
   fixture imports must NOT match `test_*.py` — prefix them with `_`.
 - `PYRUST_PARITY_FILTER=<substring>` runs only fixtures whose path contains the
   substring (the per-fixture debugging loop).
+- `PYRUST_PARITY_SHARD=<i>/<n>` runs a deterministic 1-indexed shard
+  (`1 <= i <= n`) using round-robin partitioning (`idx % n == i - 1`) over the
+  stably-sorted fixture list, spreading fast and slow directories evenly across
+  shards with zero overlap and zero drops. Invalid specs (e.g. `0/4`, `5/4`,
+  `1/0`, malformed strings) fail immediately with a descriptive error.
+- `PYRUST_PARITY_LIST=1` runs in dry-run mode: prints each selected fixture's
+  normalized relative path (one per line, forward-slash separated) followed by
+  a `#`-prefixed summary line, and passes without spawning CPython or PyRust
+  subprocesses. Accepts `1`/`true`/`yes`/`on` (enable) and
+  `0`/`false`/`no`/`off`/empty/unset (disable); invalid values fail loudly.
+- Selection order is strictly:
+  `discover -> stable sort -> PYRUST_PARITY_FILTER -> PYRUST_PARITY_SHARD -> PYRUST_PARITY_LIST / run`.
+  Examples:
+  - List all fixtures:
+    `PYRUST_PARITY_LIST=1 cargo test -p pyrust --test parity_compare compare_against_python_reference_for_all_py_tests -- --nocapture`
+  - List shard 1 of 4:
+    `PYRUST_PARITY_LIST=1 PYRUST_PARITY_SHARD=1/4 cargo test -p pyrust --test parity_compare compare_against_python_reference_for_all_py_tests -- --nocapture`
+  - Run shard 2 of 4 for a filtered subset:
+    `PYRUST_PARITY_FILTER=arithmetic/ PYRUST_PARITY_SHARD=2/4 cargo test -p pyrust --test parity_compare`
 - `PYRUST_PARITY_JOBS=<n>` overrides the worker count (defaults to the
   machine's parallelism; `1` restores serial order). The CPython and pyrust
   runs of one fixture always stay sequential, so a fixture may use scratch
