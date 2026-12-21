@@ -13,3 +13,6 @@ include!("parser/primaries.rs");
 include!("parser/fstrings.rs");
 include!("parser/assignment.rs");
 include!("parser/validation.rs");
+
+#[cfg(test)]
+mod tests;
