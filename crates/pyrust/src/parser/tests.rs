@@ -486,22 +486,22 @@ fn walrus_operator_valid_and_invalid_targets() {
         (
             "literal walrus target",
             "(1 := 2)\n",
-            "walrus operator ':=' requires a name",
+            "cannot use assignment expressions with literal",
         ),
         (
             "attribute walrus target",
             "(a.b := 1)\n",
-            "walrus operator ':=' requires a name",
+            "cannot use assignment expressions with attribute",
         ),
         (
             "subscript walrus target",
             "(a[0] := 1)\n",
-            "walrus operator ':=' requires a name",
+            "cannot use assignment expressions with subscript",
         ),
         (
             "tuple walrus target",
             "((a, b) := (1, 2))\n",
-            "walrus operator ':=' requires a name",
+            "cannot use assignment expressions with tuple",
         ),
         (
             "walrus to __debug__",
