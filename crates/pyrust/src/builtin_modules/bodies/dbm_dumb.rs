@@ -748,15 +748,17 @@ pyrust_module! {
                 LookupKey::Unhashable(ty) => {
                     return Err(PyError::named("TypeError", format!("unhashable type: '{ty}'")));
                 }
-                LookupKey::Missing => None,
+                LookupKey::Missing => {
+                    with_state(self_val.0, |st| st.verify_open())?;
+                    None
+                }
             };
             if let Some(val) = existing {
                 return Ok(val);
             }
             let setitem = _interp.get_attr(self_val.0, "__setitem__")?;
-            call_pos(_interp, setitem, &[key.0.clone(), def.clone()])?;
-            let getitem = _interp.get_attr(self_val.0, "__getitem__")?;
-            call_pos(_interp, getitem, &[key.0]).or(Ok(def))
+            call_pos(_interp, setitem, &[key.0, def.clone()])?;
+            Ok(def)
         }
 
         fn sync(#[state_mut] st: &mut DumbDbState) -> Result<Value> {

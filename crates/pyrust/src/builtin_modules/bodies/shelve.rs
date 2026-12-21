@@ -8,6 +8,8 @@
 //
 // Reference: <https://docs.python.org/3/library/shelve.html>
 
+use std::any::Any;
+use std::cell::RefCell;
 use std::rc::Rc;
 
 use pyrust_derive::pyrust_module;
@@ -17,7 +19,7 @@ use crate::error::{PyError, Result};
 use crate::interpreter::builtin_args::{
     OptValueRef, OptionalArg, PyBool, PyStr, PyValue, PyValueRef,
 };
-use crate::interpreter::{ExpandedCallArg, Interpreter, NativeIterFrame};
+use crate::interpreter::{ExpandedCallArg, Interpreter, ProviderIterator, make_iterator};
 use crate::value::{PyDict, Value, ValueKind};
 
 fn call_pos(interp: &mut Interpreter, callee: Value, args: &[Value]) -> Result<Value> {
@@ -86,6 +88,65 @@ fn decode_bsddb_pair(interp: &mut Interpreter, self_val: &Value, pair: Value) ->
     let dec_k = decode_key(interp, self_val, &elems[0])?;
     let val = pickle_loads(interp, elems[1].clone())?;
     Ok(Value::tuple(vec![dec_k, val]))
+}
+
+struct ShelfKeyIterState {
+    shelf: Value,
+    keys_iter: Option<Value>,
+    exhausted: bool,
+}
+
+fn advance_shelf_keys(
+    interp: &mut Interpreter,
+    state_rc: &Rc<RefCell<Box<dyn Any>>>,
+) -> Result<Option<Value>> {
+    let (shelf, mut keys_iter) = {
+        let mut state = state_rc.borrow_mut();
+        let st = state
+            .downcast_mut::<ShelfKeyIterState>()
+            .ok_or_else(|| PyError::runtime("internal: shelve iterator state".into()))?;
+        if st.exhausted {
+            return Ok(None);
+        }
+        (st.shelf.clone(), st.keys_iter.take())
+    };
+
+    let step = (|| -> Result<Option<(Value, Value)>> {
+        let iter_val = match keys_iter.take() {
+            Some(it) => it,
+            None => {
+                let dict = interp.get_attr(&shelf, "dict")?;
+                let keys_val = call_method(interp, &dict, "keys", &[])?;
+                make_iterator(interp, &keys_val)?
+            }
+        };
+        match interp.try_call_next(&iter_val)? {
+            Some(raw_key) => {
+                let decoded = decode_key(interp, &shelf, &raw_key)?;
+                Ok(Some((iter_val, decoded)))
+            }
+            None => Ok(None),
+        }
+    })();
+
+    let mut state = state_rc.borrow_mut();
+    let Some(st) = state.downcast_mut::<ShelfKeyIterState>() else {
+        return Ok(None);
+    };
+    match step {
+        Ok(Some((iter_val, decoded))) => {
+            st.keys_iter = Some(iter_val);
+            Ok(Some(decoded))
+        }
+        Ok(None) => {
+            st.exhausted = true;
+            Ok(None)
+        }
+        Err(err) => {
+            st.exhausted = true;
+            Err(err)
+        }
+    }
 }
 
 /// Wire `_ClosedDict` and `Shelf` to inherit from `collections.abc.MutableMapping`.
@@ -223,15 +284,17 @@ pyrust_module! {
         }
 
         fn __iter__(#[positional_only] self_val: PyValueRef<'_>) -> Result<Value> {
-            let dict = _interp.get_attr(self_val.0, "dict")?;
-            let keys_val = call_method(_interp, &dict, "keys", &[])?;
-            let raw_keys = _interp.collect_iterable(&keys_val)?;
-            let mut decoded = Vec::with_capacity(raw_keys.len());
-            for k in &raw_keys {
-                decoded.push(decode_key(_interp, self_val.0, k)?);
-            }
-            Ok(Value::generator(Box::new(NativeIterFrame::generator(
-                decoded,
+            let _ = _interp;
+            Ok(Value::generator(Box::new(ProviderIterator::new(
+                Box::new(ShelfKeyIterState {
+                    shelf: self_val.0.clone(),
+                    keys_iter: None,
+                    exhausted: false,
+                }),
+                advance_shelf_keys,
+                "generator",
+                "generator",
+                None,
             ))))
         }
 
