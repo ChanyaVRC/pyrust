@@ -1018,7 +1018,22 @@ impl Interpreter {
     fn vm_unwind_error(&mut self, err: PyError, st: &mut UnwindState) -> UnwindOutcome {
         let line = unsafe { &**st.code_ptr }.line_at((*st.pc).wrapping_sub(1));
         let innermost_col = pyrust_core::get_current_vm_col_span();
-        self.vm_unwind_error_at(err, st, line, innermost_col)
+        self.vm_unwind_error_at_impl(err, st, line, innermost_col, false)
+    }
+
+    /// Unwind after a trampolined or gen-driven frame's `Return` / `Yield` exit
+    /// hook itself raised an error: skips firing `Unwind` on that innermost
+    /// frame while still firing hooks for any outer frames it propagates into.
+    #[cold]
+    #[inline(never)]
+    fn vm_unwind_error_skip_first_hook(
+        &mut self,
+        err: PyError,
+        st: &mut UnwindState,
+    ) -> UnwindOutcome {
+        let line = unsafe { &**st.code_ptr }.line_at((*st.pc).wrapping_sub(1));
+        let innermost_col = pyrust_core::get_current_vm_col_span();
+        self.vm_unwind_error_at_impl(err, st, line, innermost_col, true)
     }
 
     /// Unwind trampolined and driven-generator frames starting from an already
@@ -1027,10 +1042,23 @@ impl Interpreter {
     #[inline(never)]
     fn vm_unwind_error_at(
         &mut self,
+        err: PyError,
+        st: &mut UnwindState,
+        line: u32,
+        innermost_col: Option<(u32, u32, u32, u32)>,
+    ) -> UnwindOutcome {
+        self.vm_unwind_error_at_impl(err, st, line, innermost_col, false)
+    }
+
+    #[cold]
+    #[inline(never)]
+    fn vm_unwind_error_at_impl(
+        &mut self,
         mut err: PyError,
         st: &mut UnwindState,
         mut line: u32,
         mut innermost_col: Option<(u32, u32, u32, u32)>,
+        mut skip_first_unwind_hook: bool,
     ) -> UnwindOutcome {
         loop {
             let floor = if self.gen_drive_stack.len() > st.gen_base {
@@ -1039,6 +1067,19 @@ impl Interpreter {
                 st.tramp_base
             };
             while self.tramp_stack.len() > floor {
+                if skip_first_unwind_hook {
+                    skip_first_unwind_hook = false;
+                } else if self.vm_hooks_flags & VM_HOOK_FRAME_EVENTS != 0 {
+                    // SAFETY: `*st.code_ptr` borrows the unwinding callee's
+                    // live immutable `FnCode` while its view is still on top
+                    // of `self.vm_frame_views`.
+                    let callee_code = unsafe { &**st.code_ptr };
+                    if let Err(hook_err) =
+                        self.vm_hook_function_return(callee_code, FrameExitKind::Unwind(&err))
+                    {
+                        err = hook_err;
+                    }
+                }
                 // A `for` loop's trampolined `__next__` raised `StopIteration`
                 // (#3682): the loop is over, nothing propagates.
                 if self
@@ -1185,7 +1226,8 @@ impl Interpreter {
                     // module's source file, not the running script's path.
                     // SAFETY: `callee_code_ptr` is owned by `func.precompiled_code`,
                     // kept alive by `view` until `drop(view)` below.
-                    let file = unsafe { &*callee_code_ptr }.filename.clone();
+                    let callee_code = unsafe { &*callee_code_ptr };
+                    let file = callee_code.filename.clone();
                     let globals = if env_is_root {
                         pyrust_core::FrameGlobals::from_root(Rc::clone(&func.env))
                     } else {
@@ -1194,6 +1236,7 @@ impl Interpreter {
                     pyrust_core::record_traceback_frame(pyrust_core::FrameInfo {
                         filename: file,
                         lineno: tb_lineno,
+                        first_lineno: callee_code.first_lineno,
                         source_line: None,
                         funcname: self.traceback_funcname(&func.name),
                         globals: Some(globals),
@@ -1206,11 +1249,11 @@ impl Interpreter {
                 drop(view);
                 // A call made from inside a `try:` (#3571): the restored
                 // caller's handler catches the error at its call instruction.
-                // When `!callee_is_inlined_comp`, resolve the exception-table
-                // handler once and pass `LazyPc` + `recorded_frame` so a
-                // catching caller skips eager `line_at`, `col_at`, redundant
-                // table lookups, and the empty-frames traceback probe (#4150,
-                // #4217).
+                // When `!callee_is_inlined_comp` and no trace/monitoring hook
+                // is armed, resolve the exception-table handler once and pass
+                // `LazyPc` + `recorded_frame` so a catching caller skips eager
+                // `line_at`, `col_at`, redundant table lookups, and the
+                // empty-frames traceback probe (#4150, #4217).
                 // SAFETY: `code_ptr` was just restored to the caller's live
                 // `FnCode`.
                 let caller_code: &crate::bytecode::FnCode = unsafe { &**st.code_ptr };
@@ -1224,7 +1267,11 @@ impl Interpreter {
                 } else {
                     None
                 };
-                if !callee_is_inlined_comp && let Some(h) = caller_table_handler {
+                let trace_or_monitor = self.vm_hooks_flags & (VM_HOOK_TRACE | VM_HOOK_MONITOR) != 0;
+                if !callee_is_inlined_comp
+                    && !trace_or_monitor
+                    && let Some(h) = caller_table_handler
+                {
                     match self.handle_vm_error_known_table_handler(
                         err,
                         h,
@@ -1255,6 +1302,25 @@ impl Interpreter {
                     } else {
                         innermost_col = caller_call_col;
                         line = caller_call_line;
+                        if trace_or_monitor {
+                            pyrust_core::set_current_vm_col_span(innermost_col);
+                            if self.vm_hooks_flags & VM_HOOK_TRACE != 0 {
+                                self.cold.raise_context_attached = None;
+                                if let Err(trace_err) =
+                                    self.vm_hook_exception(&err, caller_call_line)
+                                {
+                                    err = trace_err;
+                                }
+                            }
+                            if self.vm_hooks_flags & VM_HOOK_MONITOR != 0 {
+                                err = self.vm_monitor_raise(
+                                    caller_code,
+                                    call_pc,
+                                    err,
+                                    caller_table_handler,
+                                );
+                            }
+                        }
                     }
                     if let Some(h) = caller_table_handler {
                         pyrust_core::set_current_vm_col_span(innermost_col);
@@ -1278,6 +1344,19 @@ impl Interpreter {
             if self.gen_drive_stack.len() <= st.gen_base {
                 break;
             }
+            if skip_first_unwind_hook {
+                skip_first_unwind_hook = false;
+            } else if self.vm_hooks_flags & VM_HOOK_FRAME_EVENTS != 0 {
+                // SAFETY: `*st.code_ptr` borrows the unwinding driven
+                // generator's live immutable `FnCode` while its view is still
+                // on top of `self.vm_frame_views`.
+                let gen_code = unsafe { &**st.code_ptr };
+                if let Err(hook_err) =
+                    self.vm_hook_function_return(gen_code, FrameExitKind::Unwind(&err))
+                {
+                    err = hook_err;
+                }
+            }
             let mut gd = self.gen_drive_stack.pop().unwrap();
             // The error escaped the generator body: finalize it.
             gd.gframe.done = true;
@@ -1291,6 +1370,7 @@ impl Interpreter {
                 pyrust_core::record_traceback_frame(pyrust_core::FrameInfo {
                     filename: file,
                     lineno: tb_lineno,
+                    first_lineno: gd.gframe.code.first_lineno,
                     source_line: None,
                     funcname: gd.gframe.fn_name.clone(),
                     globals: Some(pyrust_core::FrameGlobals::for_environment(
@@ -1351,6 +1431,16 @@ impl Interpreter {
             // matching CPython, which leaves the `for` frame caret-free.
             innermost_col = ccode.col_at(foriter_pc);
             pyrust_core::set_current_vm_col_span(innermost_col);
+            if self.vm_hooks_flags & VM_HOOK_TRACE != 0 {
+                self.cold.raise_context_attached = None;
+                if let Err(trace_err) = self.vm_hook_exception(&err, line) {
+                    err = trace_err;
+                }
+            }
+            if self.vm_hooks_flags & VM_HOOK_MONITOR != 0 {
+                let handler = Self::vm_local_handler(ccode, st.exc_handlers, foriter_pc);
+                err = self.vm_monitor_raise(ccode, foriter_pc, err, handler);
+            }
             match self.handle_vm_error(
                 err,
                 st.exc_handlers,

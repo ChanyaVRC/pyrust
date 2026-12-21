@@ -153,6 +153,7 @@ it_items = CustomIter(2)
         let outer_sentinel = FrameInfo {
             filename: std::sync::Arc::from("<outer>"),
             lineno: Some(42),
+            first_lineno: 1,
             source_line: None,
             funcname: std::sync::Arc::from("outer_unwinding_frame"),
             globals: None,

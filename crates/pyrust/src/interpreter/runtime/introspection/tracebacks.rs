@@ -80,7 +80,7 @@ impl Interpreter {
                     0,
                     Vec::new(),
                     fi.filename.to_string(),
-                    0,
+                    i64::from(fi.first_lineno),
                 );
                 // Each captured frame owns the root namespace in which that frame
                 // executed.  In particular, an imported callee must not inherit the
@@ -1259,6 +1259,7 @@ impl Interpreter {
             frames.push(pyrust_core::FrameInfo {
                 filename: fi.filename.clone(),
                 lineno: fi.lineno,
+                first_lineno: fi.first_lineno,
                 source_line,
                 funcname: fi.funcname.clone(),
                 // This list is for stderr formatting only; Python-visible frame
@@ -1282,6 +1283,7 @@ impl Interpreter {
             frames.push(pyrust_core::FrameInfo {
                 filename: std::sync::Arc::from(node_filename),
                 lineno,
+                first_lineno: 0,
                 source_line,
                 funcname: std::sync::Arc::from(&funcname[..]),
                 globals: None,

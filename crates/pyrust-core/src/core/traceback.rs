@@ -62,6 +62,9 @@ pub struct FrameInfo {
     /// 1-based source line that raised the error, or `None` when no line
     /// table is available.
     pub lineno: Option<u32>,
+    /// 1-based first source line of the frame's code object (`co_firstlineno`),
+    /// or `0` when unavailable (display-only frames).
+    pub first_lineno: u32,
     /// Verbatim text of the source line pointed to by `lineno`, or `None`.
     /// Leading whitespace is preserved; trailing whitespace is stripped.
     /// Stored as `Arc<str>` so that cloning is a cheap reference-count bump.
@@ -684,6 +687,7 @@ mod tests {
         FrameInfo {
             filename: Arc::from("probe.py"),
             lineno: Some(1),
+            first_lineno: 1,
             source_line: None,
             funcname: Arc::from(name),
             globals: None,

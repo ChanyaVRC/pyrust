@@ -92,6 +92,26 @@ impl Interpreter {
                     if self.vm_frame_caches.is_some() {
                         self.publish_returning_frame_position(code, pc);
                     }
+                    if self.vm_hooks_flags & VM_HOOK_FRAME_EVENTS != 0
+                        && (self.tramp_stack.len() > tramp_base
+                            || self.gen_drive_stack.len() > gen_base)
+                        && let Err(__hook_err) =
+                            self.vm_hook_function_return(code, FrameExitKind::Return(&__v))
+                    {
+                        let mut __st = unwind_state!();
+                        match self.vm_unwind_error_skip_first_hook(__hook_err, &mut __st) {
+                            UnwindOutcome::Resume(__h) => {
+                                self.vm_resume_frame_base_env(&frame_base_env);
+                                pc = __h;
+                                continue 'vm;
+                            }
+                            UnwindOutcome::Continue(__h) => {
+                                pc = __h;
+                                continue 'vm;
+                            }
+                            UnwindOutcome::Escape(__err) => return Err(__err),
+                        }
+                    }
                     let mut __st = unwind_state!();
                     match self.vm_tramp_return(__v, &mut __st) {
                         None => continue 'vm,
@@ -167,6 +187,7 @@ impl Interpreter {
             }
             macro_rules! vm_yield {
                 ($yielded:expr, $resume_pc:expr, $yield_dst:expr) => {{
+                    let __yielded = $yielded;
                     let __resume_pc = $resume_pc;
                     // Resolved to a line only if a `throw()` needs it (#3638).
                     let __yield_pc = pc.wrapping_sub(1) as u32;
@@ -176,9 +197,27 @@ impl Interpreter {
                             .last()
                             .is_some_and(|__g| __g.tramp_floor as usize == self.tramp_stack.len())
                     {
+                        if self.vm_hooks_flags & VM_HOOK_FRAME_EVENTS != 0
+                            && let Err(__hook_err) =
+                                self.vm_hook_function_return(code, FrameExitKind::Yield(&__yielded))
+                        {
+                            let mut __st = unwind_state!();
+                            match self.vm_unwind_error_skip_first_hook(__hook_err, &mut __st) {
+                                UnwindOutcome::Resume(__h) => {
+                                    self.vm_resume_frame_base_env(&frame_base_env);
+                                    pc = __h;
+                                    continue 'vm;
+                                }
+                                UnwindOutcome::Continue(__h) => {
+                                    pc = __h;
+                                    continue 'vm;
+                                }
+                                UnwindOutcome::Escape(__err) => return Err(__err),
+                            }
+                        }
                         let mut __st = unwind_state!();
                         self.vm_gen_drive_yield(
-                            $yielded,
+                            __yielded,
                             __resume_pc,
                             $yield_dst,
                             __yield_pc,
@@ -187,7 +226,7 @@ impl Interpreter {
                         continue 'vm;
                     }
                     return Ok(self.vm_native_yield(
-                        $yielded,
+                        __yielded,
                         __resume_pc,
                         $yield_dst,
                         __yield_pc,
@@ -453,8 +492,12 @@ impl Interpreter {
                                 &mut regs, code, pc, *dst, *obj, *name_idx, num_locals,
                             ));
                         } else {
-                            regs[*dst as usize] =
-                                vm_try!(self.call_property_getter_slow(fget, recv));
+                            regs[*dst as usize] = vm_try!(self.call_property_getter_slow(
+                                fget,
+                                recv,
+                                regs.non_null_ptr().as_ptr(),
+                                code.line_at(pc - 1),
+                            ));
                         }
                     }
                 }

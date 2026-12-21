@@ -1416,6 +1416,11 @@ impl Interpreter {
             pyrust_core::record_traceback_frame(pyrust_core::FrameInfo {
                 filename: code.filename.clone(),
                 lineno,
+                first_lineno: if code.first_lineno != 0 {
+                    code.first_lineno
+                } else {
+                    1
+                },
                 source_line,
                 funcname: std::sync::Arc::from("<module>"),
                 globals: Some(pyrust_core::FrameGlobals::for_environment(&self.env)),
@@ -1487,6 +1492,7 @@ impl Interpreter {
                     let mut frames = vec![pyrust_core::FrameInfo {
                         filename: owned_filename.clone(),
                         lineno: module_lineno,
+                        first_lineno: 1,
                         source_line: module_source_line,
                         funcname: std::sync::Arc::from("<module>"),
                         // This frame is consumed only by the stderr formatter;
