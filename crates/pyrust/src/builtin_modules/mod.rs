@@ -556,6 +556,10 @@ macro_rules! pyrust_builtin_modules {
                     return concurrent_futures::post_load_init(interp, module);
                 }
                 "venv" => return venv::post_load_init(interp, module),
+                "ensurepip.__main__" => return ensurepip_main::post_load_init(interp, module),
+                "ensurepip._uninstall" => {
+                    return ensurepip_uninstall::post_load_init(interp, module);
+                }
                 "webbrowser" => return webbrowser::post_load_init(interp, module),
                 "crypt" => return crypt::post_load_init(interp, module),
                 #[cfg(unix)]
