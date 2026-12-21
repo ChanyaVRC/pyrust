@@ -291,10 +291,7 @@ fn min_max_impl(
             ));
         };
         while let Some(candidate_value) = iterator.next(interp)? {
-            let ordering = min_max_compare(interp, &candidate_value, &best_value, is_max)?;
-            if (is_max && ordering == std::cmp::Ordering::Greater)
-                || (!is_max && ordering == std::cmp::Ordering::Less)
-            {
+            if min_max_take(interp, &candidate_value, &best_value, is_max)? {
                 best_value = candidate_value;
             }
         }
