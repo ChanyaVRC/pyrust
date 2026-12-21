@@ -1659,11 +1659,10 @@ pyrust_module! {
                     let ex = _interp.get_attr(&parser.0, "exit")?;
                     call_pos(_interp, ex, &[])?;
                 }
-                other => {
-                    return Err(PyError::named(
-                        "ValueError",
-                        format!("unknown action {other:?}"),
-                    ));
+                _ => {
+                    let self_action = _interp.get_attr(self_val.0, "action")?;
+                    let r = render_value_repr(_interp, &self_action)?;
+                    return Err(PyError::named("ValueError", format!("unknown action {r}")));
                 }
             }
             Ok(Value::int(1))
@@ -1762,10 +1761,13 @@ pyrust_module! {
                     let f = _interp.get_attr(self_val.0, "_update_loose")?;
                     call_pos(_interp, f, &[dict.0])
                 }
-                other => Err(PyError::named(
-                    "ValueError",
-                    format!("invalid update mode: {other:?}"),
-                )),
+                other => {
+                    let r = render_value_repr(_interp, &Value::string(other))?;
+                    Err(PyError::named(
+                        "ValueError",
+                        format!("invalid update mode: {r}"),
+                    ))
+                }
             }
         }
 
