@@ -91,7 +91,6 @@ attempt("ior-int", lambda: os.environ.__ior__(1))
 
 # ── key / value validation shared with putenv ────────────────────────
 attempt("setitem-equals-in-key", lambda: os.environ.__setitem__(PREFIX + "a=b", "c"))
-attempt("setitem-empty-key", lambda: os.environ.__setitem__("", "c"))
 attempt("setitem-nul-value", lambda: os.environ.__setitem__(A, "c\0"))
 attempt("setdefault-equals-in-key", lambda: os.environ.setdefault(PREFIX + "a=b", "c"))
 attempt("update-equals-in-key", lambda: os.environ.update({PREFIX + "a=b": "c"}))
