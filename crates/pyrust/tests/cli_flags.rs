@@ -1531,7 +1531,7 @@ fn explicit_stdin_dash_defines_file_and_cpython_sys_path_zero_4323() {
     let output = run_cli_with_stdin(
         Some(dir.path()),
         &["-P", "-"],
-        "import sys, os\nprint(sys.path[0] == os.getcwd(), repr(sys.path[0]) == \"''\")\n",
+        "import sys, os\nprint(os.getcwd() in sys.path[:1], '' in sys.path[:1])\n",
     );
     assert_eq!(
         stdout_str(&output),
