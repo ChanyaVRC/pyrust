@@ -587,10 +587,7 @@ pub(super) fn environ_pop(
     if !(2..=3).contains(&args.len()) {
         return Err(PyError::named(
             "TypeError",
-            format!(
-                "pop() takes 1 or 2 arguments ({} given)",
-                args.len() - 1
-            ),
+            format!("pop() takes 1 or 2 arguments ({} given)", args.len() - 1),
         ));
     }
     let present = environ_contains(&args[..2], fn_name)?;
@@ -620,9 +617,18 @@ pub(super) fn environ_popitem(
         return Err(PyError::named("KeyError", String::new()));
     };
     let key = Value::string(environ_key_string(&key));
-    let target = [args[0].clone(), ExpandedCallArg { name: None, value: key.clone() }];
+    let target = [
+        args[0].clone(),
+        ExpandedCallArg {
+            name: None,
+            value: key.clone(),
+        },
+    ];
     environ_delitem(interp, &target, fn_name)?;
-    Ok(Value::tuple(vec![key, Value::string(value.to_string_lossy())]))
+    Ok(Value::tuple(vec![
+        key,
+        Value::string(value.to_string_lossy()),
+    ]))
 }
 
 /// `os.environ.clear()`: unset every variable that `unsetenv` accepts.
@@ -634,10 +640,21 @@ pub(super) fn environ_clear(
     require_no_user_args(args, fn_name, "clear")?;
     let keys: Vec<String> = {
         let _guard = ENV_LOCK.lock().unwrap_or_else(|error| error.into_inner());
-        std::env::vars_os().map(|(key, _)| environ_key_string(&key)).collect()
+        std::env::vars_os()
+            .map(|(key, _)| environ_key_string(&key))
+            .collect()
     };
-    for key in keys.into_iter().filter(|key| validate_env_name(key).is_ok()) {
-        let target = [args[0].clone(), ExpandedCallArg { name: None, value: Value::string(key) }];
+    for key in keys
+        .into_iter()
+        .filter(|key| validate_env_name(key).is_ok())
+    {
+        let target = [
+            args[0].clone(),
+            ExpandedCallArg {
+                name: None,
+                value: Value::string(key),
+            },
+        ];
         // Another thread may have removed the name since the snapshot.
         let _ = environ_delitem(interp, &target, fn_name);
     }
@@ -662,8 +679,14 @@ pub(super) fn environ_update(
         };
         let target = [
             args[0].clone(),
-            ExpandedCallArg { name: None, value: pair[0].clone() },
-            ExpandedCallArg { name: None, value: pair[1].clone() },
+            ExpandedCallArg {
+                name: None,
+                value: pair[0].clone(),
+            },
+            ExpandedCallArg {
+                name: None,
+                value: pair[1].clone(),
+            },
         ];
         environ_setitem(interp, &target, fn_name)?;
     }
