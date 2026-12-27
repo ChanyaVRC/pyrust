@@ -12,7 +12,7 @@ use crate::error::{PyError, Result};
 use crate::interpreter::{
     ExpandedCallArg, Interpreter, reject_keyword_args_expanded, value_type_name_str,
 };
-use crate::value::{PyKey, PyModule, PySet, Value, ValueKind};
+use crate::value::{PyClass, PyKey, PyModule, PySet, Value, ValueKind};
 
 pub(super) fn fspath(
     interpreter: &mut Interpreter,
@@ -137,6 +137,26 @@ pub(super) fn prepare_os_module(interp: &mut Interpreter, module: &Value) {
             }
             link_class_bases(pl_rc, vec![Rc::clone(base_rc)]);
         }
+    }
+
+    // 2. `os._Environ` is a virtual `collections.abc.MutableMapping`. The
+    // registration is lazy: `import os` must not load `collections.abc`.
+    let environ = environ_class(&mod_rc.borrow());
+    if let Some(class) = environ {
+        mod_rc
+            .borrow_mut()
+            .insert_attr("_Environ".to_string(), Value::py_class(class.clone()));
+        let _ = crate::builtin_modules::collections_abc::register_virtual_mutable_mapping_if_loaded(
+            interp, &class,
+        );
+    }
+}
+
+/// The class of `os.environ`, which is also `os._Environ`.
+pub(crate) fn environ_class(module: &PyModule) -> Option<Rc<RefCell<PyClass>>> {
+    match module.attrs.get("environ").map(Value::kind) {
+        Some(ValueKind::PyInstance(instance)) => Some(Rc::clone(&instance.borrow().class)),
+        _ => None,
     }
 }
 

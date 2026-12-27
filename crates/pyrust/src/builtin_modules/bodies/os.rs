@@ -42,6 +42,7 @@ mod filesystem;
 pub(crate) use filesystem::{chmod_path, hard_link_path, symlink_path};
 #[path = "os/path_protocol.rs"]
 mod path_protocol;
+pub(crate) use path_protocol::environ_class;
 #[path = "os/process.rs"]
 mod process;
 #[path = "os/result_types.rs"]
@@ -86,6 +87,19 @@ const ENVIRON_METHODS: &[(&str, &str)] = &[
     ("keys", "os._Environ.keys"),
     ("values", "os._Environ.values"),
     ("items", "os._Environ.items"),
+    ("copy", "os._Environ.copy"),
+    ("setdefault", "os._Environ.setdefault"),
+    ("__or__", "os._Environ.__or__"),
+    ("__ror__", "os._Environ.__ror__"),
+    ("__ior__", "os._Environ.__ior__"),
+    ("encodekey", "os._Environ.encodekey"),
+    ("decodekey", "os._Environ.decodekey"),
+    ("encodevalue", "os._Environ.encodevalue"),
+    ("decodevalue", "os._Environ.decodevalue"),
+    ("pop", "os._Environ.pop"),
+    ("popitem", "os._Environ.popitem"),
+    ("clear", "os._Environ.clear"),
+    ("update", "os._Environ.update"),
 ];
 
 pub(super) const TERMINAL_SIZE_NEW_REGISTRY: &str = "os.terminal_size.__new__";
@@ -435,6 +449,32 @@ pyrust_module! {
     fn environ_values(args) -> Result<Value> { environment::environ_values(args, FN_NAME) }
     #[py_name = "_Environ.items"]
     fn environ_items(args) -> Result<Value> { environment::environ_items(args, FN_NAME) }
+    #[py_name = "_Environ.copy"]
+    fn environ_copy(args) -> Result<Value> { environment::environ_copy(args, FN_NAME) }
+    #[py_name = "_Environ.setdefault"]
+    fn environ_setdefault(args) -> Result<Value> { environment::environ_setdefault(_interp, args, FN_NAME) }
+    #[py_name = "_Environ.__or__"]
+    fn environ_or(args) -> Result<Value> { environment::environ_or(_interp, args, FN_NAME, false) }
+    #[py_name = "_Environ.__ror__"]
+    fn environ_ror(args) -> Result<Value> { environment::environ_or(_interp, args, FN_NAME, true) }
+    #[py_name = "_Environ.__ior__"]
+    fn environ_ior(args) -> Result<Value> { environment::environ_ior(_interp, args, FN_NAME) }
+    #[py_name = "_Environ.encodekey"]
+    fn environ_encodekey(args) -> Result<Value> { environment::environ_codec(args, FN_NAME, true, true) }
+    #[py_name = "_Environ.decodekey"]
+    fn environ_decodekey(args) -> Result<Value> { environment::environ_codec(args, FN_NAME, true, false) }
+    #[py_name = "_Environ.encodevalue"]
+    fn environ_encodevalue(args) -> Result<Value> { environment::environ_codec(args, FN_NAME, false, true) }
+    #[py_name = "_Environ.decodevalue"]
+    fn environ_decodevalue(args) -> Result<Value> { environment::environ_codec(args, FN_NAME, false, false) }
+    #[py_name = "_Environ.pop"]
+    fn environ_pop(args) -> Result<Value> { environment::environ_pop(_interp, args, FN_NAME) }
+    #[py_name = "_Environ.popitem"]
+    fn environ_popitem(args) -> Result<Value> { environment::environ_popitem(_interp, args, FN_NAME) }
+    #[py_name = "_Environ.clear"]
+    fn environ_clear(args) -> Result<Value> { environment::environ_clear(_interp, args, FN_NAME) }
+    #[py_name = "_Environ.update"]
+    fn environ_update(args) -> Result<Value> { environment::environ_update(_interp, args, FN_NAME) }
 
     // ── Native classes (`DirEntry`, `ScandirIterator`, `_wrap_close`, `PathLike`) ──
     #[native_state(DirEntryState)]
@@ -608,11 +648,11 @@ mod boundary_tests {
     fn registration_facade_stays_small_and_complete() {
         let environ_registration = concat!("#[py_", "name = \"_Environ.");
         assert!(
-            OWNER.lines().count() <= 620,
-            "os registration facade grew beyond its 620-line budget ({} lines)",
+            OWNER.lines().count() <= 680,
+            "os registration facade grew beyond its 680-line budget ({} lines)",
             OWNER.lines().count()
         );
-        assert_eq!(OWNER.matches(environ_registration).count(), 11);
-        assert_eq!(ENVIRON_METHODS.len(), 11);
+        assert_eq!(OWNER.matches(environ_registration).count(), 24);
+        assert_eq!(ENVIRON_METHODS.len(), 24);
     }
 }

@@ -40,8 +40,8 @@ mod support;
 use self::abstracts::{Body, Shape, call_abstract};
 
 pub(crate) use self::registration::{
-    populate_private_module, post_load_init, register_virtual_mutable_sequence,
-    register_virtual_mutable_set,
+    populate_private_module, post_load_init, register_virtual_mutable_mapping_if_loaded,
+    register_virtual_mutable_sequence, register_virtual_mutable_set,
 };
 
 /// `cls.__class_getitem__(item)` = `GenericAlias(cls, item)`.
