@@ -237,7 +237,7 @@ impl Parser {
             // Build a Stmt::Assign / AttrAssign / IndexAssign / SliceAssign for
             // each target group.  For chained assignment we evaluate the RHS
             // exactly once and reuse the value for every target.
-            return build_assign_stmts(&target_groups, rhs)
+            return build_assign_stmts(&target_groups, group_start, rhs)
                 .map_err(|e| self.locate_target_error(e, &target_groups, &group_ranges));
         }
 

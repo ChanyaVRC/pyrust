@@ -420,9 +420,10 @@ impl Value {
     /// ```
     ///
     /// Common allocation-backed values retain their existing even address id,
-    /// inline `i44` ints encode directly into `% 4 == 3`, and other typed
-    /// identities receive stable, bounded `% 4 == 1` ids from a collision-safe
-    /// side table; no identity payload is folded or truncated.
+    /// inline `i44` ints encode directly into `% 4 == 3`, monotonic counters
+    /// (lists, tuples, sets, bound methods) directly into `% 8 == 5`, and other
+    /// typed identities receive stable, bounded `% 8 == 1` ids from a
+    /// collision-safe side table; no identity payload is folded or truncated.
     #[inline]
     pub fn object_id(&self) -> Value {
         debug_assert!(

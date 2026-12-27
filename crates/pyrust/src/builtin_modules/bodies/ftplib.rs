@@ -946,7 +946,7 @@ pyrust_module! {
             let lastresp: String = resp.chars().take(3).collect();
             _interp.assign_attr(self_val.0.clone(), "lastresp", Value::string(lastresp))?;
             match resp.as_bytes().first().copied() {
-                Some(b'1' | b'2' | b'3') => Ok(Value::string(resp)),
+                Some(b'1'..=b'3') => Ok(Value::string(resp)),
                 Some(b'4') => Err(raise_ftplib_err(_interp, "error_temp", &resp)),
                 Some(b'5') => Err(raise_ftplib_err(_interp, "error_perm", &resp)),
                 _ => Err(raise_ftplib_err(_interp, "error_proto", &resp)),
