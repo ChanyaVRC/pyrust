@@ -244,10 +244,18 @@ impl Interpreter {
     /// after that script on the command line. The resulting context backs
     /// `__file__` and `sys.argv`.
     ///
-    /// Stores both the directory (for module-relative imports) and the
-    /// filename (for traceback `File "..."` entries).
+    /// Matches CPython 3.12: `sys.argv[0]` keeps `path` as typed, while
+    /// `__file__`, tracebacks and `sys.path[0]` (the script directory) use the
+    /// absolute path, so a later `os.chdir` cannot break imports.
     pub fn with_script_path_and_args(path: &str, args: &[String]) -> Self {
-        let dir = std::path::Path::new(path)
+        let abs_path = crate::abspath_for_cli_error(path);
+        // POSIX CPython derives `sys.path[0]` from `realpath(script)`.
+        let located = if cfg!(windows) {
+            std::path::PathBuf::from(&abs_path)
+        } else {
+            std::fs::canonicalize(&abs_path).unwrap_or_else(|_| abs_path.clone().into())
+        };
+        let dir = located
             .parent()
             .map(|p| p.to_path_buf())
             .unwrap_or_else(|| std::path::PathBuf::from("."));
@@ -256,7 +264,7 @@ impl Interpreter {
         script_argv.extend(args.iter().cloned());
         let mut interp = Self::default();
         interp.cold.script_dir = Some(dir);
-        interp.cold.script_filename = Some(std::sync::Arc::from(path));
+        interp.cold.script_filename = Some(std::sync::Arc::from(abs_path));
         interp.cold.script_define_file_dunder = true;
         interp.cold.script_package = None;
         interp.cold.script_argv = script_argv;
@@ -283,16 +291,22 @@ impl Interpreter {
 
     /// Create an interpreter for `-` (stdin execution) with `[args...]`.
     ///
-    /// Matches CPython 3.12: `sys.argv = ['-', args...]`, `sys.path[0] == ""`,
-    /// code objects and tracebacks use `"<stdin>"`, and `__file__` is omitted.
+    /// Matches CPython 3.12: `sys.argv = ['-', args...]`, code objects and
+    /// tracebacks use `"<stdin>"`, and `__file__ = '<stdin>'`
+    /// (`PyRun_SimpleFile`).  `sys.path[0]` is `""` on POSIX but the absolute
+    /// cwd on Windows, where CPython takes the directory of the absolute `-`.
     pub fn with_stdin_args(args: &[String]) -> Self {
         let mut script_argv = Vec::with_capacity(args.len() + 1);
         script_argv.push("-".to_string());
         script_argv.extend(args.iter().cloned());
         let mut interp = Self::default();
-        interp.cold.script_dir = Some(std::path::PathBuf::from(""));
+        interp.cold.script_dir = Some(if cfg!(windows) {
+            std::env::current_dir().unwrap_or_default()
+        } else {
+            std::path::PathBuf::new()
+        });
         interp.cold.script_filename = Some(std::sync::Arc::from("<stdin>"));
-        interp.cold.script_define_file_dunder = false;
+        interp.cold.script_define_file_dunder = true;
         interp.cold.script_package = None;
         interp.cold.script_argv = script_argv;
         interp
@@ -642,10 +656,11 @@ impl Interpreter {
                 file_path,
                 package_name,
             } => {
-                let src = std::fs::read_to_string(&file_path).map_err(|e| {
+                let raw = std::fs::read(&file_path).map_err(|e| {
                     PyError::runtime(format!("failed to read '{}': {e}", file_path.display()))
                 })?;
                 let resolved_path = file_path.to_string_lossy().into_owned();
+                let src = crate::decode_source_file_bytes(self, &raw, Some(&resolved_path))?;
                 let argv0 = resolved_path.clone();
                 (src, resolved_path, package_name, true, argv0)
             }

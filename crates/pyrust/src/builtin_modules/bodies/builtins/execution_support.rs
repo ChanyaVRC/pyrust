@@ -184,8 +184,13 @@ fn normalize_encoding_name(enc: &str) -> String {
 }
 
 /// Decode raw Python source `bytes` / `bytearray` honoring UTF-8 BOM and PEP 263
-/// `# coding:` declarations.
-fn decode_source_bytes(interp: &mut Interpreter, raw: &[u8]) -> Result<String> {
+/// `# coding:` declarations.  `filename` names the file for the tokenizer-style
+/// "Non-UTF-8 code" error that script / stdin / import loading reports.
+pub(crate) fn decode_source_bytes(
+    interp: &mut Interpreter,
+    raw: &[u8],
+    filename: Option<&str>,
+) -> Result<String> {
     let (has_bom, body) = if let Some(rest) = raw.strip_prefix(&[0xEF, 0xBB, 0xBF]) {
         (true, rest)
     } else {
@@ -210,11 +215,14 @@ fn decode_source_bytes(interp: &mut Interpreter, raw: &[u8]) -> Result<String> {
         "utf-8" | "utf8" | "utf-8-sig" => std::str::from_utf8(body)
             .map(str::to_owned)
             .map_err(|e| {
-                let bad = body.get(e.valid_up_to()).copied().unwrap_or(0);
+                let at = e.valid_up_to();
+                let bad = body.get(at).copied().unwrap_or(0);
+                let line = body[..at].iter().filter(|&&b| b == b'\n').count() + 1;
+                let file = filename.map(|f| format!(" in file {f}")).unwrap_or_default();
                 PyError::named(
                     "SyntaxError",
                     format!(
-                        "Non-UTF-8 code starting with '\\x{bad:02x}' in file on line 1, \
+                        "Non-UTF-8 code starting with '\\x{bad:02x}'{file} on line {line}, \
                          but no encoding declared; see https://peps.python.org/pep-0263/ for details"
                     ),
                 )
@@ -284,10 +292,10 @@ fn extract_source_text(
         return Ok(s.to_owned());
     }
     if let ValueKind::Bytes(b) = val.kind() {
-        return decode_source_bytes(interp, b);
+        return decode_source_bytes(interp, b, None);
     }
     if let Some(bytes) = crate::interpreter::try_extract_buffer_bytes(interp, val)? {
-        return decode_source_bytes(interp, &bytes);
+        return decode_source_bytes(interp, &bytes, None);
     }
     Err(PyError::named(
         "TypeError",

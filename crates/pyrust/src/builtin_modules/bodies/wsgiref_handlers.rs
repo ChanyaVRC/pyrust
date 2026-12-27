@@ -83,8 +83,12 @@ fn value_as_f64(val: &Value) -> Option<f64> {
 
 fn read_environ_dict() -> Value {
     let mut dict = PyDict::default();
-    for (k, v) in std::env::vars() {
-        dict.insert(PyKey::str_from(&k), Value::string(v));
+    // `vars_os`: `std::env::vars()` panics on a non-UTF-8 name or value.
+    for (k, v) in std::env::vars_os() {
+        dict.insert(
+            PyKey::str_from(k.to_string_lossy()),
+            Value::string(v.to_string_lossy()),
+        );
     }
     Value::dict(dict)
 }

@@ -29,6 +29,10 @@ impl TempDir {
     }
 
     fn write(&self, rel: &str, content: &str) -> PathBuf {
+        self.write_bytes(rel, content.as_bytes())
+    }
+
+    fn write_bytes(&self, rel: &str, content: &[u8]) -> PathBuf {
         let full = self.0.join(rel);
         if let Some(parent) = full.parent() {
             std::fs::create_dir_all(parent).expect("create parent directories");
@@ -57,6 +61,10 @@ fn run_cli(cwd: Option<&Path>, args: &[&str]) -> Output {
 }
 
 fn run_cli_with_stdin(cwd: Option<&Path>, args: &[&str], stdin_data: &str) -> Output {
+    run_cli_with_stdin_bytes(cwd, args, stdin_data.as_bytes())
+}
+
+fn run_cli_with_stdin_bytes(cwd: Option<&Path>, args: &[&str], stdin_data: &[u8]) -> Output {
     let mut cmd = Command::new(pyrust_bin());
     if let Some(dir) = cwd {
         cmd.current_dir(dir);
@@ -72,7 +80,7 @@ fn run_cli_with_stdin(cwd: Option<&Path>, args: &[&str], stdin_data: &str) -> Ou
         .stdin
         .as_mut()
         .expect("stdin pipe")
-        .write_all(stdin_data.as_bytes())
+        .write_all(stdin_data)
         .expect("write stdin");
     child.wait_with_output().expect("wait pyrust")
 }
@@ -431,9 +439,13 @@ fn double_dash_executes_dash_prefixed_script_file() {
         "pyrust -- -weird-file.py failed:\n{}",
         stderr_str(&output)
     );
+    // `__file__` is absolute (#4323); `sys.argv[0]` stays as typed.
     assert_eq!(
         stdout_str(&output),
-        "['-weird-file.py', '--after'] -weird-file.py\n"
+        format!(
+            "['-weird-file.py', '--after'] {}\n",
+            dir.path().join("-weird-file.py").display()
+        )
     );
 }
 
@@ -442,16 +454,17 @@ fn dash_reads_and_executes_stdin() {
     let output = run_cli_with_stdin(
         None,
         &["-", "one", "--two"],
-        "import sys\nprint(sys.argv, repr(sys.path[0]), __name__, '__file__' in globals())\n",
+        "import sys\nprint(sys.argv, __name__, __file__)\n",
     );
     assert!(
         output.status.success(),
         "pyrust - failed:\n{}",
         stderr_str(&output)
     );
+    // CPython's `PyRun_SimpleFile` defines `__file__ = '<stdin>'` for `-` too.
     assert_eq!(
         stdout_str(&output),
-        "['-', 'one', '--two'] '' __main__ False\n"
+        "['-', 'one', '--two'] __main__ <stdin>\n"
     );
 }
 
@@ -1363,4 +1376,226 @@ fn dash_m_shlex_cgi_and_pyclbr_cli() {
         "stderr:\n{}",
         stderr_str(&pyclbr_missing)
     );
+}
+
+// ── BOM / PEP 263 source decoding, script paths, args_os, ^C (#4323) ────────
+
+const BAD_UTF8_MESSAGE_TAIL: &str = "on line 2, but no encoding declared; \
+     see https://peps.python.org/pep-0263/ for details";
+
+#[test]
+fn script_decodes_utf8_bom_and_pep263_cookie_4323() {
+    let dir = TempDir::new("src_decode_script");
+    dir.write_bytes("bom.py", b"\xef\xbb\xbfprint(ord('\xc3\xa9'))\n");
+    dir.write_bytes(
+        "latin.py",
+        b"# -*- coding: latin-1 -*-\nprint(ord('\xe9'))\n",
+    );
+    for name in ["bom.py", "latin.py"] {
+        let output = run_cli(Some(dir.path()), &[name]);
+        assert_eq!(
+            output.status.code(),
+            Some(0),
+            "{name}: {}",
+            stderr_str(&output)
+        );
+        assert_eq!(stdout_str(&output), "233\n", "{name}");
+    }
+
+    dir.write_bytes("bad.py", b"x = 1\ny = '\xe9'\n");
+    let output = run_cli(Some(dir.path()), &["bad.py"]);
+    assert_eq!(output.status.code(), Some(1));
+    let stderr = stderr_str(&output);
+    assert!(
+        stderr.starts_with("SyntaxError: Non-UTF-8 code starting with '\\xe9' in file ")
+            && stderr.contains("bad.py ")
+            && stderr.trim_end().ends_with(BAD_UTF8_MESSAGE_TAIL),
+        "stderr:\n{stderr}"
+    );
+}
+
+#[test]
+fn stdin_decodes_utf8_bom_and_pep263_cookie_4323() {
+    let output = run_cli_with_stdin_bytes(None, &["-"], b"\xef\xbb\xbfprint(ord('\xc3\xa9'))\n");
+    assert_eq!(output.status.code(), Some(0), "{}", stderr_str(&output));
+    assert_eq!(stdout_str(&output), "233\n");
+
+    // CPython 3.12 silently runs an empty program for a non-UTF-8 cookie on a
+    // *pipe* (its tokenizer re-reads the already-drained fd); a redirected
+    // file decodes like this, which is what we assert.
+    let output = run_cli_with_stdin_bytes(None, &[], b"# coding: latin-1\nprint(ord('\xe9'))\n");
+    assert_eq!(output.status.code(), Some(0), "{}", stderr_str(&output));
+    assert_eq!(stdout_str(&output), "233\n");
+
+    let output = run_cli_with_stdin_bytes(None, &["-"], b"print('\xe9')\n");
+    assert_eq!(output.status.code(), Some(1));
+    assert_eq!(
+        stderr_str(&output),
+        "SyntaxError: Non-UTF-8 code starting with '\\xe9' in file <stdin> on line 1, \
+         but no encoding declared; see https://peps.python.org/pep-0263/ for details\n"
+    );
+}
+
+#[test]
+fn imported_module_decodes_utf8_bom_and_pep263_cookie_4323() {
+    let dir = TempDir::new("src_decode_import");
+    dir.write_bytes("m_bom.py", b"\xef\xbb\xbfVALUE = ord('\xc3\xa9')\n");
+    dir.write_bytes(
+        "m_latin.py",
+        b"# -*- coding: latin-1 -*-\nVALUE = ord('\xe9')\n",
+    );
+    let output = run_cli(
+        Some(dir.path()),
+        &[
+            "-c",
+            "import m_bom, m_latin; print(m_bom.VALUE, m_latin.VALUE)",
+        ],
+    );
+    assert_eq!(output.status.code(), Some(0), "{}", stderr_str(&output));
+    assert_eq!(stdout_str(&output), "233 233\n");
+
+    dir.write_bytes("pkg_bom/__init__.py", b"\xef\xbb\xbfVALUE = 7\n");
+    dir.write_bytes("run_m.py", b"\xef\xbb\xbfprint('run -m ok')\n");
+    let output = run_cli(
+        Some(dir.path()),
+        &["-c", "import pkg_bom; print(pkg_bom.VALUE)"],
+    );
+    assert_eq!(stdout_str(&output), "7\n", "{}", stderr_str(&output));
+    let output = run_cli(Some(dir.path()), &["-m", "run_m"]);
+    assert_eq!(
+        stdout_str(&output),
+        "run -m ok\n",
+        "{}",
+        stderr_str(&output)
+    );
+}
+
+#[test]
+fn relative_script_gets_absolute_file_path_and_sys_path_4323() {
+    let dir = TempDir::new("rel_script_paths");
+    dir.write(
+        "sub/ctx.py",
+        "import sys, os\n\
+         print(__file__)\n\
+         print(sys.argv[0])\n\
+         print(sys.path[0])\n\
+         os.chdir('..')\n\
+         import sib\n\
+         print(sib.X)\n\
+         raise ValueError('boom')\n",
+    );
+    dir.write("sub/sib.py", "X = 1\n");
+    let output = run_cli(Some(dir.path()), &["sub/ctx.py"]);
+    assert_eq!(output.status.code(), Some(1), "{}", stderr_str(&output));
+    let stdout = stdout_str(&output);
+    let lines: Vec<&str> = stdout.lines().collect();
+    assert_eq!(lines.len(), 4, "stdout:\n{stdout}");
+    let file = Path::new(lines[0]);
+    assert!(file.is_absolute(), "__file__ not absolute: {}", lines[0]);
+    assert!(
+        file.ends_with(Path::new("sub").join("ctx.py")),
+        "{}",
+        lines[0]
+    );
+    assert_eq!(lines[1], "sub/ctx.py", "sys.argv[0] stays as typed");
+    assert_eq!(Path::new(lines[2]), file.parent().unwrap(), "sys.path[0]");
+    assert_eq!(lines[3], "1");
+    let stderr = stderr_str(&output);
+    assert!(
+        stderr.contains(&format!("File \"{}\", line 8, in <module>", lines[0])),
+        "stderr:\n{stderr}"
+    );
+}
+
+#[test]
+fn explicit_stdin_dash_defines_file_and_cpython_sys_path_zero_4323() {
+    let dir = TempDir::new("stdin_dash_paths");
+    let output = run_cli_with_stdin(
+        Some(dir.path()),
+        &["-"],
+        "import sys, os\nprint(__file__)\nprint(sys.path[0] == os.getcwd())\nprint(repr(sys.path[0]))\n",
+    );
+    assert_eq!(output.status.code(), Some(0), "{}", stderr_str(&output));
+    let stdout = stdout_str(&output);
+    let lines: Vec<&str> = stdout.lines().collect();
+    assert_eq!(lines[0], "<stdin>", "stdout:\n{stdout}");
+    // CPython 3.12 on Windows derives path0 from the absolute "-" path (the
+    // cwd); POSIX leaves it empty.
+    if cfg!(windows) {
+        assert_eq!(lines[1], "True", "stdout:\n{stdout}");
+    } else {
+        assert_eq!(lines[2], "''", "stdout:\n{stdout}");
+    }
+
+    // `-P` suppresses the entry.
+    let output = run_cli_with_stdin(
+        Some(dir.path()),
+        &["-P", "-"],
+        "import sys, os\nprint(sys.path[0] == os.getcwd(), repr(sys.path[0]) == \"''\")\n",
+    );
+    assert_eq!(
+        stdout_str(&output),
+        "False False\n",
+        "{}",
+        stderr_str(&output)
+    );
+}
+
+#[test]
+fn uncaught_keyboard_interrupt_exits_with_cpython_status_4323() {
+    let output = run_cli(None, &["-c", "raise KeyboardInterrupt"]);
+    assert!(
+        stderr_str(&output).ends_with("KeyboardInterrupt\n"),
+        "stderr:\n{}",
+        stderr_str(&output)
+    );
+    #[cfg(windows)]
+    assert_eq!(output.status.code(), Some(0xC000013A_u32 as i32));
+    #[cfg(unix)]
+    {
+        use std::os::unix::process::ExitStatusExt;
+        assert_eq!(output.status.signal(), Some(2));
+    }
+
+    // A handled KeyboardInterrupt and an ordinary error keep their statuses.
+    let output = run_cli(
+        None,
+        &[
+            "-c",
+            "try:\n raise KeyboardInterrupt\nexcept KeyboardInterrupt:\n pass",
+        ],
+    );
+    assert_eq!(output.status.code(), Some(0));
+    let output = run_cli(None, &["-c", "raise ValueError"]);
+    assert_eq!(output.status.code(), Some(1));
+}
+
+#[cfg(unix)]
+#[test]
+fn non_utf8_cli_argument_does_not_panic_4323() {
+    use std::os::unix::ffi::OsStringExt;
+    let dir = TempDir::new("non_utf8_arg");
+    let script = dir.write("args.py", "import sys\nprint(len(sys.argv))\n");
+    let output = Command::new(pyrust_bin())
+        .arg(&script)
+        .arg(std::ffi::OsString::from_vec(b"\xff".to_vec()))
+        .output()
+        .expect("run pyrust");
+    assert_eq!(output.status.code(), Some(0), "{}", stderr_str(&output));
+    assert_eq!(stdout_str(&output), "2\n");
+}
+
+#[cfg(windows)]
+#[test]
+fn non_utf16_cli_argument_does_not_panic_4323() {
+    use std::os::windows::ffi::OsStringExt;
+    let dir = TempDir::new("non_utf16_arg");
+    let script = dir.write("args.py", "import sys\nprint(len(sys.argv))\n");
+    let output = Command::new(pyrust_bin())
+        .arg(&script)
+        .arg(std::ffi::OsString::from_wide(&[0xD800]))
+        .output()
+        .expect("run pyrust");
+    assert_eq!(output.status.code(), Some(0), "{}", stderr_str(&output));
+    assert_eq!(stdout_str(&output), "2\n");
 }

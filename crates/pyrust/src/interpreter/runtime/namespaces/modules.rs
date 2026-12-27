@@ -2334,13 +2334,15 @@ impl Interpreter {
 
         if let Some((target, prebuilt_spec)) = filesystem_target {
             let full_path = target.file_path;
-            let src = std::fs::read_to_string(&full_path).map_err(|e| {
+            let raw = std::fs::read(&full_path).map_err(|e| {
                 PyError::runtime(format!("failed to read '{}': {e}", full_path.display()))
             })?;
             // The module's own path: tags its code objects' `co_filename` and
             // the traceback `File "..."` line for frames raised inside it,
             // instead of inheriting the importing script's path (#2438).
             let module_filename = full_path.to_string_lossy().into_owned();
+            // UTF-8 BOM and PEP 263 cookies, as `SourceLoader.get_code` does.
+            let src = crate::decode_source_file_bytes(self, &raw, None)?;
             // Parse with per-statement line numbers and per-token positions so
             // frames raised inside the imported module carry the correct
             // `tb_lineno` and PEP 657 caret anchors (#2438); the import path
