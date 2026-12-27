@@ -1338,3 +1338,32 @@ fn seeded_source_mutations_never_panic() {
         "seeded source mutations took too long: {elapsed:?}"
     );
 }
+
+/// The hidden temporary of `a = b = rhs` must be a pure function of the
+/// source site, so recompiling the same text (`exec`/`compile` in a loop)
+/// re-uses one interned symbol instead of leaking a fresh one per parse (#4318).
+#[test]
+fn chained_assignment_temp_name_is_stable_per_site() {
+    fn chain_temps(src: &str) -> Vec<pyrust_core::Symbol> {
+        parse_program_src(src)
+            .unwrap()
+            .iter()
+            .filter_map(|stmt| match stmt {
+                Stmt::Assign(AssignTarget::Name(tmp), _) if tmp.as_str().starts_with("<chain") => {
+                    Some(*tmp)
+                }
+                _ => None,
+            })
+            .collect()
+    }
+
+    let first = chain_temps("a = b = 0\n");
+    assert_eq!(first.len(), 1);
+    for _ in 0..16 {
+        assert_eq!(chain_temps("a = b = 0\n"), first);
+    }
+    // Distinct sites in one scope keep distinct temporaries.
+    let two = chain_temps("a = b = 0\nc = d = 1\n");
+    assert_eq!(two.len(), 2);
+    assert_ne!(two[0], two[1]);
+}

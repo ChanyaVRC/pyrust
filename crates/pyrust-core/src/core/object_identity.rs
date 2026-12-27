@@ -46,6 +46,8 @@ pub(crate) enum ObjectIdentity {
     Allocation(u64),
     /// Monotonic identity captured by a representation without a suitable
     /// allocation address (list/tuple/set backing, bound methods, and super).
+    /// Encoded arithmetically into `% 8 == 5` without touching
+    /// `BOUNDED_OBJECT_IDS`, so `id()` of short-lived containers never leaks.
     Counter(u64),
     /// Signed 44-bit inline integer (`-(1 << 43)..(1 << 43)`), encoded directly
     /// into the `% 4 == 3` residue class without touching `BOUNDED_OBJECT_IDS`.
@@ -63,12 +65,17 @@ pub(crate) enum ObjectIdentity {
 
 /// Largest positive integer that [`Value::int`](crate::Value::int) stores in
 /// the NaN-box itself.  Aligned allocation addresses are even (`id % 2 == 0`),
-/// side-table synthetic ids satisfy `id % 4 == 1`, and direct inline `i44`
-/// integer ids satisfy `id % 4 == 3`, so all three domains are mutually
-/// disjoint and strictly within `<= MAX_INLINE_OBJECT_ID`.
+/// side-table synthetic ids satisfy `id % 8 == 1`, direct counter ids satisfy
+/// `id % 8 == 5`, and direct inline `i44`
+/// integer ids satisfy `id % 4 == 3`, so all four domains are mutually
+/// disjoint and strictly within `<= MAX_INLINE_OBJECT_ID`.  The `% 4 == 1`
+/// class is split in two: side-table ids are `% 8 == 1`, direct counter ids
+/// are `% 8 == 5`.
 const MAX_INLINE_OBJECT_ID: u64 = (1 << 47) - 1;
 const FIRST_SYNTHETIC_OBJECT_ID: u64 = 1;
-const SYNTHETIC_OBJECT_ID_STEP: u64 = 4;
+const SYNTHETIC_OBJECT_ID_STEP: u64 = 8;
+const COUNTER_ID_RESIDUE: u64 = 5;
+const MAX_DIRECT_COUNTER: u64 = (MAX_INLINE_OBJECT_ID - COUNTER_ID_RESIDUE) / 8;
 
 /// Inclusive lower bound (`-2^43`) for direct `% 4 == 3` inline-`int` `id()`.
 pub(crate) const DIRECT_INT_MIN: i64 = -(1i64 << 43);
@@ -178,8 +185,10 @@ impl ObjectIdentity {
     ///   it fits in `<= MAX_INLINE_OBJECT_ID` (`id % 2 == 0`).
     /// - Inline `i44` integers encode directly into `id % 4 == 3` with zero TLS
     ///   or `HashMap` traffic.
-    /// - All other identities use the append-only side table (`id % 4 == 1`).
-    ///   The three residue classes are mutually disjoint by construction.
+    /// - Monotonic counters encode directly into `id % 8 == 5` (no table entry)
+    ///   until `MAX_DIRECT_COUNTER`; beyond that they fall back to the table.
+    /// - All other identities use the append-only side table (`id % 8 == 1`).
+    ///   The residue classes are mutually disjoint by construction.
     pub(crate) fn encode(self) -> u64 {
         match self {
             Self::Allocation(address) => {
@@ -193,6 +202,7 @@ impl ObjectIdentity {
                 synthetic_object_id(self)
             }
             Self::DirectInt(n) => encode_direct_inline_int_unchecked(n),
+            Self::Counter(n) if n <= MAX_DIRECT_COUNTER => n * 8 + COUNTER_ID_RESIDUE,
             _ => synthetic_object_id(self),
         }
     }
@@ -201,8 +211,8 @@ impl ObjectIdentity {
 #[cfg(test)]
 mod tests {
     use super::{
-        BoundedObjectIds, DIRECT_INT_MAX, DIRECT_INT_MIN, MAX_INLINE_OBJECT_ID, ObjectIdentity,
-        bounded_object_ids_len, encode_direct_inline_int, take_next_obj_id,
+        BoundedObjectIds, DIRECT_INT_MAX, DIRECT_INT_MIN, MAX_DIRECT_COUNTER, MAX_INLINE_OBJECT_ID,
+        ObjectIdentity, bounded_object_ids_len, encode_direct_inline_int, take_next_obj_id,
     };
     use crate::Value;
     use std::any::TypeId;
@@ -231,7 +241,7 @@ mod tests {
 
         for identity in identities {
             let id = registry.id_for(identity);
-            assert_eq!(id % 4, 1);
+            assert_eq!(id % 8, 1);
             assert!(id <= MAX_INLINE_OBJECT_ID);
             assert_eq!(registry.id_for(identity), id);
             assigned.push(id);
@@ -256,7 +266,7 @@ mod tests {
 
         let high_address = MAX_INLINE_OBJECT_ID + 1;
         let bounded = ObjectIdentity::Allocation(high_address).encode();
-        assert_eq!(bounded % 4, 1);
+        assert_eq!(bounded % 8, 1);
         assert!(bounded <= MAX_INLINE_OBJECT_ID);
         assert_ne!(direct, bounded);
         assert_ne!(direct_int, bounded);
@@ -264,7 +274,7 @@ mod tests {
 
         let largest_aligned_address = u64::MAX - 1;
         let largest_bounded = ObjectIdentity::Allocation(largest_aligned_address).encode();
-        assert_eq!(largest_bounded % 4, 1);
+        assert_eq!(largest_bounded % 8, 1);
         assert!(largest_bounded <= MAX_INLINE_OBJECT_ID);
         assert_ne!(bounded, largest_bounded);
     }
@@ -279,8 +289,8 @@ mod tests {
     fn bounded_identity_exhaustion_never_reuses_an_id() {
         let identity = ObjectIdentity::Counter(1);
         let mut registry = BoundedObjectIds::new();
-        let last_synthetic = MAX_INLINE_OBJECT_ID - 2;
-        assert_eq!(last_synthetic % 4, 1);
+        let last_synthetic = MAX_INLINE_OBJECT_ID - 6;
+        assert_eq!(last_synthetic % 8, 1);
         registry.next = Some(last_synthetic);
 
         assert_eq!(registry.id_for(identity), last_synthetic);
@@ -410,6 +420,50 @@ mod tests {
         })
         .join()
         .expect("direct inline int id test thread");
+    }
+
+    #[test]
+    fn counter_ids_are_direct_unique_and_never_enter_the_side_table() {
+        std::thread::spawn(|| {
+            // `json.dumps(check_circular=True)` and `copy.deepcopy` call `id()` on
+            // every container they visit; 50k rounds must not grow the table (#4318).
+            let before = bounded_object_ids_len();
+            let mut seen = HashSet::new();
+            for i in 0..50_000i64 {
+                let list = Value::list(vec![Value::int(i)]);
+                let tuple = Value::tuple_pair(Value::int(i), list.clone());
+                let set = Value::set_empty();
+                for v in [&list, &tuple, &set] {
+                    let id = v.object_id().as_inline_int().unwrap() as u64;
+                    assert_eq!(id % 8, 5, "counter-backed ids use the % 8 == 5 class");
+                    assert_eq!(v.object_id().as_inline_int().unwrap() as u64, id);
+                    assert!(seen.insert(id), "duplicate container id {id}");
+                }
+            }
+            assert_eq!(
+                bounded_object_ids_len(),
+                before,
+                "id() leaked table entries"
+            );
+
+            // Disjoint from allocation (even), direct-int (% 4 == 3) and
+            // side-table (% 8 == 1) ids, and from the table fallback past the cap.
+            let nan = Value::float(f64::NAN).object_id().as_inline_int().unwrap() as u64;
+            assert_eq!(nan % 8, 1);
+            assert!(!seen.contains(&nan));
+            let last = ObjectIdentity::Counter(MAX_DIRECT_COUNTER).encode();
+            assert_eq!(last % 8, 5);
+            assert!(last <= MAX_INLINE_OBJECT_ID);
+            let first_table = ObjectIdentity::Counter(MAX_DIRECT_COUNTER + 1).encode();
+            assert_eq!(first_table % 8, 1);
+            assert_eq!(
+                ObjectIdentity::Counter(MAX_DIRECT_COUNTER + 1).encode(),
+                first_table
+            );
+            assert_eq!(bounded_object_ids_len(), before + 2);
+        })
+        .join()
+        .expect("counter id test thread");
     }
 
     #[test]

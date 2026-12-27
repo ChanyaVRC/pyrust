@@ -86,21 +86,27 @@ fn group_to_assign_stmt(
 /// each group is assigned from that temporary in left-to-right order so
 /// side-effects on the targets (e.g. `obj.x = obj.y = expr`) match
 /// CPython's semantics.
-fn build_assign_stmts(groups: &[(Vec<Expr>, Vec<bool>, bool)], rhs: Expr) -> Result<Vec<Stmt>> {
+fn build_assign_stmts(
+    groups: &[(Vec<Expr>, Vec<bool>, bool)],
+    site: usize,
+    rhs: Expr,
+) -> Result<Vec<Stmt>> {
     debug_assert!(!groups.is_empty());
     if let [(items, flags, had_comma)] = groups {
         return Ok(vec![group_to_assign_stmt(items, flags, *had_comma, rhs)?]);
     }
-    // Chained: evaluate rhs into a unique hidden temporary, then assign
-    // from that temporary to each target group left-to-right.
+    // Chained: evaluate rhs into a hidden temporary, then assign from that
+    // temporary to each target group left-to-right.
     //
     // The temporary name uses angle brackets and a space so it cannot
-    // collide with any user-written Python identifier.  It is local to
-    // the enclosing scope; each chained-assignment site uses a distinct
-    // name to avoid aliasing across sites.
-    static COUNTER: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
-    let n = COUNTER.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-    let tmp_name = pyrust_core::Symbol::intern(&format!("<chain_assign {n}>"));
+    // collide with any user-written Python identifier.  It is keyed by the
+    // site's first-target token index, so sites in one source stay distinct
+    // while re-compiling the same text (`exec`/`compile` in a loop) re-uses
+    // one interned symbol instead of leaking a new one per parse (#4318).
+    // shortcut: a nested `exec` of other text in the same namespace whose chain
+    // has the same token index could clobber the temp between the RHS store and
+    // the last target store; upgrade to a compiler-held register if that matters.
+    let tmp_name = pyrust_core::Symbol::intern(&format!("<chain_assign {site}>"));
 
     let mut out: Vec<Stmt> = Vec::with_capacity(groups.len() + 1);
     out.push(Stmt::Assign(AssignTarget::Name(tmp_name), rhs));
