@@ -54,7 +54,6 @@ pub mod union_type;
 pub fn lookup_ops(type_name: &str) -> Option<&'static dyn pyrust_core::BuiltinTypeOps> {
     match type_name {
         bytearray::TYPE_NAME => Some(bytearray::BYTEARRAY_OPS),
-        file::TYPE_NAME => Some(file::FILE_OPS),
         frozenset::TYPE_NAME => Some(frozenset::FROZENSET_OPS),
         generic_alias::TYPE_NAME => Some(generic_alias::GENERIC_ALIAS_OPS),
         iter_helpers::ENUMERATE_TYPE_NAME => Some(iter_helpers::ENUMERATE_OPS),

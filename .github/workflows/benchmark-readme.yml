@@ -40,30 +40,9 @@ jobs:
           bash tools/bench.sh \
             --release \
             --top 15 \
-            --svg-out docs/benchmark.svg \
-            --benchmark-action-out benchmark-output.json
-
-      - name: Create benchmark-data branch if missing
-        env:
-          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
-        run: |
-          gh api repos/${{ github.repository }}/branches/benchmark-data \
-            --silent 2>/dev/null || \
-          gh api repos/${{ github.repository }}/git/refs \
-            --method POST \
-            -f ref=refs/heads/benchmark-data \
-            -f sha=$(git rev-parse HEAD)
-
-      - name: Checkout benchmark-data for Pages
-        uses: actions/checkout@v4
-        with:
-          ref: benchmark-data
-          path: bench-data
+            --svg-out docs/benchmark.svg
 
       - uses: actions/configure-pages@v5
-
-      - name: Copy bench data into docs
-        run: cp -r bench-data/dev/bench docs/bench
 
       - name: Install MkDocs Material
         run: pip install mkdocs-material

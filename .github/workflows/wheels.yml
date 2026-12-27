@@ -7,9 +7,6 @@ on:
   pull_request:
     paths:
       - "pyproject.toml"
-      - "Cargo.toml"
-      - "Cargo.lock"
-      - "crates/**"
       - ".github/workflows/wheels.yml"
   workflow_dispatch:
 
@@ -17,6 +14,28 @@ permissions:
   contents: read
 
 jobs:
+  # Gate for `release`: no wheel is published to PyPI unless the full test
+  # suite (including the CPython parity sweep) passes on Linux and Windows.
+  test:
+    runs-on: ${{ matrix.os }}
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-24.04, windows-latest]
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: Swatinem/rust-cache@v2
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12.3"
+      # Same OOM safeguard as ci.yml: build Linux test targets one at a time.
+      - name: Build tests (serialized on Linux)
+        if: runner.os == 'Linux'
+        run: cargo test --no-run --jobs 1
+      - name: Run tests
+        run: cargo test
+
   linux:
     runs-on: ubuntu-latest
     strategy:
@@ -99,7 +118,7 @@ jobs:
     name: Publish to PyPI
     runs-on: ubuntu-latest
     if: github.event_name == 'push' && startsWith(github.ref, 'refs/tags/v')
-    needs: [linux, windows, macos, sdist]
+    needs: [test, linux, windows, macos, sdist]
     environment:
       name: pypi
       url: https://pypi.org/project/pyrust/
