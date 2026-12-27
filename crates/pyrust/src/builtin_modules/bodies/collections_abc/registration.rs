@@ -22,6 +22,7 @@ use crate::value::{PyDict, PyModule, Value, ValueKind};
 
 use super::definitions::{self, Abc, Canonical, ClassRc, MODULE_DOC, canonical};
 use super::support::{call, call_method};
+use crate::builtin_modules::importlib_util::sys_modules_get;
 
 /// State of an `@abstractmethod` descriptor wrapping a native method.
 pub(crate) struct AbstractMethodState {
@@ -81,7 +82,39 @@ pub(crate) fn ensure_initialized(interp: &mut Interpreter) -> Result<()> {
     });
     wire_classes(interp)?;
     register_builtin_types(interp)?;
-    Ok(())
+    register_loaded_os_environ(interp)
+}
+
+/// `os` may have been imported before the ABCs were built: register its
+/// `_Environ` now (`os` itself does so when the ABCs already exist).
+fn register_loaded_os_environ(interp: &mut Interpreter) -> Result<()> {
+    let Ok(os) = sys_modules_get(interp, &Value::string("os")) else {
+        return Ok(());
+    };
+    let ValueKind::PyModule(os) = os.kind() else {
+        return Ok(());
+    };
+    let class = crate::builtin_modules::os::environ_class(&os.borrow());
+    match class {
+        Some(class) => register(interp, Abc::MutableMapping, Value::py_class(class)),
+        None => Ok(()),
+    }
+}
+
+/// `collections.abc.MutableMapping.register(class)`, but only when the ABCs
+/// already exist; otherwise [`ensure_initialized`] registers it later.
+pub(crate) fn register_virtual_mutable_mapping_if_loaded(
+    interp: &mut Interpreter,
+    class: &ClassRc,
+) -> Result<()> {
+    if !definitions::is_initialized() {
+        return Ok(());
+    }
+    register(
+        interp,
+        Abc::MutableMapping,
+        Value::py_class(Rc::clone(class)),
+    )
 }
 
 fn internal(message: &str) -> PyError {

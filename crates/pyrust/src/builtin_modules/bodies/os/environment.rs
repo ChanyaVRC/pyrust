@@ -9,10 +9,12 @@ use std::cell::RefCell;
 use std::rc::Rc;
 use std::sync::{LazyLock, Mutex};
 
+use crate::builtin_modules::bz2::support::method;
+use crate::builtin_modules::cli_support::is_instance;
 use crate::builtin_modules::genericpath::ops::{PathValue, fspath_resolve};
 use crate::error::{PyError, Result};
 use crate::interpreter::{ExpandedCallArg, Interpreter, NativeIterFrame, value_type_name_str};
-use crate::value::{InstanceAttrs, PyClass, PyInstance, PyKey, Value, ValueKind};
+use crate::value::{InstanceAttrs, PyClass, PyDict, PyInstance, PyKey, Value, ValueKind};
 
 use super::arguments::{require_key_arg, require_no_user_args, require_self, require_str};
 
@@ -104,6 +106,53 @@ fn env_str_or_bytes(value: &Value, fn_name: &str, what: &str) -> Result<String> 
     }
 }
 
+/// `std::env::set_var`/`remove_var` panic on these; CPython raises `ValueError`.
+fn validate_env_name(key: &str) -> Result<()> {
+    if key.is_empty() || key.contains('\0') || key.contains('=') {
+        return Err(PyError::named(
+            "ValueError",
+            "illegal environment variable name".to_string(),
+        ));
+    }
+    Ok(())
+}
+
+fn validate_env_pair(key: &str, value: &str) -> Result<()> {
+    validate_env_name(key)?;
+    if value.contains('\0') {
+        return Err(PyError::named(
+            "ValueError",
+            "embedded null character".to_string(),
+        ));
+    }
+    Ok(())
+}
+
+/// Windows folds names to upper case in `os.environ`, as CPython does.
+fn environ_key_string(key: &std::ffi::OsStr) -> String {
+    let key = key.to_string_lossy();
+    if cfg!(windows) {
+        key.to_uppercase()
+    } else {
+        key.into_owned()
+    }
+}
+
+/// Receiver plus exactly one user argument.
+fn require_one_arg(args: &[ExpandedCallArg], fn_name: &str) -> Result<()> {
+    require_self(args, fn_name)?;
+    if args.len() != 2 {
+        return Err(PyError::named(
+            "TypeError",
+            format!(
+                "{fn_name}() takes exactly 1 argument ({} given)",
+                args.len() - 1
+            ),
+        ));
+    }
+    Ok(())
+}
+
 pub(super) fn putenv(
     interp: &mut Interpreter,
     name: &Value,
@@ -112,18 +161,7 @@ pub(super) fn putenv(
 ) -> Result<Value> {
     let key = env_str_or_bytes(name, fn_name, "name")?;
     let val = env_str_or_bytes(value, fn_name, "value")?;
-    if key.is_empty() || key.contains('\0') || key.contains('=') {
-        return Err(PyError::named(
-            "ValueError",
-            "illegal environment variable name".to_string(),
-        ));
-    }
-    if val.contains('\0') {
-        return Err(PyError::named(
-            "ValueError",
-            "embedded null character".to_string(),
-        ));
-    }
+    validate_env_pair(&key, &val)?;
     #[cfg(unix)]
     interp.emit_audit_event_with("os.putenv", |_| {
         Ok([
@@ -141,12 +179,7 @@ pub(super) fn putenv(
 
 pub(super) fn unsetenv(interp: &mut Interpreter, name: &Value, fn_name: &str) -> Result<Value> {
     let key = env_str_or_bytes(name, fn_name, "name")?;
-    if key.is_empty() || key.contains('\0') || key.contains('=') {
-        return Err(PyError::named(
-            "ValueError",
-            "illegal environment variable name".to_string(),
-        ));
-    }
+    validate_env_name(&key)?;
     #[cfg(unix)]
     interp.emit_audit_event_with("os.unsetenv", |_| {
         Ok([Value::bytes(key.as_bytes().to_vec())])
@@ -298,6 +331,7 @@ pub(super) fn environ_setitem(
     }
     let key = require_str(fn_name, &args[1].value, "key")?;
     let value = require_str(fn_name, &args[2].value, "value")?;
+    validate_env_pair(&key, &value)?;
     #[cfg(unix)]
     interp.emit_audit_event_with("os.putenv", |_| {
         Ok([
@@ -354,7 +388,7 @@ pub(super) fn environ_iter(args: &[ExpandedCallArg], fn_name: &str) -> Result<Va
 
     let _guard = ENV_LOCK.lock().unwrap_or_else(|error| error.into_inner());
     let keys = std::env::vars_os()
-        .map(|(key, _)| Value::string(key.to_string_lossy()))
+        .map(|(key, _)| Value::string(environ_key_string(&key)))
         .collect();
     Ok(Value::generator(Box::new(NativeIterFrame::generator(keys))))
 }
@@ -403,7 +437,7 @@ pub(super) fn environ_keys(args: &[ExpandedCallArg], fn_name: &str) -> Result<Va
     require_no_user_args(args, fn_name, "keys")?;
     let _guard = ENV_LOCK.lock().unwrap_or_else(|error| error.into_inner());
     let keys = std::env::vars_os()
-        .map(|(key, _)| Value::string(key.to_string_lossy()))
+        .map(|(key, _)| Value::string(environ_key_string(&key)))
         .collect();
     Ok(Value::list(keys))
 }
@@ -423,12 +457,217 @@ pub(super) fn environ_items(args: &[ExpandedCallArg], fn_name: &str) -> Result<V
     let items = std::env::vars_os()
         .map(|(key, value)| {
             Value::tuple(vec![
-                Value::string(key.to_string_lossy()),
+                Value::string(environ_key_string(&key)),
                 Value::string(value.to_string_lossy()),
             ])
         })
         .collect();
     Ok(Value::list(items))
+}
+
+/// `os.environ.copy()`: a plain `dict` snapshot, not another `_Environ`.
+pub(super) fn environ_copy(args: &[ExpandedCallArg], fn_name: &str) -> Result<Value> {
+    require_no_user_args(args, fn_name, "copy")?;
+    let _guard = ENV_LOCK.lock().unwrap_or_else(|error| error.into_inner());
+    let mut dict = PyDict::default();
+    for (key, value) in std::env::vars_os() {
+        dict.insert(
+            PyKey::str_from(environ_key_string(&key)),
+            Value::string(value.to_string_lossy()),
+        );
+    }
+    Ok(Value::dict(dict))
+}
+
+/// CPython 3.12 `_Environ.setdefault(key, value)`: `value` is required.
+pub(super) fn environ_setdefault(
+    interp: &mut Interpreter,
+    args: &[ExpandedCallArg],
+    fn_name: &str,
+) -> Result<Value> {
+    require_self(args, fn_name)?;
+    if args.len() != 3 {
+        return Err(PyError::named(
+            "TypeError",
+            format!(
+                "_Environ.setdefault() takes exactly 2 arguments ({} given)",
+                args.len() - 1
+            ),
+        ));
+    }
+    let present = environ_contains(&args[..2], fn_name)?;
+    if !matches!(present.kind(), ValueKind::Bool(true)) {
+        environ_setitem(interp, args, fn_name)?;
+    }
+    environ_getitem(&args[..2], fn_name)
+}
+
+/// `os.environ | other` (`other | os.environ` when `reflected`): a plain
+/// `dict`, or `NotImplemented` unless `other` is a `collections.abc.Mapping`.
+pub(super) fn environ_or(
+    interp: &mut Interpreter,
+    args: &[ExpandedCallArg],
+    fn_name: &str,
+    reflected: bool,
+) -> Result<Value> {
+    require_one_arg(args, fn_name)?;
+    let (this, other) = (&args[0].value, &args[1].value);
+    let abc = interp.load_module("collections.abc")?;
+    let mapping = interp.get_attr(&abc, "Mapping")?;
+    if !is_instance(interp, other, &mapping)? {
+        return Ok(Value::not_implemented());
+    }
+    let merged = Value::dict(PyDict::default());
+    let (first, second) = if reflected {
+        (other, this)
+    } else {
+        (this, other)
+    };
+    method(interp, &merged, "update", std::slice::from_ref(first))?;
+    method(interp, &merged, "update", std::slice::from_ref(second))?;
+    Ok(merged)
+}
+
+/// `os.environ |= other`: `update(other)`, then the same object.
+pub(super) fn environ_ior(
+    interp: &mut Interpreter,
+    args: &[ExpandedCallArg],
+    fn_name: &str,
+) -> Result<Value> {
+    require_one_arg(args, fn_name)?;
+    let this = &args[0].value;
+    method(interp, this, "update", std::slice::from_ref(&args[1].value))?;
+    Ok(this.clone())
+}
+
+/// `os.environ.encodekey/decodekey/encodevalue/decodevalue`: `str` on
+/// Windows (names upper-cased), `bytes` on POSIX.
+pub(super) fn environ_codec(
+    args: &[ExpandedCallArg],
+    fn_name: &str,
+    is_key: bool,
+    encode: bool,
+) -> Result<Value> {
+    require_one_arg(args, fn_name)?;
+    let arg = &args[1].value;
+    match (cfg!(windows), encode, arg.kind()) {
+        (true, false, _) => Ok(arg.clone()),
+        (true, true, ValueKind::Str(s)) => Ok(Value::string(if is_key {
+            s.to_uppercase()
+        } else {
+            s.to_string()
+        })),
+        (false, true, ValueKind::Str(s)) => {
+            pyrust_builtins::string::encode_str_to_bytes(s, "utf-8", "surrogateescape")
+        }
+        (false, false, ValueKind::Bytes(b)) => {
+            pyrust_builtins::bytes::decode_bytes(b, "utf-8", "surrogateescape")
+        }
+        (false, false, _) => Err(PyError::named(
+            "AttributeError",
+            format!(
+                "'{}' object has no attribute 'decode'",
+                value_type_name_str(arg)
+            ),
+        )),
+        (_, true, _) => Err(PyError::named(
+            "TypeError",
+            format!("str expected, not {}", value_type_name_str(arg)),
+        )),
+    }
+}
+
+/// `os.environ.pop(key[, default])`.
+pub(super) fn environ_pop(
+    interp: &mut Interpreter,
+    args: &[ExpandedCallArg],
+    fn_name: &str,
+) -> Result<Value> {
+    require_self(args, fn_name)?;
+    if !(2..=3).contains(&args.len()) {
+        return Err(PyError::named(
+            "TypeError",
+            format!(
+                "pop() takes 1 or 2 arguments ({} given)",
+                args.len() - 1
+            ),
+        ));
+    }
+    let present = environ_contains(&args[..2], fn_name)?;
+    if !matches!(present.kind(), ValueKind::Bool(true)) {
+        return match args.get(2) {
+            Some(default) => Ok(default.value.clone()),
+            None => environ_getitem(&args[..2], fn_name),
+        };
+    }
+    let value = environ_getitem(&args[..2], fn_name)?;
+    environ_delitem(interp, &args[..2], fn_name)?;
+    Ok(value)
+}
+
+/// `os.environ.popitem()`: remove and return one `(key, value)` pair.
+pub(super) fn environ_popitem(
+    interp: &mut Interpreter,
+    args: &[ExpandedCallArg],
+    fn_name: &str,
+) -> Result<Value> {
+    require_no_user_args(args, fn_name, "popitem")?;
+    let first = {
+        let _guard = ENV_LOCK.lock().unwrap_or_else(|error| error.into_inner());
+        std::env::vars_os().next()
+    };
+    let Some((key, value)) = first else {
+        return Err(PyError::named("KeyError", String::new()));
+    };
+    let key = Value::string(environ_key_string(&key));
+    let target = [args[0].clone(), ExpandedCallArg { name: None, value: key.clone() }];
+    environ_delitem(interp, &target, fn_name)?;
+    Ok(Value::tuple(vec![key, Value::string(value.to_string_lossy())]))
+}
+
+/// `os.environ.clear()`: unset every variable that `unsetenv` accepts.
+pub(super) fn environ_clear(
+    interp: &mut Interpreter,
+    args: &[ExpandedCallArg],
+    fn_name: &str,
+) -> Result<Value> {
+    require_no_user_args(args, fn_name, "clear")?;
+    let keys: Vec<String> = {
+        let _guard = ENV_LOCK.lock().unwrap_or_else(|error| error.into_inner());
+        std::env::vars_os().map(|(key, _)| environ_key_string(&key)).collect()
+    };
+    for key in keys.into_iter().filter(|key| validate_env_name(key).is_ok()) {
+        let target = [args[0].clone(), ExpandedCallArg { name: None, value: Value::string(key) }];
+        // Another thread may have removed the name since the snapshot.
+        let _ = environ_delitem(interp, &target, fn_name);
+    }
+    Ok(Value::none())
+}
+
+/// `os.environ.update(other=(), /, **kwds)`: merge into a `dict` first (the
+/// accepted shapes are `dict.update`'s), then set each pair.
+pub(super) fn environ_update(
+    interp: &mut Interpreter,
+    args: &[ExpandedCallArg],
+    fn_name: &str,
+) -> Result<Value> {
+    require_self(args, fn_name)?;
+    let merged = Value::dict(PyDict::default());
+    let update = interp.get_attr(&merged, "update")?;
+    interp.call_function_expanded(update, &args[1..])?;
+    let items = method(interp, &merged, "items", &[])?;
+    for item in interp.collect_iterable(&items)? {
+        let ValueKind::Tuple(pair) = item.kind() else {
+            continue;
+        };
+        let target = [
+            args[0].clone(),
+            ExpandedCallArg { name: None, value: pair[0].clone() },
+            ExpandedCallArg { name: None, value: pair[1].clone() },
+        ];
+        environ_setitem(interp, &target, fn_name)?;
+    }
+    Ok(Value::none())
 }
 
 /// Build one generation-local `_Environ` class and its singleton instance.
