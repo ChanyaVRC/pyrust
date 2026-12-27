@@ -37,7 +37,7 @@ fn format_float_value(
 
     // Special values: inf / nan ignore precision / alt / grouping.
     if f.is_nan() {
-        let mut body = if matches!(t, 'F' | 'G' | 'E') {
+        let mut body = if matches!(t, 'E'..='G') {
             "NAN".to_string()
         } else {
             "nan".to_string()
@@ -58,7 +58,7 @@ fn format_float_value(
         return Ok(assemble_numeric(sign_prefix, "", body, &fs, '>', 3));
     }
     if f.is_infinite() {
-        let mut body = if matches!(t, 'F' | 'G' | 'E') {
+        let mut body = if matches!(t, 'E'..='G') {
             "INF".to_string()
         } else {
             "inf".to_string()

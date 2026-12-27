@@ -228,7 +228,7 @@ pub(super) fn format_fraction(
     let ptype = spec.presentation_type;
     let trim_zeros = matches!(ptype, b'g' | b'G') && !spec.alternate;
     let trim_point = !spec.alternate;
-    let exponent_indicator = if matches!(ptype, b'E' | b'F' | b'G') {
+    let exponent_indicator = if matches!(ptype, b'E'..=b'G') {
         'E'
     } else {
         'e'
