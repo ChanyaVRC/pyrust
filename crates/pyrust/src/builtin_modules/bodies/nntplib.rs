@@ -1198,7 +1198,7 @@ pyrust_module! {
                         resp_str,
                     ));
                 }
-                Some('1' | '2' | '3') => Ok(resp),
+                Some('1'..='3') => Ok(resp),
                 _ => Err(raise_nntp_error(
                     _interp,
                     "NNTPProtocolError",
