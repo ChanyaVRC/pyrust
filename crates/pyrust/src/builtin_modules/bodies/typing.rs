@@ -431,6 +431,8 @@ pyrust_module! {
 
     class _SpecialForm {
         fn __init__(args) -> Result<Value> { forms::special_form_init(_interp, args) }
+        #[classmethod]
+        fn __init_subclass__(args) -> Result<Value> { forms::special_form_init_subclass(args) }
         fn __getattr__(args) -> Result<Value> { forms::special_form_getattr(_interp, args) }
         fn __mro_entries__(args) -> Result<Value> { forms::special_form_mro_entries(_interp, args) }
         fn __repr__(args) -> Result<Value> { forms::special_form_repr(_interp, args) }
