@@ -98,6 +98,15 @@ pub(super) fn special_form_init(
     Ok(Value::none())
 }
 
+/// `_Final.__init_subclass__(cls, /, *args, **kwds)`: only the typing module's
+/// own subclasses pass `_root=True`.
+pub(super) fn special_form_init_subclass(args: &[ExpandedCallArg]) -> Result<Value> {
+    if args.iter().any(|arg| arg.name.as_deref() == Some("_root")) {
+        return Ok(Value::none());
+    }
+    Err(type_error("Cannot subclass special typing classes"))
+}
+
 /// `_SpecialForm.__getattr__(self, item)`.
 pub(super) fn special_form_getattr(
     _interp: &mut Interpreter,
