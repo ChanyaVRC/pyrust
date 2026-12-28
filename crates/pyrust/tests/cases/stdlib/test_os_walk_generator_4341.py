@@ -3,7 +3,9 @@
 import inspect
 import os
 import pathlib
+import shlex
 import shutil
+import sys
 import tempfile
 
 print(inspect.signature(os.walk))
@@ -73,6 +75,21 @@ try:
     print(list(os.walk(missing, onerror=errors.append)), [
         (type(e).__name__, os.path.basename(e.filename)) for e in errors
     ])
+    byte_errors = []
+    list(os.walk(os.fsencode(missing), onerror=byte_errors.append))
+    print([(type(e).__name__, os.path.basename(e.filename)) for e in byte_errors])
+    if sys.platform == "linux":
+        # Raw non-UTF-8 names exist only on Linux (APFS and NTFS reject them),
+        # and PyRust's file APIs take UTF-8 paths, so the shell creates them.
+        os.system(
+            f"d={shlex.quote(root)}/caf$(printf '\\351'); mkdir -p \"$d/sub\" "
+            "&& touch \"$d/sub/f$(printf '\\377').txt\""
+        )
+        base = os.fsencode(root)
+        for top, dirs, files in os.walk(os.path.join(base, b"caf\xe9")):
+            print(top[len(base) :], dirs, files)
+        print(sorted(top[len(base) :] for top, _, _ in os.walk(base, topdown=False)))
+        os.system(f"rm -rf {shlex.quote(root)}/caf*")
     os.mkdir(os.path.join(root, "late"))
     seen_errors = []
     for top, dirs, files in os.walk(root, onerror=lambda e: seen_errors.append(rel(e.filename))):

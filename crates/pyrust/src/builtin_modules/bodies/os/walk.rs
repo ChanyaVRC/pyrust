@@ -11,10 +11,13 @@
 
 use std::any::Any;
 use std::cell::RefCell;
-use std::path::Path;
+use std::ffi::OsString;
+use std::path::{Path, PathBuf};
 use std::rc::Rc;
 
-use crate::builtin_modules::genericpath::ops::fspath_resolve;
+use crate::builtin_modules::genericpath::ops::{
+    bytes_to_path_buf, fspath_resolve, path_buf_to_bytes,
+};
 use crate::error::{PyError, Result};
 use crate::interpreter::builtin_args::OptValueRef;
 use crate::interpreter::{ExpandedCallArg, Interpreter, ProviderIterator, value_type_name_str};
@@ -23,7 +26,7 @@ use crate::value::{Value, ValueKind};
 /// One explicit-stack entry: a directory still to scan, or a bottom-up result
 /// waiting for its subtree.
 enum WalkItem {
-    Dir(String),
+    Dir(PathBuf),
     Ready(Value),
 }
 
@@ -31,7 +34,7 @@ struct WalkState {
     stack: Vec<WalkItem>,
     /// Top-down: the directory just yielded and its (caller-mutable) `dirs`
     /// list, expanded into children on the next step.
-    pending: Option<(String, Value)>,
+    pending: Option<(PathBuf, Value)>,
     topdown: bool,
     followlinks: bool,
     onerror: Option<Value>,
@@ -66,9 +69,7 @@ pub(super) fn walk(
     let top = fspath_resolve(interp, top)?;
     let state = WalkState {
         bytes: top.is_bytes(),
-        stack: vec![WalkItem::Dir(
-            top.to_path_buf()?.to_string_lossy().into_owned(),
-        )],
+        stack: vec![WalkItem::Dir(top.to_path_buf()?)],
         pending: None,
         topdown,
         followlinks,
@@ -112,19 +113,20 @@ fn step(interp: &mut Interpreter, state_rc: &StateRc) -> Result<Option<Value>> {
     let (topdown, followlinks, bytes) = with_state(state_rc, |state| {
         (state.topdown, state.followlinks, state.bytes)
     })?;
-    let name_value = |name: &str| {
+    // Names stay `OsString` until yielded, so non-UTF-8 entries still open.
+    let name_value = |name: &Path| {
         if bytes {
-            Value::bytes(name.as_bytes().to_vec())
+            Value::bytes(path_buf_to_bytes(name))
         } else {
-            Value::string(name)
+            Value::string(name.to_string_lossy())
         }
     };
     loop {
         if let Some((parent, dirs)) = with_state(state_rc, |state| state.pending.take())? {
             let names = dir_names(interp, &dirs)?;
-            let names: Vec<String> = names
+            let names: Vec<OsString> = names
                 .into_iter()
-                .filter(|name| followlinks || !is_symlink_path(&join(&parent, name)))
+                .filter(|name| followlinks || !is_symlink_path(&parent.join(name)))
                 .collect();
             with_state(state_rc, |state| push_children(state, &parent, &names))?;
         }
@@ -142,6 +144,13 @@ fn step(interp: &mut Interpreter, state_rc: &StateRc) -> Result<Option<Value>> {
                 let onerror = with_state(state_rc, |state| state.onerror.clone())?;
                 if let Some(callback) = onerror {
                     let exception = interp.materialize_pyerror(error)?;
+                    if bytes {
+                        interp.assign_attr(
+                            exception.clone(),
+                            "filename",
+                            Value::bytes(path_buf_to_bytes(&top)),
+                        )?;
+                    }
                     interp.call_function_expanded(
                         callback,
                         &[ExpandedCallArg {
@@ -153,8 +162,18 @@ fn step(interp: &mut Interpreter, state_rc: &StateRc) -> Result<Option<Value>> {
                 continue;
             }
         };
-        let dirs = Value::list(scan.dirs.iter().map(|name| name_value(name)).collect());
-        let nondirs = Value::list(scan.nondirs.iter().map(|name| name_value(name)).collect());
+        let dirs = Value::list(
+            scan.dirs
+                .iter()
+                .map(|name| name_value(name.as_ref()))
+                .collect(),
+        );
+        let nondirs = Value::list(
+            scan.nondirs
+                .iter()
+                .map(|name| name_value(name.as_ref()))
+                .collect(),
+        );
         let result = Value::tuple(vec![name_value(&top), dirs.clone(), nondirs]);
         if topdown {
             with_state(state_rc, |state| state.pending = Some((top, dirs)))?;
@@ -167,18 +186,14 @@ fn step(interp: &mut Interpreter, state_rc: &StateRc) -> Result<Option<Value>> {
     }
 }
 
-fn join(parent: &str, name: &str) -> String {
-    Path::new(parent).join(name).to_string_lossy().into_owned()
-}
-
 /// Snapshot the (possibly caller-mutated) `dirs` list as `join()` would take it.
-fn dir_names(interp: &mut Interpreter, dirs: &Value) -> Result<Vec<String>> {
+fn dir_names(interp: &mut Interpreter, dirs: &Value) -> Result<Vec<OsString>> {
     let items = interp.collect_iterable(dirs)?;
     items
         .iter()
         .map(|item| match item.kind() {
-            ValueKind::Str(name) => Ok(name.to_string()),
-            ValueKind::Bytes(name) => Ok(String::from_utf8_lossy(name).into_owned()),
+            ValueKind::Str(name) => Ok(OsString::from(name)),
+            ValueKind::Bytes(name) => Ok(bytes_to_path_buf(name)?.into_os_string()),
             _ => Err(PyError::named(
                 "TypeError",
                 format!(
@@ -192,23 +207,24 @@ fn dir_names(interp: &mut Interpreter, dirs: &Value) -> Result<Vec<String>> {
 
 /// Push `parent/name` for each name so the first name is popped first
 /// (`for dirname in reversed(dirs): stack.append(join(top, dirname))`).
-fn push_children(state: &mut WalkState, parent: &str, names: &[String]) {
+fn push_children(state: &mut WalkState, parent: &Path, names: &[OsString]) {
     for name in names.iter().rev() {
-        state.stack.push(WalkItem::Dir(join(parent, name)));
+        state.stack.push(WalkItem::Dir(parent.join(name)));
     }
 }
 
 struct Scan {
-    dirs: Vec<String>,
-    nondirs: Vec<String>,
+    dirs: Vec<OsString>,
+    nondirs: Vec<OsString>,
     /// Bottom-up: the `dirs` to recurse into (symlinks only if `followlinks`).
-    walk_into: Vec<String>,
+    walk_into: Vec<OsString>,
 }
 
 /// `os.scandir(top)` split into directory and non-directory names; any
 /// `OSError`, from opening or from reading an entry, abandons the directory.
-fn scan_directory(top: &str, followlinks: bool) -> std::result::Result<Scan, PyError> {
-    let io_error = |error: std::io::Error| PyError::from_io_error(&error, Some(top));
+fn scan_directory(top: &Path, followlinks: bool) -> std::result::Result<Scan, PyError> {
+    let io_error =
+        |error: std::io::Error| PyError::from_io_error(&error, Some(&top.to_string_lossy()));
     let mut scan = Scan {
         dirs: Vec::new(),
         nondirs: Vec::new(),
@@ -216,7 +232,7 @@ fn scan_directory(top: &str, followlinks: bool) -> std::result::Result<Scan, PyE
     };
     for entry in std::fs::read_dir(top).map_err(io_error)? {
         let entry = entry.map_err(io_error)?;
-        let name = entry.file_name().to_string_lossy().into_owned();
+        let name = entry.file_name();
         // `DirEntry.is_dir()` follows symlinks; an `OSError` counts as `False`.
         let symlink = entry_is_symlink(&entry);
         let is_dir = if symlink {
@@ -257,12 +273,12 @@ fn entry_is_junction(entry: &std::fs::DirEntry) -> bool {
 }
 
 /// `os.path.islink(path)`.
-fn is_symlink_path(path: &str) -> bool {
+fn is_symlink_path(path: &Path) -> bool {
     let Ok(meta) = std::fs::symlink_metadata(path) else {
         return false;
     };
     #[cfg(windows)]
-    if crate::builtin_modules::ntpath::ops::path_is_junction(Path::new(path)) {
+    if crate::builtin_modules::ntpath::ops::path_is_junction(path) {
         return false;
     }
     meta.file_type().is_symlink()
