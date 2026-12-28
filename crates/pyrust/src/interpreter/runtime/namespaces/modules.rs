@@ -2352,7 +2352,7 @@ impl Interpreter {
             // instead of inheriting the importing script's path (#2438).
             let module_filename = full_path.to_string_lossy().into_owned();
             // UTF-8 BOM and PEP 263 cookies, as `SourceLoader.get_code` does.
-            let src = crate::decode_source_file_bytes(self, &raw, None)?;
+            let src = crate::decode_source_file_bytes(self, &raw, Some(&module_filename))?;
             // Parse with per-statement line numbers and per-token positions so
             // frames raised inside the imported module carry the correct
             // `tb_lineno` and PEP 657 caret anchors (#2438); the import path
