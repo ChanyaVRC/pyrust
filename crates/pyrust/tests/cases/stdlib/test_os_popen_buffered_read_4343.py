@@ -47,6 +47,15 @@ try:
             print([len(part) for part in parts], "".join(parts) == text.replace("\r\n", "\n"))
         with popen_of(("a" * 8191 + char + "b" * 8190 + "\r\n").encode()) as p:
             print(len(p.readline()), len(p.read()))
+    print("-- one line spanning many chunks")
+    for char in ("e", "é") if UTF8 else ("e",):
+        line = char * 200000
+        with popen_of((line + "\r\n" + line + "\r").encode()) as p:
+            print(len(p.readline(100000)), len(p.readline()), len(p.readline()), repr(p.readline()))
+        with popen_of((line + "\r\n" + line + "\r").encode()) as p:
+            print(len(p.read(150000)), len(p.read(150000)), len(p.read(150000)), len(p.read()))
+        with popen_of((line + "\r\n" + line + "\r").encode()) as p:
+            print([len(x) for x in p.readlines()])
     print("-- carriage returns")
     with popen_of(b"x\r") as p:
         print(repr(p.read(1)), repr(p.read()))

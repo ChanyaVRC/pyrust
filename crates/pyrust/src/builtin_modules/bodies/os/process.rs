@@ -202,18 +202,18 @@ fn decode_utf8_chunk(carry: &mut Vec<u8>, data: &[u8], out: &mut String) {
     out.push_str(&String::from_utf8_lossy(rest));
 }
 
-/// `s` holds at least `n` characters (`chars <= bytes`, so only count when long).
-fn has_chars(s: &str, n: usize) -> bool {
-    n == 0 || (s.len() >= n && s.chars().nth(n - 1).is_some())
-}
-
 impl PopenStreamState {
-    /// Decode pipe output into `pending` until `enough(pending)` or EOF.
-    fn fill(&mut self, enough: impl Fn(&str) -> bool) -> Result<()> {
+    /// Decode pipe output into `pending` until `stop` or EOF. `stop` sees the
+    /// buffered text once, then only each newly decoded chunk, so a long line
+    /// is scanned once rather than once per chunk.
+    fn fill(&mut self, mut stop: impl FnMut(&str) -> bool) -> Result<()> {
         let Some(PopenStream::Reader(reader)) = self.stream.as_mut() else {
             return Ok(());
         };
-        while !self.eof && !enough(&self.pending) {
+        if stop(&self.pending) {
+            return Ok(());
+        }
+        while !self.eof {
             let chunk = reader
                 .fill_buf()
                 .map_err(|e| PyError::from_io_error(&e, None))?;
@@ -234,7 +234,11 @@ impl PopenStreamState {
                 }
             }
             reader.consume(consumed);
-            self.pending.push_str(&normalize_newlines(text));
+            let text = normalize_newlines(text);
+            self.pending.push_str(&text);
+            if stop(&text) {
+                break;
+            }
         }
         Ok(())
     }
@@ -263,7 +267,7 @@ pub(super) fn popen_read(st: &mut PopenStreamState, size: Option<i64>) -> Result
     match size {
         None | Some(..0) => {
             st.fill(|_| false)?;
-            Ok(st.take_pending(st.pending.len()))
+            Ok(Value::string(std::mem::take(&mut st.pending)))
         }
         Some(n) => {
             // Probe only: an unallocatable `n` is a MemoryError, as in CPython.
@@ -271,7 +275,11 @@ pub(super) fn popen_read(st: &mut PopenStreamState, size: Option<i64>) -> Result
                 .try_reserve_exact(n as usize)
                 .map_err(|_| PyError::named("MemoryError", String::new()))?;
             let n = n as usize;
-            st.fill(|pending| has_chars(pending, n))?;
+            let mut chars = 0;
+            st.fill(|new| {
+                chars += new.chars().count();
+                chars >= n
+            })?;
             let end = st
                 .pending
                 .char_indices()
@@ -285,8 +293,10 @@ pub(super) fn popen_read(st: &mut PopenStreamState, size: Option<i64>) -> Result
 pub(super) fn popen_readline(st: &mut PopenStreamState, size: Option<i64>) -> Result<Value> {
     st.ensure_readable()?;
     let limit = size.filter(|&n| n >= 0).map(|n| n as usize);
-    st.fill(|pending| {
-        pending.contains('\n') || limit.is_some_and(|limit| has_chars(pending, limit))
+    let mut chars = 0;
+    st.fill(|new| {
+        chars += new.chars().count();
+        new.contains('\n') || limit.is_some_and(|limit| chars >= limit)
     })?;
     let line_end = st.pending.find('\n').map_or(st.pending.len(), |i| i + 1);
     let end = limit.map_or(line_end, |limit| {
