@@ -1272,6 +1272,8 @@ impl<S: ByteSource> MarshalReader<S> {
                 if resolved.is_none()
                     && let Some(origin) = origin
                 {
+                    // `compile()` already warned; CPython's loads never does.
+                    let _quiet = crate::interpreter::MuteSyntaxWarnings::new();
                     let co = crate::builtin_modules::builtins::compile_from_origin(interp, &origin)
                         .map_err(|_| {
                             PyError::named(
