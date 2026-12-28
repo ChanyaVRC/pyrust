@@ -988,6 +988,43 @@ where
     Ok(())
 }
 
+/// Set when a `KeyboardInterrupt` reached the top level (CPython's
+/// `_Py_UnhandledKeyboardInterrupt`).
+pub(crate) static UNHANDLED_KEYBOARD_INTERRUPT: std::sync::atomic::AtomicBool =
+    std::sync::atomic::AtomicBool::new(false);
+
+/// Decode script / stdin / module source bytes (UTF-8 BOM, PEP 263 cookie).
+/// The runtime reaches the builtins implementation only through this crate-root
+/// seam (see `ownership_tests`).
+pub(crate) fn decode_source_file_bytes(
+    interp: &mut Interpreter,
+    raw: &[u8],
+    filename: Option<&str>,
+) -> Result<String> {
+    builtin_modules::builtins::decode_source_bytes(interp, raw, filename)
+}
+
+/// Exit after an uncaught exception.  CPython's `exit_sigint`: an unhandled
+/// `KeyboardInterrupt` ends with `STATUS_CONTROL_C_EXIT` on Windows and kills
+/// the process with `SIGINT` elsewhere (shell status 130); anything else is 1.
+fn exit_after_uncaught_error() -> ! {
+    if UNHANDLED_KEYBOARD_INTERRUPT.load(std::sync::atomic::Ordering::Relaxed) {
+        #[cfg(windows)]
+        std::process::exit(0xC000_013A_u32 as i32);
+        #[cfg(unix)]
+        {
+            // SAFETY: restoring the default disposition and raising SIGINT on
+            // ourselves are async-signal-safe libc calls with valid arguments.
+            unsafe {
+                libc::signal(libc::SIGINT, libc::SIG_DFL);
+                libc::raise(libc::SIGINT);
+            }
+            std::process::exit(128 + libc::SIGINT);
+        }
+    }
+    std::process::exit(1)
+}
+
 fn finish_cli_interpreter(
     interp: &mut Interpreter,
     result: Result<()>,
@@ -1021,7 +1058,7 @@ fn finish_cli_interpreter(
             pyrust_builtins::file::flush_open_files_at_exit();
             let _ = std::io::Write::flush(&mut std::io::stdout());
             let _ = std::io::Write::flush(&mut std::io::stderr());
-            std::process::exit(1);
+            exit_after_uncaught_error();
         }
         pyrust_builtins::file::flush_open_files_at_exit();
         return Err(err);
@@ -1057,7 +1094,7 @@ fn is_importer_script_target(path: &str) -> bool {
 ///   converts `/` to `\`, and preserves an explicit trailing separator).
 /// - On POSIX, joins `cwd` and `path` verbatim without collapsing `.` / `..`.
 #[cfg(windows)]
-fn abspath_for_cli_error(path: &str) -> String {
+pub(crate) fn abspath_for_cli_error(path: &str) -> String {
     let trailing_sep = path.ends_with('/') || path.ends_with('\\');
     let raw = if std::path::Path::new(path).is_absolute() {
         std::path::PathBuf::from(path)
@@ -1084,7 +1121,7 @@ fn abspath_for_cli_error(path: &str) -> String {
 }
 
 #[cfg(not(windows))]
-fn abspath_for_cli_error(path: &str) -> String {
+pub(crate) fn abspath_for_cli_error(path: &str) -> String {
     if path.starts_with('/') {
         return path.to_string();
     }
@@ -1137,14 +1174,10 @@ fn run_file(
         message: format_script_open_error(prog, path, &e),
         exit_code: 2,
     })?;
-    let mut raw_src = String::new();
-    file.read_to_string(&mut raw_src)
+    let mut raw_src = Vec::new();
+    file.read_to_end(&mut raw_src)
         .map_err(|e| PyError::runtime(format!("failed to read '{path}': {e}")))?;
-    let src = if config.skip_first_line {
-        strip_first_line(&raw_src)
-    } else {
-        raw_src
-    };
+    let skip_first_line = config.skip_first_line;
     let path_owned = path.to_string();
     let script_args = script_args.to_vec();
     let inspect = inspect_after_run(&config);
@@ -1154,11 +1187,23 @@ fn run_file(
         interp.set_runtime_config(config);
         interp.set_defer_system_exit(inspect);
         interp.initialize_cli_startup()?;
-        let res = match interp.parse_source_to_stmts_with_warnings(&src, &path_owned) {
-            Ok((program, linenos)) => {
-                interp.exec_program_with_linenos(&program, &linenos, &src, false)
+        // Tracebacks and `__file__` use the absolute path, `sys.argv[0]` the typed one.
+        let filename = abspath_for_cli_error(&path_owned);
+        let res = match decode_source_file_bytes(&mut interp, &raw_src, Some(&filename)) {
+            Ok(decoded) => {
+                let src = if skip_first_line {
+                    strip_first_line(&decoded)
+                } else {
+                    decoded
+                };
+                match interp.parse_source_to_stmts_with_warnings(&src, &filename) {
+                    Ok((program, linenos)) => {
+                        interp.exec_program_with_linenos(&program, &linenos, &src, false)
+                    }
+                    Err(err) => Err(interp.format_top_level_error(err, &filename, &src)),
+                }
             }
-            Err(err) => Err(interp.format_top_level_error(err, &path_owned, &src)),
+            Err(err) => Err(err),
         };
         finish_cli_interpreter(&mut interp, res, inspect)
     })
@@ -1206,9 +1251,9 @@ fn run_stdin(explicit_dash: bool, script_args: &[String], config: RuntimeConfig)
     if stdin_is_interactive(&config) {
         return run_interactive_stdin(explicit_dash, script_args, config);
     }
-    let mut src = String::new();
+    let mut raw_src = Vec::new();
     std::io::stdin()
-        .read_to_string(&mut src)
+        .read_to_end(&mut raw_src)
         .map_err(|e| PyError::runtime(format!("failed to read stdin: {e}")))?;
     let script_args = script_args.to_vec();
 
@@ -1220,12 +1265,15 @@ fn run_stdin(explicit_dash: bool, script_args: &[String], config: RuntimeConfig)
         };
         interp.set_runtime_config(config);
         interp.initialize_cli_startup()?;
-        let res = match interp.parse_source_to_stmts_with_warnings(&src, "<stdin>") {
-            Ok((program, linenos)) => {
-                // CPython cannot re-read `<stdin>`, so tracebacks echo no source.
-                interp.exec_program_with_linenos(&program, &linenos, "", false)
-            }
-            Err(err) => Err(interp.format_top_level_error(err, "<stdin>", "")),
+        let res = match decode_source_file_bytes(&mut interp, &raw_src, Some("<stdin>")) {
+            Ok(src) => match interp.parse_source_to_stmts_with_warnings(&src, "<stdin>") {
+                Ok((program, linenos)) => {
+                    // CPython cannot re-read `<stdin>`, so tracebacks echo no source.
+                    interp.exec_program_with_linenos(&program, &linenos, "", false)
+                }
+                Err(err) => Err(interp.format_top_level_error(err, "<stdin>", "")),
+            },
+            Err(err) => Err(err),
         };
         finish_cli_interpreter(&mut interp, res, false)
     })
@@ -1647,7 +1695,10 @@ fn emit_mir_file(path: &str) -> Result<()> {
 }
 
 fn main() {
-    let args: Vec<String> = std::env::args().collect();
+    // `args_os`: `std::env::args()` panics on a non-UTF-8 argument.
+    let args: Vec<String> = std::env::args_os()
+        .map(|arg| arg.to_string_lossy().into_owned())
+        .collect();
     let prog = args.first().map(String::as_str).unwrap_or("pyrust");
     let parsed = match parse_cli_args(&args) {
         Ok(parsed) => parsed,
@@ -1709,7 +1760,7 @@ fn main() {
                 // "SyntaxError: …" from the interpreter); print it raw so that we
                 // don't prepend an extra "Runtime error: " prefix via Display.
                 crate::error::print_escaped_error(&err);
-                std::process::exit(1);
+                exit_after_uncaught_error();
             }
         }
     }

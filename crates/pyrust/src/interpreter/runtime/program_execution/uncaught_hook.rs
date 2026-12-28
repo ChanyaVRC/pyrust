@@ -64,6 +64,11 @@ impl Interpreter {
         filename: &std::sync::Arc<str>,
         src: &str,
     ) -> PyError {
+        // CPython's `_Py_UnhandledKeyboardInterrupt`: picked up by the exit
+        // path, whatever `sys.excepthook` does.
+        if err.class_name_is("KeyboardInterrupt") {
+            crate::UNHANDLED_KEYBOARD_INTERRUPT.store(true, std::sync::atomic::Ordering::Relaxed);
+        }
         let Ok(sys) = self.load_module("sys") else {
             return PyError::runtime(text);
         };
