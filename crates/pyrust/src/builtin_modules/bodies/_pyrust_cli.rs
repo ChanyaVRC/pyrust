@@ -5,11 +5,43 @@
 // callable without adding names to the CPython-shaped namespaces of `code`
 // and `http.server`.
 
+use std::cell::RefCell;
+use std::rc::Rc;
+
 use pyrust_derive::pyrust_module;
 
+use crate::builtin_modules::json::args::{Sig, bind};
+use crate::builtin_modules::macros::link_class_bases;
+use crate::builtin_modules::pstats;
 use crate::error::Result;
-use crate::interpreter::ExpandedCallArg;
-use crate::value::Value;
+use crate::interpreter::{ExpandedCallArg, Interpreter};
+use crate::value::{PyModule, Value, ValueKind};
+
+// `ProfileBrowser.__init__(self, profile=None)`.
+const SIG_BROWSER_INIT: Sig = Sig {
+    qualname: "ProfileBrowser.__init__",
+    params: &["self", "profile"],
+    defaults: 1,
+    kwonly: &[],
+    var_kw: false,
+};
+
+/// Make `ProfileBrowser` a subclass of `cmd.Cmd`.
+pub(crate) fn post_load_init(
+    interp: &mut Interpreter,
+    module: &Rc<RefCell<PyModule>>,
+) -> Result<()> {
+    let cmd = interp.load_module("cmd")?;
+    let base = interp.get_attr(&cmd, "Cmd")?;
+    let browser = module.borrow().get_attr_value("ProfileBrowser");
+    if let Some(browser) = browser
+        && let ValueKind::PyClass(class) = browser.kind()
+        && let ValueKind::PyClass(base) = base.kind()
+    {
+        link_class_bases(class, vec![Rc::clone(base)]);
+    }
+    Ok(())
+}
 
 pyrust_module! {
     /// `python -m code [-q]`.
@@ -42,6 +74,16 @@ pyrust_module! {
         crate::builtin_modules::pickletools::run_main(_interp)
     }
 
+    /// `python -m pickle [-t] [-v] [pickle_file ...]`.
+    fn pickle() -> Result<Value> {
+        crate::builtin_modules::pickle::run_main(_interp)
+    }
+
+    /// `python -m pstats [profile ...]`.
+    fn pstats() -> Result<Value> {
+        crate::builtin_modules::pstats::run_main(_interp)
+    }
+
     /// `python -m this`.
     fn this() -> Result<Value> {
         crate::builtin_modules::this::prepare_module(_interp);
@@ -71,6 +113,130 @@ pyrust_module! {
     /// `python -m cgi`.
     fn cgi() -> Result<Value> {
         crate::builtin_modules::cgi::run_main(_interp)
+    }
+
+    /// `ProfileBrowser(cmd.Cmd)` of `python -m pstats`.
+    class ProfileBrowser {
+        fn __init__(args) -> Result<Value> {
+            let mut b = bind(&SIG_BROWSER_INIT, args)?;
+            let this = b.take_or_none(0);
+            let profile = b.take_or_none(1);
+            pstats::browser::init(_interp, &this, profile)
+        }
+
+        fn generic(args) -> Result<Value> {
+            let a = pstats::browser::positional("generic", args, 3)?;
+            pstats::browser::generic(_interp, &a[0], &a[1], &a[2])
+        }
+
+        fn generic_help(args) -> Result<Value> {
+            let a = pstats::browser::positional("generic_help", args, 1)?;
+            pstats::browser::generic_help(_interp, &a[0])
+        }
+
+        fn do_add(args) -> Result<Value> {
+            let a = pstats::browser::positional("do_add", args, 2)?;
+            pstats::browser::do_add(_interp, &a[0], &a[1])
+        }
+
+        fn do_callees(args) -> Result<Value> {
+            let a = pstats::browser::positional("do_callees", args, 2)?;
+            pstats::browser::generic(_interp, &a[0], &Value::string("print_callees"), &a[1])
+        }
+
+        fn do_callers(args) -> Result<Value> {
+            let a = pstats::browser::positional("do_callers", args, 2)?;
+            pstats::browser::generic(_interp, &a[0], &Value::string("print_callers"), &a[1])
+        }
+
+        fn do_EOF(args) -> Result<Value> {
+            let a = pstats::browser::positional("do_EOF", args, 2)?;
+            pstats::browser::do_eof(_interp, &a[0])
+        }
+
+        fn do_quit(args) -> Result<Value> {
+            pstats::browser::positional("do_quit", args, 2)?;
+            Ok(Value::int(1))
+        }
+
+        fn do_read(args) -> Result<Value> {
+            let a = pstats::browser::positional("do_read", args, 2)?;
+            pstats::browser::do_read(_interp, &a[0], &a[1])
+        }
+
+        fn do_reverse(args) -> Result<Value> {
+            let a = pstats::browser::positional("do_reverse", args, 2)?;
+            pstats::browser::stats_action(_interp, &a[0], "reverse_order", Value::int(0))
+        }
+
+        fn do_sort(args) -> Result<Value> {
+            let a = pstats::browser::positional("do_sort", args, 2)?;
+            pstats::browser::do_sort(_interp, &a[0], &a[1])
+        }
+
+        fn do_stats(args) -> Result<Value> {
+            let a = pstats::browser::positional("do_stats", args, 2)?;
+            pstats::browser::generic(_interp, &a[0], &Value::string("print_stats"), &a[1])
+        }
+
+        fn do_strip(args) -> Result<Value> {
+            let a = pstats::browser::positional("do_strip", args, 2)?;
+            pstats::browser::stats_action(_interp, &a[0], "strip_dirs", Value::none())
+        }
+
+        fn help_add(args) -> Result<Value> {
+            pstats::browser::help(_interp, "help_add", args, &["Add profile info from given file to current statistics object."], false)
+        }
+
+        fn help_callees(args) -> Result<Value> {
+            pstats::browser::help(_interp, "help_callees", args, &["Print callees statistics from the current stat object."], true)
+        }
+
+        fn help_callers(args) -> Result<Value> {
+            pstats::browser::help(_interp, "help_callers", args, &["Print callers statistics from the current stat object."], true)
+        }
+
+        fn help_EOF(args) -> Result<Value> {
+            pstats::browser::help(_interp, "help_EOF", args, &["Leave the profile browser."], false)
+        }
+
+        fn help_quit(args) -> Result<Value> {
+            pstats::browser::help(_interp, "help_quit", args, &["Leave the profile browser."], false)
+        }
+
+        fn help_read(args) -> Result<Value> {
+            pstats::browser::help(_interp, "help_read", args, &["Read in profile data from a specified file.", "Without argument, reload the current file."], false)
+        }
+
+        fn help_reverse(args) -> Result<Value> {
+            pstats::browser::help(_interp, "help_reverse", args, &["Reverse the sort order of the profiling report."], false)
+        }
+
+        fn help_sort(args) -> Result<Value> {
+            pstats::browser::help(_interp, "help_sort", args, &["Sort profile data according to specified keys.", "(Typing `sort' without arguments lists valid keys.)"], false)
+        }
+
+        fn help_stats(args) -> Result<Value> {
+            pstats::browser::help(_interp, "help_stats", args, &["Print statistics from the current stat object."], true)
+        }
+
+        fn help_strip(args) -> Result<Value> {
+            pstats::browser::help(_interp, "help_strip", args, &["Strip leading path information from filenames in the report."], false)
+        }
+
+        fn help_help(args) -> Result<Value> {
+            pstats::browser::help(_interp, "help_help", args, &["Show help for a given command."], false)
+        }
+
+        fn complete_sort(args) -> Result<Value> {
+            let a = args.get(1).map(|a| a.value.clone()).unwrap_or_else(Value::none);
+            pstats::browser::complete_sort(_interp, &a)
+        }
+
+        fn postcmd(args) -> Result<Value> {
+            let a = pstats::browser::positional("postcmd", args, 3)?;
+            pstats::browser::postcmd(_interp, a[1].clone())
+        }
     }
 
     /// Internal callback scheduled on the event loop thread by
@@ -120,6 +286,8 @@ expected_fns = (
     "symtable",
     "modulefinder",
     "pickletools",
+    "pickle",
+    "pstats",
     "this",
     "heapq",
     "wsgiref_simple_server",
@@ -131,6 +299,8 @@ for name in expected_fns:
     fn = getattr(_pyrust_cli, name)
     assert callable(fn), f"_pyrust_cli.{name} should be callable"
 
+import cmd
+assert issubclass(_pyrust_cli.ProfileBrowser, cmd.Cmd)
 assert isinstance(_pyrust_cli._AsyncioReplCallback, type)
 assert callable(_pyrust_cli._AsyncioReplCallback.__call__)
 "#;

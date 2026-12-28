@@ -15,6 +15,9 @@ use std::collections::{HashMap, HashSet};
 use indexmap::IndexMap;
 use pyrust_derive::pyrust_module;
 
+#[path = "pstats/browser.rs"]
+pub(crate) mod browser;
+
 use crate::error::{PyError, Result};
 use crate::interpreter::builtin_args::{
     OptValueRef, OptionalArg, PyNumber, PyPath, PyStr, PyValue, PyValueRef,
@@ -707,6 +710,13 @@ pub(crate) fn prepare_module(interp: &mut Interpreter, module: &Value) {
     }
 }
 
+/// `python -m pstats [profile ...]`, run by the private `_pyrust_cli` module.
+pub(crate) fn run_main(interp: &mut Interpreter) -> Result<Value> {
+    let cli = interp.load_module("_pyrust_cli")?;
+    let class = interp.get_attr(&cli, "ProfileBrowser")?;
+    browser::run(interp, class)
+}
+
 pyrust_module! {
     constants {
         "__all__" => Value::list(vec![
@@ -961,7 +971,8 @@ pyrust_module! {
             }
             if let Ok(path) = PyPath::try_from_value_with_interp(_interp, &arg.0, FN_NAME, "arg") {
                 let bytes = std::fs::read(path.as_path()).map_err(|e| {
-                    PyError::from_io_error(&e, Some(path.as_path().to_string_lossy().as_ref()))
+                    // CPython `open()`s the file: errno-based even on Windows.
+                    PyError::from_crt_io_error(&e, Some(path.as_path().to_string_lossy().as_ref()))
                 })?;
                 let loaded = marshal_load_stats(_interp, &bytes)?;
                 _interp.assign_attr(self_val.0.clone(), "stats", loaded)?;

@@ -34,6 +34,9 @@ pub(crate) enum MainModuleTarget {
         /// `sys.argv[0]` when it is not the virtual path.
         argv0: Option<String>,
     },
+    /// A native stdlib module without a command line: `runpy` runs its body
+    /// (and rejects the C ones).
+    Runpy,
 }
 
 /// Failure modes while resolving `pyrust -m <module>`.
@@ -1590,6 +1593,7 @@ impl Interpreter {
                     package: package_name.clone(),
                 })
             }
+            MainModuleTarget::Runpy => None,
             MainModuleTarget::Builtin { .. } => {
                 let spec_name = if !module_name.ends_with(".__main__")
                     && crate::builtin_modules::is_builtin_package(module_name)
@@ -2559,9 +2563,10 @@ impl Interpreter {
                     "No module named {module_name}.__main__; '{module_name}' is a package and cannot be directly executed"
                 )));
             }
-            return Err(MainModuleResolveError::Message(format!(
-                "No code object available for {module_name}"
-            )));
+            // Native stdlib modules without a command line: CPython runs the
+            // module body as `__main__`; `runpy` also reports the C ones
+            // (`math`, `sys`, ...) as having no code object.
+            return Ok(MainModuleTarget::Runpy);
         }
 
         let load_pkg_or_map_err = |interp: &mut Self,

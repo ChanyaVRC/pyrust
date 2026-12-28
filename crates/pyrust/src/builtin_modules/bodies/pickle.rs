@@ -282,6 +282,68 @@ pub(crate) fn post_load_init(
     Ok(())
 }
 
+/// `python -m pickle [-t] [-v] [pickle_file ...]`, run by the private
+/// `_pyrust_cli` module.
+pub(crate) fn run_main(interp: &mut Interpreter) -> Result<Value> {
+    use crate::builtin_modules::bz2::support::{call, method};
+    use crate::builtin_modules::cli_support::{Parser, field, flag, sys_attr, text};
+
+    let parser = Parser::new(
+        interp,
+        &[("description", text("display contents of the pickle files"))],
+    )?;
+    parser.add(
+        interp,
+        &["pickle_file"],
+        &[("nargs", text("*")), ("help", text("the pickle file"))],
+    )?;
+    parser.add(
+        interp,
+        &["-t", "--test"],
+        &[
+            ("action", text("store_true")),
+            ("help", text("run self-test suite")),
+        ],
+    )?;
+    parser.add(
+        interp,
+        &["-v"],
+        &[
+            ("action", text("store_true")),
+            ("help", text("run verbosely; only affects self-test run")),
+        ],
+    )?;
+    let args = parser.parse(interp, None)?;
+
+    if flag(interp, &args, "test")? {
+        // `pickle._test()`: `doctest.testmod()`, which reads `-v` from `sys.argv`.
+        let doctest = interp.load_module("doctest")?;
+        return method(interp, &doctest, "testmod", &[]);
+    }
+    let files = field(interp, &args, "pickle_file")?;
+    let files = interp.collect_iterable(&files)?;
+    if files.is_empty() {
+        return parser.print_help(interp);
+    }
+    let pickle = interp.load_module("pickle")?;
+    let load = interp.get_attr(&pickle, "load")?;
+    let pprint = interp.load_module("pprint")?;
+    for file in files {
+        let obj = if file.as_str() == Some("-") {
+            let stdin = sys_attr(interp, "stdin")?;
+            let buffer = interp.get_attr(&stdin, "buffer")?;
+            call(interp, load.clone(), &[buffer])?
+        } else {
+            let f = call(interp, Value::builtin_function("open"), &[file, text("rb")])?;
+            let loaded = call(interp, load.clone(), std::slice::from_ref(&f));
+            method(interp, &f, "close", &[])?;
+            loaded?
+        };
+        method(interp, &pprint, "pprint", &[obj])?;
+    }
+    Ok(Value::none())
+}
+
 pyrust_module! {
     constants {
         "__doc__" => Value::string(crate::builtin_modules::_pickle::docs::PICKLE_MODULE_DOC),
