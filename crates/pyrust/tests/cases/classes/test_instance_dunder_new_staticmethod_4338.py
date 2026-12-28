@@ -47,3 +47,9 @@ try:
     p.__new__(1)
 except TypeError as e:
     print("TypeError", e)
+
+# Repeated execution of the same site must not install an instance-binding cache.
+for i in range(3):
+    print(type(c.__new__(C, i)).__name__)
+    g = c.__new__
+    print(type(g).__name__, g is C.__new__)

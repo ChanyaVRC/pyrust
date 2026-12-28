@@ -271,7 +271,7 @@ fn class_obj_cache_value(class: &Rc<RefCell<PyClass>>, name: &str, value: Value)
 /// lookup path. The cache implementation only translates this typed plan into
 /// its bytecode-local state.
 pub(crate) fn read_attribute_cache_plan(target: &Value, name: &str) -> ReadAttributeCachePlan {
-    if matches!(name, "__class__" | "__dict__") {
+    if matches!(name, "__class__" | "__dict__" | "__new__") {
         return ReadAttributeCachePlan::Uncacheable;
     }
 
