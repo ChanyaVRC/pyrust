@@ -156,7 +156,7 @@ fn read_win_handle(handle: windows_sys::Win32::Foundation::HANDLE, n: i64) -> Re
     use windows_sys::Win32::Storage::FileSystem::ReadFile;
 
     let to_read = (n as usize).min(u32::MAX as usize);
-    let mut buf = vec![0u8; to_read];
+    let mut buf = pyrust_builtins::bytes::zeroed_bytes(to_read)?;
     let mut bytes_read: u32 = 0;
     // SAFETY: `handle` is open for the duration of this call and `buf` has length `to_read`.
     let ok = unsafe {
@@ -785,7 +785,7 @@ pub(super) fn read_fd(fd: i64, n: i64) -> Result<Value> {
     {
         let mut table = FD_TABLE.lock().unwrap_or_else(|e| e.into_inner());
         if let Some(file) = table.get_mut(&fd) {
-            let mut buf = vec![0u8; n as usize];
+            let mut buf = pyrust_builtins::bytes::zeroed_bytes(n as usize)?;
             let count = file
                 .read(&mut buf)
                 .map_err(|e| PyError::from_io_error(&e, None))?;
@@ -798,7 +798,7 @@ pub(super) fn read_fd(fd: i64, n: i64) -> Result<Value> {
             if fd < 0 || fd > i32::MAX as i64 {
                 return Err(PyError::from_io_error(&ebadf_error(), None));
             }
-            let mut buf = vec![0u8; n as usize];
+            let mut buf = pyrust_builtins::bytes::zeroed_bytes(n as usize)?;
             // SAFETY: `buf` is valid for `n` bytes.
             let rc = unsafe { libc::read(fd as libc::c_int, buf.as_mut_ptr().cast(), buf.len()) };
             if rc < 0 {

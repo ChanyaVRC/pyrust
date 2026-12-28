@@ -641,7 +641,7 @@ impl Core {
         if n <= current_size {
             return Ok(self.read_fast(n));
         }
-        let mut out = vec![0u8; n as usize];
+        let mut out = pyrust_builtins::bytes::zeroed_bytes(n as usize)?;
         let mut remaining = n;
         let mut written = 0i64;
         if current_size > 0 {
@@ -1051,7 +1051,7 @@ fn build(
         raw_fileio,
         readable: kind != Kind::Writer,
         writable: kind != Kind::Reader,
-        buffer: Some(vec![0u8; buffer_size as usize]),
+        buffer: Some(pyrust_builtins::bytes::zeroed_bytes(buffer_size as usize)?),
         buffer_size,
         buffer_mask,
         pos: 0,
@@ -1208,7 +1208,7 @@ pub(super) fn read1(interp: &mut Interpreter, args: &[ExpandedCallArg]) -> Resul
             core.flush_and_rewind(interp)?;
         }
         core.reset_read_buf();
-        let mut out = vec![0u8; n as usize];
+        let mut out = pyrust_builtins::bytes::zeroed_bytes(n as usize)?;
         let r = core.raw_read(interp, &mut out)?.unwrap_or(0);
         out.truncate(r);
         Ok(Value::bytes(out))
@@ -1490,7 +1490,7 @@ pub(crate) fn read_chunk(
                 core.flush_and_rewind(interp)?;
             }
             core.reset_read_buf();
-            let mut out = vec![0u8; size as usize];
+            let mut out = pyrust_builtins::bytes::zeroed_bytes(size as usize)?;
             let r = core.raw_read(interp, &mut out)?.unwrap_or(0);
             out.truncate(r);
             Ok(out)

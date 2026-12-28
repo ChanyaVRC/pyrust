@@ -89,6 +89,15 @@ fn extract_width(args: &[Value], method: &str) -> Result<i64> {
     }
 }
 
+/// Empty buffer with room for `width` bytes; an unallocatable width raises
+/// `MemoryError` instead of aborting (#4325).
+fn padded_buffer(width: usize) -> Result<Vec<u8>> {
+    let mut out = Vec::new();
+    out.try_reserve_exact(width)
+        .map_err(|_| PyError::named("MemoryError", String::new()))?;
+    Ok(out)
+}
+
 fn bytes_center(bytes: &[u8], args: &[Value]) -> Result<Value> {
     let width = extract_width(args, "center")?;
     let fill = extract_fill_byte(args, 1, "center")?;
@@ -101,7 +110,7 @@ fn bytes_center(bytes: &[u8], args: &[Value]) -> Result<Value> {
     // CPython formula: left = marg/2 + (marg & width & 1)
     let left = marg / 2 + (marg & width & 1);
     let right = marg - left;
-    let mut out = Vec::with_capacity(width);
+    let mut out = padded_buffer(width)?;
     out.extend(std::iter::repeat_n(fill, left));
     out.extend_from_slice(bytes);
     out.extend(std::iter::repeat_n(fill, right));
@@ -116,7 +125,7 @@ fn bytes_ljust(bytes: &[u8], args: &[Value]) -> Result<Value> {
         return Ok(Value::bytes(bytes.to_vec()));
     }
     let width = width as usize;
-    let mut out = Vec::with_capacity(width);
+    let mut out = padded_buffer(width)?;
     out.extend_from_slice(bytes);
     out.extend(std::iter::repeat_n(fill, width - len));
     Ok(Value::bytes(out))
@@ -130,7 +139,7 @@ fn bytes_rjust(bytes: &[u8], args: &[Value]) -> Result<Value> {
         return Ok(Value::bytes(bytes.to_vec()));
     }
     let width = width as usize;
-    let mut out = Vec::with_capacity(width);
+    let mut out = padded_buffer(width)?;
     out.extend(std::iter::repeat_n(fill, width - len));
     out.extend_from_slice(bytes);
     Ok(Value::bytes(out))
@@ -157,7 +166,7 @@ fn bytes_zfill(bytes: &[u8], args: &[Value]) -> Result<Value> {
     }
     let width = width as usize;
     let pad = width - len;
-    let mut out = Vec::with_capacity(width);
+    let mut out = padded_buffer(width)?;
     // If the first byte is '+' or '-', keep it at the front and pad after it.
     if len > 0 && (bytes[0] == b'+' || bytes[0] == b'-') {
         out.push(bytes[0]);
