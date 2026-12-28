@@ -34,8 +34,9 @@ pub(crate) enum MainModuleTarget {
         /// `sys.argv[0]` when it is not the virtual path.
         argv0: Option<String>,
     },
-    /// A native stdlib module without a command line: `runpy` runs its body
-    /// (and rejects the C ones).
+    /// A module `runpy` resolves and runs: one only an archive on `sys.path`
+    /// (`sys.path_hooks`) can find, or a native stdlib module without a
+    /// command line (`runpy` also rejects the C ones).
     Runpy,
 }
 
@@ -173,6 +174,25 @@ fn find_filesystem_module_in_dir(
         });
     }
     None
+}
+
+/// Whether `entry`, or one of its ancestors, is a regular file: an archive
+/// (optionally followed by a path inside it) `zipimport.zipimporter` claims.
+fn entry_names_archive(entry: &str) -> bool {
+    let mut probe = if entry.is_empty() {
+        std::path::Path::new(".")
+    } else {
+        std::path::Path::new(entry)
+    };
+    loop {
+        match std::fs::metadata(probe) {
+            Ok(metadata) => return metadata.is_file(),
+            Err(_) => match probe.parent() {
+                Some(parent) if !parent.as_os_str().is_empty() => probe = parent,
+                _ => return false,
+            },
+        }
+    }
 }
 
 /// Locate a filesystem package (`<dir>/<leaf>/__init__.py`) or module
@@ -656,21 +676,7 @@ impl Interpreter {
         if !sys_module.borrow().has_deferred_init() {
             return Ok(false);
         }
-        let mut probe = if entry.is_empty() {
-            std::path::Path::new(".")
-        } else {
-            std::path::Path::new(entry)
-        };
-        let names_archive = loop {
-            match std::fs::metadata(probe) {
-                Ok(metadata) => break metadata.is_file(),
-                Err(_) => match probe.parent() {
-                    Some(parent) if !parent.as_os_str().is_empty() => probe = parent,
-                    _ => break false,
-                },
-            }
-        };
-        if !names_archive {
+        if !entry_names_archive(entry) {
             return Ok(true);
         }
         crate::builtin_modules::post_load_deferred(self, sys_module, None)?;
@@ -2514,6 +2520,24 @@ impl Interpreter {
     /// importing any parent package (and the package itself when running
     /// `<pkg>/__main__.py`) into `sys.modules` so relative imports work.
     pub(crate) fn resolve_module_for_main(
+        &mut self,
+        module_name: &str,
+    ) -> std::result::Result<MainModuleTarget, MainModuleResolveError> {
+        let resolved = self.resolve_filesystem_module_for_main(module_name);
+        // shortcut: directories are searched before archives whatever their
+        // `sys.path` order; upgrade by walking `sys.path` entries in order.
+        if matches!(resolved, Err(MainModuleResolveError::Message(_)))
+            && self
+                .user_module_search_dirs()
+                .iter()
+                .any(|dir| entry_names_archive(&dir.to_string_lossy()))
+        {
+            return Ok(MainModuleTarget::Runpy);
+        }
+        resolved
+    }
+
+    fn resolve_filesystem_module_for_main(
         &mut self,
         module_name: &str,
     ) -> std::result::Result<MainModuleTarget, MainModuleResolveError> {
