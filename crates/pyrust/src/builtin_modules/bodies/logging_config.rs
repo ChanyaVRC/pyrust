@@ -1376,7 +1376,17 @@ pyrust_module! {
             config: PyValue,
         ) -> Result<Value> {
             let cfg = config.0;
-            if dict_get_opt(_interp, &cfg, "()")?.is_some() {
+            if let Some(factory) = dict_get_opt(_interp, &cfg, "()")? {
+                let first = call_method(_interp, self_val.0, "configure_custom", std::slice::from_ref(&cfg));
+                // `logging.Formatter` and its subclasses take `fmt`, not `format`:
+                // retry with the old name (CPython 3.12 does the same).
+                let Err(error) = &first else { return first };
+                if !error.class_name_is("TypeError") || !format!("{error}").contains("'format'") {
+                    return first;
+                }
+                let fmt = call_method(_interp, &cfg, "pop", &[Value::string("format")])?;
+                call_method(_interp, &cfg, "__setitem__", &[Value::string("fmt"), fmt])?;
+                call_method(_interp, &cfg, "__setitem__", &[Value::string("()"), factory])?;
                 return call_method(_interp, self_val.0, "configure_custom", &[cfg]);
             }
             let fmt = dict_get_opt(_interp, &cfg, "format")?.unwrap_or_else(Value::none);
