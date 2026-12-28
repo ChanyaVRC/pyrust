@@ -2532,6 +2532,26 @@ pub(crate) fn with_code_state<R>(value: &Value, f: impl FnOnce(&CodeState) -> R)
         .flatten()
 }
 
+thread_local! {
+    static SYNTAX_WARNINGS_MUTED: Cell<bool> = const { Cell::new(false) };
+}
+
+/// While alive, compile-time `SyntaxWarning`s are dropped (restores the prior
+/// state on drop, so an error exit cannot leave them muted).
+pub(crate) struct MuteSyntaxWarnings(bool);
+
+impl MuteSyntaxWarnings {
+    pub(crate) fn new() -> Self {
+        Self(SYNTAX_WARNINGS_MUTED.replace(true))
+    }
+}
+
+impl Drop for MuteSyntaxWarnings {
+    fn drop(&mut self) {
+        SYNTAX_WARNINGS_MUTED.set(self.0);
+    }
+}
+
 /// Forward a compile-time `SyntaxWarning` to the `warnings` module.
 pub(crate) fn emit_syntax_warning_via_module(
     interp: &mut Interpreter,
@@ -2539,6 +2559,9 @@ pub(crate) fn emit_syntax_warning_via_module(
     filename: &str,
     lineno: i64,
 ) -> Result<()> {
+    if SYNTAX_WARNINGS_MUTED.get() {
+        return Ok(());
+    }
     crate::builtin_modules::warnings::emit_syntax_warning(interp, msg, filename, lineno)
 }
 

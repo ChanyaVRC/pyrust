@@ -217,3 +217,31 @@ fn same_shape_code_with_other_constants_is_not_swapped_across_processes() {
     );
     assert_eq!(out, "B ('A',)");
 }
+
+/// The `SyntaxWarning` for `"\d"` belongs to `compile()`; CPython's
+/// `marshal.loads` never reparses, so it neither warns nor fails `-W error`.
+#[test]
+fn loading_never_replays_syntax_warnings() {
+    let dir = Scratch::new("warn");
+    run_ok(
+        &dir.0,
+        "import marshal\n\
+         open('code.bin', 'wb').write(marshal.dumps(compile('s = \"\\\\d\"\\n', 'w.py', 'exec')))",
+    );
+    let read = "import marshal\n\
+                ns = {}\n\
+                with open('code.bin', 'rb') as f:\n\
+                \x20   exec(marshal.loads(f.read()), ns)\n\
+                print(ns['s'])";
+    for flags in [&[][..], &["-W", "error"][..]] {
+        let out = Command::new(env!("CARGO_BIN_EXE_pyrust"))
+            .current_dir(&dir.0)
+            .args(flags)
+            .args(["-c", read])
+            .output()
+            .expect("run pyrust");
+        assert!(out.status.success(), "{flags:?}: {out:?}");
+        assert_eq!(String::from_utf8_lossy(&out.stdout).trim(), "\\d");
+        assert!(out.stderr.is_empty(), "{flags:?}: {out:?}");
+    }
+}
