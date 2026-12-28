@@ -1941,6 +1941,24 @@ impl Interpreter {
             _ => (None, name),
         };
 
+        // CPython's `_find_and_load_unlocked` imports the parent before
+        // consulting `sys.meta_path`, so finders the parent appends while it
+        // executes (`six.moves`, `setuptools.extern`) are part of the snapshot.
+        if let Some(parent) = parent_name
+            && self.lookup_internal_import_registry(parent).is_none()
+            && self.lookup_import_registry(parent)?.is_none()
+        {
+            self.load_module(parent)?;
+            if let Some(cached) =
+                validate_import_cache_entry(name, self.lookup_internal_import_registry(name))?
+            {
+                return Ok(cached);
+            }
+            if let Some(cached) = self.lookup_sys_modules(name)? {
+                return Ok(cached);
+            }
+        }
+
         // 1. Consult the `sys.meta_path` finders placed before CPython's
         // default ones (all of them when the defaults were removed) BEFORE
         // built-in or default filesystem lookup (PEP 451 / CPython 3.12).
