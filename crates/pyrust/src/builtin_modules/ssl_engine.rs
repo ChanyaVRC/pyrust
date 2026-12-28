@@ -421,9 +421,14 @@ impl SslContextState {
     }
 
     pub(crate) fn load_default_certs(&mut self) {
-        self.use_webpki_roots = true;
-        let native = rustls_native_certs::load_native_certs();
-        for cert in native.certs {
+        self.add_native_certs(rustls_native_certs::load_native_certs().certs);
+    }
+
+    /// Trust the OS store; the bundled `webpki-roots` are only a fallback for
+    /// hosts whose store is empty, so CAs the OS removed stay untrusted.
+    fn add_native_certs(&mut self, certs: Vec<CertificateDer<'static>>) {
+        self.use_webpki_roots = certs.is_empty();
+        for cert in certs {
             if !self.ca_certs.iter().any(|c| c.as_ref() == cert.as_ref()) {
                 self.ca_certs.push(cert);
             }
@@ -2258,10 +2263,17 @@ fn sha256(data: &[u8]) -> Vec<u8> {
 }
 
 /// 32 random bytes, the size of OpenSSL session ids.
-pub(crate) fn random_session_id() -> Vec<u8> {
+pub(crate) fn random_session_id() -> Result<Vec<u8>> {
+    session_id_with(getrandom::getrandom)
+}
+
+/// A failed CSPRNG is an `OSError`, never an all-zero (guessable) id.
+fn session_id_with(
+    fill: impl FnOnce(&mut [u8]) -> std::result::Result<(), getrandom::Error>,
+) -> Result<Vec<u8>> {
     let mut id = vec![0u8; 32];
-    let _ = getrandom::getrandom(&mut id);
-    id
+    fill(&mut id).map_err(|e| PyError::named("OSError", format!("getrandom failed: {e}")))?;
+    Ok(id)
 }
 
 /// An `OSError` for a failed C `fopen()`: CPython opens keylog and DH
@@ -2367,7 +2379,7 @@ impl ProducesTickets for TicketStore {
     }
 
     fn encrypt(&self, plain: &[u8]) -> Option<Vec<u8>> {
-        let handle = random_session_id();
+        let handle = random_session_id().ok()?;
         let mut tickets = lock(&self.tickets);
         if tickets.len() >= MAX_STORED_TICKETS {
             tickets.pop_front();
@@ -2953,5 +2965,30 @@ pub(crate) fn sock_accept(
                 }
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn webpki_roots_are_only_a_fallback_for_an_empty_os_store() {
+        let mut ctx = SslContextState::new(PROTOCOL_TLS_CLIENT).unwrap();
+        ctx.add_native_certs(vec![CertificateDer::from(vec![1, 2, 3])]);
+        assert!(!ctx.use_webpki_roots);
+        assert_eq!(ctx.ca_certs.len(), 1);
+
+        let mut empty = SslContextState::new(PROTOCOL_TLS_CLIENT).unwrap();
+        empty.add_native_certs(Vec::new());
+        assert!(empty.use_webpki_roots);
+        assert!(empty.build_root_store().roots.len() >= webpki_roots::TLS_SERVER_ROOTS.len());
+    }
+
+    #[test]
+    fn session_id_propagates_csprng_failure() {
+        let err = session_id_with(|_| Err(getrandom::Error::UNSUPPORTED)).unwrap_err();
+        assert!(err.to_string().contains("OSError"), "{err}");
+        assert_eq!(random_session_id().unwrap().len(), 32);
     }
 }

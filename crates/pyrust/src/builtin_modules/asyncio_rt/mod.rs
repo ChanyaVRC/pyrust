@@ -16,6 +16,7 @@ use std::sync::LazyLock;
 use std::time::Instant;
 
 use pyrust_core::{GcTraverse, GcVisitor};
+use rustc_hash::FxHashMap;
 
 use crate::builtin_modules::macros::native_state::{
     NativeGcTraverse, has_native_state, set_native_state_traced, try_with_native_state,
@@ -58,7 +59,11 @@ pyrust_core::gil_local! {
     static TASK_NAME_COUNTER: Cell<u64> = const { Cell::new(0) };
     /// Active (not-yet-finished) Tasks across loops (weak refs, matching
     /// CPython's `weakref.WeakSet` so orphaned pending tasks can be finalized).
-    static SCHEDULED_TASKS: RefCell<Vec<Weak<RefCell<PyInstance>>>> = const { RefCell::new(Vec::new()) };
+    /// Keyed by pointer address; the value carries a registration sequence
+    /// number so `all_tasks_for_loop` can keep registration order.
+    static SCHEDULED_TASKS: RefCell<FxHashMap<usize, (u64, Weak<RefCell<PyInstance>>)>> = RefCell::new(FxHashMap::default());
+    /// Next registration sequence number for `SCHEDULED_TASKS`.
+    static TASK_SEQ: Cell<u64> = const { Cell::new(0) };
     /// Currently executing Task per loop identity (`loop_id -> Task`).
     static CURRENT_TASKS: RefCell<Vec<(usize, Value)>> = const { RefCell::new(Vec::new()) };
     /// Unique sentinel object for `asyncio.coroutines._is_coroutine`.
@@ -149,13 +154,22 @@ pub(crate) fn register_task(task: Value) {
     let ValueKind::PyInstance(rc) = task.kind() else {
         return;
     };
-    let ptr = Rc::as_ptr(rc);
+    let ptr = Rc::as_ptr(rc) as usize;
     let weak = Rc::downgrade(rc);
     SCHEDULED_TASKS.with(|c| {
-        let mut list = c.borrow_mut();
-        list.retain(|w| w.strong_count() > 0);
-        if !list.iter().any(|w| w.as_ptr() == ptr) {
-            list.push(weak);
+        let mut map = c.borrow_mut();
+        // Prune dead weaks only when the table is about to grow: amortized O(1),
+        // and orphaned tasks' allocations are still released.
+        if map.len() == map.capacity() {
+            map.retain(|_, (_, w)| w.strong_count() > 0);
+        }
+        // A dead entry may share the address; `or_insert_with` would keep it stale.
+        if map.get(&ptr).is_none_or(|(_, w)| w.strong_count() == 0) {
+            let seq = TASK_SEQ.with(|s| {
+                s.set(s.get() + 1);
+                s.get()
+            });
+            map.insert(ptr, (seq, weak));
         }
     });
 }
@@ -163,8 +177,7 @@ pub(crate) fn register_task(task: Value) {
 pub(crate) fn unregister_task(task: &Value) {
     let tid = value_id(task);
     SCHEDULED_TASKS.with(|c| {
-        c.borrow_mut()
-            .retain(|w| w.strong_count() > 0 && w.as_ptr() as usize != tid);
+        c.borrow_mut().remove(&tid);
     });
 }
 
@@ -174,7 +187,7 @@ pub(crate) fn clear_loop_tasks(loop_val: &Value) {
         c.borrow_mut().retain(|(id, _)| *id != lid);
     });
     SCHEDULED_TASKS.with(|c| {
-        c.borrow_mut().retain(|w| {
+        c.borrow_mut().retain(|_, (_, w)| {
             let Some(rc) = w.upgrade() else {
                 return false;
             };
@@ -266,17 +279,20 @@ pub(crate) fn current_task_for_loop(loop_val: &Value) -> Option<Value> {
 
 pub(crate) fn all_tasks_for_loop(loop_val: &Value) -> Vec<Value> {
     SCHEDULED_TASKS.with(|c| {
-        let mut list = c.borrow_mut();
-        list.retain(|w| w.strong_count() > 0);
-        list.iter()
-            .filter_map(|w| w.upgrade().map(Value::py_instance))
-            .filter(|t| {
+        let mut map = c.borrow_mut();
+        map.retain(|_, (_, w)| w.strong_count() > 0);
+        let mut live: Vec<(u64, Value)> = map
+            .values()
+            .filter_map(|(seq, w)| w.upgrade().map(|rc| (*seq, Value::py_instance(rc))))
+            .filter(|(_, t)| {
                 with_native_state::<FutureState, _>(t, "Task", |st| {
                     Ok(same_object(&st.loop_val, loop_val) && !st.is_done())
                 })
                 .unwrap_or(false)
             })
-            .collect()
+            .collect();
+        live.sort_unstable_by_key(|(seq, _)| *seq);
+        live.into_iter().map(|(_, t)| t).collect()
     })
 }
 

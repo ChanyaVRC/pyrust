@@ -10,7 +10,7 @@
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 
-use super::random_hex;
+use super::{os_error, random_hex};
 use crate::error::{PyError, Result};
 
 struct MappingRaw {
@@ -103,11 +103,11 @@ impl OsSharedMem {
             None => {
                 #[cfg(windows)]
                 {
-                    format!("wnsm_{}", random_hex(4))
+                    format!("wnsm_{}", random_hex(4).map_err(os_error)?)
                 }
                 #[cfg(unix)]
                 {
-                    format!("psm_{}", random_hex(4))
+                    format!("psm_{}", random_hex(4).map_err(os_error)?)
                 }
             }
         };

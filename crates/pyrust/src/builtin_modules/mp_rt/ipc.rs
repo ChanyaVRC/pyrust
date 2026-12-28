@@ -15,7 +15,7 @@ use std::thread;
 use std::time::{Duration, Instant};
 
 use super::broker::{BrokerEndpoint, register_pipe_relay};
-use super::{SHUTDOWN_POLL_SLICE, call_pos, random_bytes};
+use super::{SHUTDOWN_POLL_SLICE, call_pos, os_error, random_bytes};
 use crate::error::{PyError, Result};
 use crate::interpreter::{Interpreter, current_thread_is_daemon_worker};
 use crate::value::{Value, ValueKind};
@@ -551,7 +551,7 @@ impl ListenerCore {
                         temp_addr_file: None,
                     }))
                 } else {
-                    let name = arbitrary_address_str(&fam);
+                    let name = arbitrary_address_str(&fam)?;
                     Self::bind(Some(ListenerAddress::Named(name)), Some(fam), authkey)
                 }
             }
@@ -691,7 +691,7 @@ pub(crate) fn deliver_challenge_core(
     conn: &ConnectionCore,
     authkey: &[u8],
 ) -> Result<()> {
-    let msg_raw = random_bytes(MESSAGE_LENGTH);
+    let msg_raw = random_bytes(MESSAGE_LENGTH).map_err(os_error)?;
     let mut challenge_payload = Vec::with_capacity(CHALLENGE.len() + 8 + msg_raw.len());
     challenge_payload.extend_from_slice(CHALLENGE);
     challenge_payload.extend_from_slice(b"{sha256}");
@@ -775,9 +775,9 @@ pub(crate) fn address_type_str(addr: &str) -> &'static str {
     }
 }
 
-pub(crate) fn arbitrary_address_str(family: &str) -> String {
-    let suffix = super::random_hex(6);
-    match family {
+pub(crate) fn arbitrary_address_str(family: &str) -> Result<String> {
+    let suffix = super::random_hex(6).map_err(os_error)?;
+    Ok(match family {
         "AF_PIPE" => format!(r"\\.\pipe\pyc-{}-{}-{}", std::process::id(), 0, suffix),
         "AF_UNIX" => {
             let mut p = std::env::temp_dir();
@@ -785,7 +785,7 @@ pub(crate) fn arbitrary_address_str(family: &str) -> String {
             p.to_string_lossy().into_owned()
         }
         _ => "127.0.0.1:0".to_string(),
-    }
+    })
 }
 
 fn named_address_rendezvous_path(addr: &str) -> std::path::PathBuf {

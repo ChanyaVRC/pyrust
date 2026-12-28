@@ -1226,7 +1226,7 @@ fn ssl_object_do_handshake_impl(interp: &mut Interpreter, self_val: &Value) -> R
             .unwrap_or(0);
             if st.fallback_session.is_none() {
                 let id = if st.server_side {
-                    ssl_engine::random_session_id()
+                    ssl_engine::random_session_id()?
                 } else {
                     Vec::new()
                 };
@@ -1497,7 +1497,7 @@ fn ssl_socket_do_handshake_impl(interp: &mut Interpreter, self_val: &Value) -> R
             .unwrap_or(0);
             if st.fallback_session.is_none() {
                 let id = if st.server_side {
-                    ssl_engine::random_session_id()
+                    ssl_engine::random_session_id()?
                 } else {
                     Vec::new()
                 };

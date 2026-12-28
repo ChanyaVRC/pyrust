@@ -10,7 +10,7 @@ use crate::builtin_modules::mp_rt::broker::BrokerEndpoint;
 use crate::builtin_modules::mp_rt::sync::{
     RECURSIVE_MUTEX, SEM_VALUE_MAX, SEMAPHORE, SyncCore, SyncHandle,
 };
-use crate::builtin_modules::mp_rt::{parse_timeout, random_hex};
+use crate::builtin_modules::mp_rt::{os_error, parse_timeout, random_hex};
 use crate::error::{PyError, Result};
 use crate::interpreter::ExpandedCallArg;
 use crate::interpreter::builtin_args::{
@@ -95,7 +95,7 @@ pyrust_module! {
             }
             let sem_name = match name.as_value() {
                 Some(nv) if !nv.is_none() => nv.as_str().map(str::to_owned),
-                _ => Some(format!("/mp-{}", random_hex(6))),
+                _ => Some(format!("/mp-{}", random_hex(6).map_err(os_error)?)),
             };
             let core = SyncCore::new_semlock(k, v, mv);
             set_state(

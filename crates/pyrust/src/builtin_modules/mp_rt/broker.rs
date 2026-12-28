@@ -145,7 +145,7 @@ fn ensure_broker() -> std::io::Result<Arc<BrokerInner>> {
 
     let listener = TcpListener::bind("127.0.0.1:0")?;
     let addr = listener.local_addr()?;
-    let token = random_token_16();
+    let token = random_token_16()?;
     let entries: Arc<Mutex<HashMap<u64, Arc<BrokerEntry>>>> = Arc::new(Mutex::new(HashMap::new()));
 
     let broker = Arc::new(BrokerInner {
