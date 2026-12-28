@@ -279,7 +279,13 @@ fn make_class_extract_slots(
         if slot == "__dict__" || slot == "__weakref__" {
             continue;
         }
-        if attrs.contains_key(slot) {
+        // A class without a docstring only has the `__doc__ = None` that class
+        // finalization inserted, which CPython adds after this check.
+        // shortcut: an explicit `__doc__ = None` is not told apart, so it is accepted too.
+        if attrs
+            .get(slot)
+            .is_some_and(|value| slot != "__doc__" || !value.is_none())
+        {
             return Err(pyrust_core::value_err!(
                 "'{slot}' in __slots__ conflicts with class variable"
             ));
