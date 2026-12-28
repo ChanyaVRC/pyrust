@@ -86,7 +86,7 @@ pub(super) fn getenv(args: &[ExpandedCallArg], fn_name: &str) -> Result<Value> {
     let default = default_value.unwrap_or_else(Value::none);
 
     let _guard = ENV_LOCK.lock().unwrap_or_else(|error| error.into_inner());
-    match std::env::var_os(&key) {
+    match environ_lookup(&key) {
         Some(value) => Ok(Value::string(value.to_string_lossy())),
         None => Ok(default),
     }
@@ -110,17 +110,27 @@ fn env_str_or_bytes(value: &Value, fn_name: &str, what: &str) -> Result<String> 
 /// Windows allows a leading `=` (hidden `=C:` names); POSIX rejects any `=`.
 fn validate_env_name(key: &str) -> Result<()> {
     let eq_scan = if cfg!(windows) {
-        key.get(1..)
+        key.strip_prefix('=').unwrap_or(key)
     } else {
-        Some(key)
+        key
     };
-    if key.is_empty() || key.contains('\0') || eq_scan.is_some_and(|rest| rest.contains('=')) {
+    if key.is_empty() || key.contains('\0') || eq_scan.contains('=') {
         return Err(PyError::named(
             "ValueError",
             "illegal environment variable name".to_string(),
         ));
     }
     Ok(())
+}
+
+/// The value `os.environ` exposes for `key`: invalid names are absent and, as in
+/// CPython (`nt.environ` skips them), Windows' hidden `=C:` variables are too.
+/// The caller holds `ENV_LOCK`.
+fn environ_lookup(key: &str) -> Option<std::ffi::OsString> {
+    if validate_env_name(key).is_err() || (cfg!(windows) && key.starts_with('=')) {
+        return None;
+    }
+    std::env::var_os(key)
 }
 
 fn validate_env_pair(key: &str, value: &str) -> Result<()> {
@@ -324,7 +334,7 @@ pub(super) fn get_exec_path(interp: &mut Interpreter, env: Option<&Value>) -> Re
 pub(super) fn environ_getitem(args: &[ExpandedCallArg], fn_name: &str) -> Result<Value> {
     let key = require_key_arg(fn_name, args)?;
     let _guard = ENV_LOCK.lock().unwrap_or_else(|error| error.into_inner());
-    match std::env::var_os(&key).filter(|_| validate_env_name(&key).is_ok()) {
+    match environ_lookup(&key) {
         Some(value) => Ok(Value::string(value.to_string_lossy())),
         None => Err(PyError::key_error(Value::string(key))),
     }
@@ -377,7 +387,11 @@ pub(super) fn environ_delitem(
     #[cfg(not(unix))]
     interp.emit_audit_event_with("os.unsetenv", |_| Ok([Value::string(&key)]))?;
     let _guard = ENV_LOCK.lock().unwrap_or_else(|error| error.into_inner());
-    if std::env::var_os(&key).is_none() {
+    // CPython's `unsetenv` rejects a leading `=` on Windows before `_data` is consulted.
+    if cfg!(windows) && key.starts_with('=') {
+        return Err(PyError::from_errno(22, None));
+    }
+    if environ_lookup(&key).is_none() {
         return Err(PyError::key_error(Value::string(key)));
     }
     // SAFETY: the presence check and mutation are serialized by `ENV_LOCK`.
@@ -388,9 +402,7 @@ pub(super) fn environ_delitem(
 pub(super) fn environ_contains(args: &[ExpandedCallArg], fn_name: &str) -> Result<Value> {
     let key = require_key_arg(fn_name, args)?;
     let _guard = ENV_LOCK.lock().unwrap_or_else(|error| error.into_inner());
-    Ok(Value::bool_(
-        validate_env_name(&key).is_ok() && std::env::var_os(&key).is_some(),
-    ))
+    Ok(Value::bool_(environ_lookup(&key).is_some()))
 }
 
 pub(super) fn environ_iter(args: &[ExpandedCallArg], fn_name: &str) -> Result<Value> {
@@ -443,7 +455,7 @@ pub(super) fn environ_get(args: &[ExpandedCallArg], fn_name: &str) -> Result<Val
         .unwrap_or_else(Value::none);
 
     let _guard = ENV_LOCK.lock().unwrap_or_else(|error| error.into_inner());
-    match std::env::var_os(&key) {
+    match environ_lookup(&key) {
         Some(value) => Ok(Value::string(value.to_string_lossy())),
         None => Ok(default),
     }

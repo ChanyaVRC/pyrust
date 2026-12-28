@@ -50,3 +50,44 @@ fn equals_inside_a_name_is_rejected_without_panicking() {
          ValueError illegal environment variable name"
     );
 }
+
+#[test]
+fn multibyte_leading_char_and_embedded_equals_follow_cpython() {
+    let out = run("import os\n\
+         def t(f):\n\
+        \x20   try: print(repr(f()))\n\
+        \x20   except BaseException as e: print(type(e).__name__, e)\n\
+         t(lambda: os.environ.__setitem__('é=B', '1'))\n\
+         t(lambda: os.putenv('é=B', '1'))\n\
+         os.environ['A'] = 'B=C'\n\
+         t(lambda: ('A=B' in os.environ, os.environ.get('A=B'), os.getenv('A=B'), os.environ['A']))\n\
+         t(lambda: os.environ['A=B'])\n\
+         t(lambda: os.environ.pop('A=B', 7))\n\
+         t(lambda: os.getenv('A=B', 'd'))");
+    assert_eq!(
+        out,
+        "ValueError illegal environment variable name\n\
+         ValueError illegal environment variable name\n\
+         (False, None, None, 'B=C')\nKeyError 'A=B'\n7\n'd'"
+    );
+}
+
+#[cfg(windows)]
+#[test]
+fn hidden_drive_variables_are_absent_from_every_environ_lookup() {
+    let out = run("import os\n\
+         def t(f):\n\
+        \x20   try: print(repr(f()))\n\
+        \x20   except BaseException as e: print(type(e).__name__, e)\n\
+         t(lambda: '=C:' in os.environ)\n\
+         t(lambda: os.environ['=C:'])\n\
+         t(lambda: os.environ.get('=C:'))\n\
+         t(lambda: os.getenv('=C:'))\n\
+         t(lambda: os.environ.pop('=C:', 7))\n\
+         t(lambda: os.environ.pop('=C:'))\n\
+         t(lambda: os.environ.__delitem__('=C:'))");
+    assert_eq!(
+        out,
+        "False\nKeyError '=C:'\nNone\nNone\n7\nKeyError '=C:'\nOSError [Errno 22] Invalid argument"
+    );
+}
