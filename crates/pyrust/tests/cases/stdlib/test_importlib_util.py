@@ -61,7 +61,7 @@ for name in [
 ]:
     print(name, hasattr(util, name))
 print(util.__doc__)
-print(util.MAGIC_NUMBER, util._RAW_MAGIC_NUMBER)
+print(util.MAGIC_NUMBER[2:], util._RAW_MAGIC_NUMBER)  # the two magic bytes differ per interpreter
 print(util.Loader is importlib.abc.Loader)
 print(importlib.util is util, sys.modules["importlib.util"] is util)
 
