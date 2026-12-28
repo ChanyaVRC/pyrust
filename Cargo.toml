@@ -1,5 +1,12 @@
 [workspace]
-members = ["crates/pyrust", "crates/pyrust-core", "crates/pyrust-builtins", "crates/pyrust-derive"]
+members = [
+    "crates/pyrust",
+    "crates/pyrust-core",
+    "crates/pyrust-builtins",
+    "crates/pyrust-derive",
+    "crates/pyrust-capi-shim",
+    "crates/pyrust-capi-python3",
+]
 resolver = "2"
 
 [profile.release]

@@ -1050,6 +1050,14 @@ dependencies = [
 ]
 
 [[package]]
+name = "pyrust-capi-python3"
+version = "0.1.0"
+
+[[package]]
+name = "pyrust-capi-shim"
+version = "0.1.0"
+
+[[package]]
 name = "pyrust-core"
 version = "0.1.0"
 dependencies = [
