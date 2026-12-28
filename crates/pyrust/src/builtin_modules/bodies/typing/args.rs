@@ -237,6 +237,15 @@ pub(super) const TYPE_CHECK: Sig = Sig {
     kwonly: &["allow_special_forms"],
     var_kw: false,
 };
+pub(super) const TP_CACHE: Sig = Sig {
+    qualname: "_tp_cache",
+    params: &["func"],
+    posonly: 1,
+    defaults: 1,
+    var_pos: false,
+    kwonly: &["typed"],
+    var_kw: false,
+};
 pub(super) const TYPE_REPR: Sig = sig("_type_repr", &["obj"], 0);
 pub(super) const RUNTIME_CHECKABLE: Sig = sig("runtime_checkable", &["cls"], 0);
 pub(super) const CAST: Sig = sig("cast", &["typ", "val"], 0);

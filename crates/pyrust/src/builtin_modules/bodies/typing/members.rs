@@ -198,6 +198,7 @@ const SPECIAL_ALIASES: &[(&str, &str, &str, i64, bool)] = &[
 const HIDDEN: &[&str] = &[
     "_AbstractMethod",
     "_NoTypeCheckDecorated",
+    "_TpCacheWrapped",
     "_DataclassTransformDecorator",
     "_newtype_dummy_init_subclass",
     "_annotated_cgi",
@@ -283,6 +284,7 @@ pub(crate) fn post_load_init(
     for name in [
         "_AbstractMethod",
         "_NoTypeCheckDecorated",
+        "_TpCacheWrapped",
         "_DataclassTransformDecorator",
     ] {
         super::decorators::register_hidden_class(name, &class_attr(module, name)?);
@@ -312,8 +314,19 @@ pub(crate) fn post_load_init(
         &typeddict_meta,
         vec![crate::interpreter::type_class_singleton()],
     );
+    for (name, names) in super::structural::namedtuple_name_sets(interp)? {
+        set(module, name, names);
+    }
     let special_form = class_attr(module, "_SpecialForm")?;
     set_class_attr(&special_form, "__iter__", Value::none());
+    let final_mixin = class_attr(module, "_Final")?;
+    link_class_bases(&special_form, vec![Rc::clone(&final_mixin)]);
+    set_class_attr(
+        &final_mixin,
+        "__slots__",
+        Value::tuple(vec![Value::string("__weakref__")]),
+    );
+    set_class_attr(&final_mixin, "__doc__", doc_value("_Final"));
     let annotated = class_attr(module, "Annotated")?;
     set_class_attr(
         &annotated,

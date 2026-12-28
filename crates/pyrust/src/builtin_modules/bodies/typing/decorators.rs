@@ -175,6 +175,69 @@ pub(super) fn no_type_check_decorated_call(
     no_type_check_value(interp, func)
 }
 
+/// `_tp_cache(func=None, /, *, typed=False)`: `func` behind a
+/// `functools.lru_cache` that falls back to calling it directly when the
+/// arguments are unhashable.
+///
+/// shortcut: CPython's module-level `_caches` / `_cleanups` registries are not
+/// kept; add them if something needs to clear every `typing` cache.
+pub(super) fn tp_cache(interp: &mut Interpreter, args: &[ExpandedCallArg]) -> Result<Value> {
+    let mut bound = bind(&args::TP_CACHE, args)?;
+    let func = bound.or_none(0);
+    let typed = bound.or(1, || Value::bool_(false));
+    let functools = interp.load_module("functools")?;
+    if func.is_none() {
+        let partial = interp.get_attr(&functools, "partial")?;
+        let this = Value::builtin_function("typing._tp_cache");
+        return call_kw(interp, partial, &[this], &[("typed", typed)]);
+    }
+    let lru_cache = interp.get_attr(&functools, "lru_cache")?;
+    let decorator = call_kw(interp, lru_cache, &[], &[("typed", typed)])?;
+    let cache = super::support::call(interp, decorator, std::slice::from_ref(&func))?;
+    let mut attrs = InstanceAttrs::with_capacity(4);
+    attrs.insert("_cache", cache);
+    let class = hidden_class("_TpCacheWrapped")?;
+    let wrapper = Value::py_instance(Rc::new(RefCell::new(PyInstance { class, attrs })));
+    let update_wrapper = interp.get_attr(&functools, "update_wrapper")?;
+    super::support::call(interp, update_wrapper, &[wrapper.clone(), func])?;
+    Ok(wrapper)
+}
+
+/// The wrapper's `__call__`: the cached call, else the plain call after a
+/// `TypeError` (CPython's `inner`).
+pub(super) fn tp_cache_call(interp: &mut Interpreter, args: &[ExpandedCallArg]) -> Result<Value> {
+    let this = args
+        .first()
+        .map(|a| a.value.clone())
+        .unwrap_or_else(Value::none);
+    let cache = own_attr(&this, "_cache").unwrap_or_else(Value::none);
+    let func = own_attr(&this, "__wrapped__").unwrap_or_else(Value::none);
+    match try_except(interp, "TypeError", |interp| {
+        interp.call_function_expanded(cache, &args[1..])
+    })? {
+        Ok(value) => Ok(value),
+        Err(_) => interp.call_function_expanded(func, &args[1..]),
+    }
+}
+
+/// Bind like a plain function: instance access gives a bound method.
+pub(super) fn tp_cache_get(_interp: &mut Interpreter, args: &[ExpandedCallArg]) -> Result<Value> {
+    match args {
+        [this, obj] | [this, obj, _] if obj.value.is_none() => Ok(this.value.clone()),
+        [this, obj] | [this, obj, _] => Ok(pyrust_builtins::classmethod::bound_method_any(
+            this.value.clone(),
+            obj.value.clone(),
+        )),
+        _ => Err(PyError::named(
+            "TypeError",
+            format!(
+                "expected 2 to 3 arguments, got {}",
+                args.len().saturating_sub(1)
+            ),
+        )),
+    }
+}
+
 /// `<function qualname at 0x...>` for the hidden function-like classes.
 pub(super) fn function_like_repr(
     interp: &mut Interpreter,
