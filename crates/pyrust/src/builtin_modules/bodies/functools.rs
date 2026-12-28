@@ -312,6 +312,23 @@ pyrust_module! {
             Ok(result)
         }
 
+        /// Method descriptor: instance access binds `wrapper` like a plain
+        /// function (CPython's `lru_cache_descr_get`), class access returns it.
+        fn __get__(args) -> Result<Value> {
+            let _ = expect_self(args, FN_NAME)?;
+            match args {
+                [this, obj] | [this, obj, _] if obj.value.is_none() => Ok(this.value.clone()),
+                [this, obj] | [this, obj, _] => Ok(pyrust_builtins::classmethod::bound_method_any(
+                    this.value.clone(),
+                    obj.value.clone(),
+                )),
+                _ => Err(PyError::named(
+                    "TypeError",
+                    format!("expected 2 to 3 arguments, got {}", args.len() - 1),
+                )),
+            }
+        }
+
         /// `wrapper.cache_clear()` — drop all cached entries and reset the
         /// hit/miss counters.  Matches CPython's API.
         fn cache_clear(args) -> Result<Value> {
