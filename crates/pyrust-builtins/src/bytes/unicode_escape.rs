@@ -1,3 +1,14 @@
+/// Interpreter-supplied `\N{...}` resolver (Unicode 15 names plus Name
+/// Aliases, as `unicodedata.lookup`); the tables live in the `pyrust` crate.
+pub type UnicodeNameLookup = fn(&str) -> Option<char>;
+
+static UNICODE_NAME_LOOKUP: std::sync::OnceLock<UnicodeNameLookup> = std::sync::OnceLock::new();
+
+/// Install the interpreter's `\N{...}` resolver (idempotent).
+pub fn install_unicode_name_lookup(lookup: UnicodeNameLookup) {
+    let _ = UNICODE_NAME_LOOKUP.set(lookup);
+}
+
 /// Decode `unicode_escape` bytes: interpret Python string escapes
 /// (`\n \t \r \a \b \f \v \0`, octal, `\xHH`, `\uHHHH`, `\UHHHHHHHH`, `\\`,
 /// `\'`, `\"`); unknown escapes keep the backslash.
@@ -161,7 +172,12 @@ fn decode_unicode_escape(bytes: &[u8], errors: &str) -> Result<Value> {
                         Some(rel) => {
                             let name_end = i + 3 + rel;
                             let name = std::str::from_utf8(&bytes[i + 3..name_end]).ok();
-                            match name.and_then(unicode_names2::character) {
+                            match name.and_then(
+                                UNICODE_NAME_LOOKUP
+                                    .get()
+                                    .copied()
+                                    .unwrap_or(unicode_names2::character),
+                            ) {
                                 Some(ch) => {
                                     cps.push(ch as u32);
                                     i = name_end + 1;

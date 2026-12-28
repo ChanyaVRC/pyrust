@@ -2194,6 +2194,9 @@ impl Drop for Interpreter {
 impl Default for Interpreter {
     fn default() -> Self {
         pyrust_builtins::install();
+        pyrust_builtins::bytes::install_unicode_name_lookup(
+            crate::builtin_modules::unicodedata::unicode15_lookup,
+        );
         pyrust_core::install_builtin_callable_presentation_provider(builtin_callable_presentation);
         pyrust_core::install_iter_values(iter_values_for_registry);
         pyrust_core::install_compare_values(compare_values_for_registry);

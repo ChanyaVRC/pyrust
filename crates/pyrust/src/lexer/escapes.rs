@@ -183,12 +183,13 @@ fn parse_escape(
                 )));
             }
             let end_byte: usize = chars[content_start..end].iter().map(|c| c.len_utf8()).sum();
-            let ch = unicode_names2::character(&name).ok_or_else(|| {
-                PyError::lex(format!(
-                    "(unicode error) 'unicodeescape' codec can't decode bytes in position \
+            let ch =
+                crate::builtin_modules::unicodedata::unicode15_lookup(&name).ok_or_else(|| {
+                    PyError::lex(format!(
+                        "(unicode error) 'unicodeescape' codec can't decode bytes in position \
                      {bs_byte}-{end_byte}: unknown Unicode character name"
-                ))
-            })?;
+                    ))
+                })?;
             Ok((ch.to_string(), end + 1))
         }
         // Unrecognized escape: CPython 3.12 preserves the backslash + character
