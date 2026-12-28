@@ -22,7 +22,7 @@ use super::py_compile::{
 };
 use crate::error::{PyError, Result};
 use crate::interpreter::builtin_args::{PyBool, PyIndex, PyPath, PyValue};
-use crate::interpreter::{ExpandedCallArg, Interpreter};
+use crate::interpreter::{ExpandedCallArg, Interpreter, render_value_repr};
 use crate::value::{Value, ValueKind};
 
 fn write_stream(interp: &mut Interpreter, stream_name: &str, text: &str) {
@@ -222,7 +222,8 @@ fn compile_file_impl(
         }
 
         if quiet == 0 {
-            write_stream(interp, "stdout", &format!("Compiling '{}'...\n", fullname));
+            let name_repr = render_value_repr(interp, &Value::string(fullname))?;
+            write_stream(interp, "stdout", &format!("Compiling {name_repr}...\n"));
         }
 
         match compile_impl(
@@ -239,6 +240,7 @@ fn compile_file_impl(
             Err(err) => {
                 success = false;
                 if quiet < 2 {
+                    let name_repr = render_value_repr(interp, &Value::string(fullname))?;
                     let msg = match interp.materialize_pyerror(err) {
                         Ok(exc) => interp.render_value_as_str(&exc).unwrap_or_default(),
                         Err(e) => format!("{e}"),
@@ -249,7 +251,7 @@ fn compile_file_impl(
                         write_stream(
                             interp,
                             "stdout",
-                            &format!("*** Error compiling '{}'...\n{msg}\n", fullname),
+                            &format!("*** Error compiling {name_repr}...\n{msg}\n"),
                         );
                     }
                 }
@@ -285,7 +287,8 @@ fn compile_dir_impl(
     }
 
     if quiet == 0 {
-        write_stream(interp, "stdout", &format!("Listing '{}'...\n", dir));
+        let dir_repr = render_value_repr(interp, &Value::string(dir))?;
+        write_stream(interp, "stdout", &format!("Listing {dir_repr}...\n"));
     }
 
     let entries = match std::fs::read_dir(dir) {
@@ -299,9 +302,11 @@ fn compile_dir_impl(
         }
         Err(_) => {
             if quiet < 2 {
-                write_stream(interp, "stdout", &format!("Can't list '{}'\n", dir));
+                let dir_repr = render_value_repr(interp, &Value::string(dir))?;
+                write_stream(interp, "stdout", &format!("Can't list {dir_repr}\n"));
             }
-            return Ok(false);
+            // CPython treats an unlistable directory as an empty one.
+            return Ok(true);
         }
     };
 
