@@ -107,8 +107,14 @@ fn env_str_or_bytes(value: &Value, fn_name: &str, what: &str) -> Result<String> 
 }
 
 /// `std::env::set_var`/`remove_var` panic on these; CPython raises `ValueError`.
+/// Windows allows a leading `=` (hidden `=C:` names); POSIX rejects any `=`.
 fn validate_env_name(key: &str) -> Result<()> {
-    if key.is_empty() || key.contains('\0') || key.contains('=') {
+    let eq_scan = if cfg!(windows) {
+        key.get(1..)
+    } else {
+        Some(key)
+    };
+    if key.is_empty() || key.contains('\0') || eq_scan.is_some_and(|rest| rest.contains('=')) {
         return Err(PyError::named(
             "ValueError",
             "illegal environment variable name".to_string(),
@@ -136,6 +142,13 @@ fn environ_key_string(key: &std::ffi::OsStr) -> String {
     } else {
         key.into_owned()
     }
+}
+
+/// The environment as CPython's `os.environ` sees it: Windows' hidden
+/// `=C:` drive-cwd variables are not listed.
+fn environ_vars() -> impl Iterator<Item = (std::ffi::OsString, std::ffi::OsString)> {
+    std::env::vars_os()
+        .filter(|(key, _)| !(cfg!(windows) && key.as_encoded_bytes().first() == Some(&b'=')))
 }
 
 /// Receiver plus exactly one user argument.
@@ -311,7 +324,7 @@ pub(super) fn get_exec_path(interp: &mut Interpreter, env: Option<&Value>) -> Re
 pub(super) fn environ_getitem(args: &[ExpandedCallArg], fn_name: &str) -> Result<Value> {
     let key = require_key_arg(fn_name, args)?;
     let _guard = ENV_LOCK.lock().unwrap_or_else(|error| error.into_inner());
-    match std::env::var_os(&key) {
+    match std::env::var_os(&key).filter(|_| validate_env_name(&key).is_ok()) {
         Some(value) => Ok(Value::string(value.to_string_lossy())),
         None => Err(PyError::key_error(Value::string(key))),
     }
@@ -356,6 +369,7 @@ pub(super) fn environ_delitem(
     fn_name: &str,
 ) -> Result<Value> {
     let key = require_key_arg(fn_name, args)?;
+    validate_env_name(&key)?;
     #[cfg(unix)]
     interp.emit_audit_event_with("os.unsetenv", |_| {
         Ok([Value::bytes(key.as_bytes().to_vec())])
@@ -374,7 +388,9 @@ pub(super) fn environ_delitem(
 pub(super) fn environ_contains(args: &[ExpandedCallArg], fn_name: &str) -> Result<Value> {
     let key = require_key_arg(fn_name, args)?;
     let _guard = ENV_LOCK.lock().unwrap_or_else(|error| error.into_inner());
-    Ok(Value::bool_(std::env::var_os(&key).is_some()))
+    Ok(Value::bool_(
+        validate_env_name(&key).is_ok() && std::env::var_os(&key).is_some(),
+    ))
 }
 
 pub(super) fn environ_iter(args: &[ExpandedCallArg], fn_name: &str) -> Result<Value> {
@@ -387,7 +403,7 @@ pub(super) fn environ_iter(args: &[ExpandedCallArg], fn_name: &str) -> Result<Va
     }
 
     let _guard = ENV_LOCK.lock().unwrap_or_else(|error| error.into_inner());
-    let keys = std::env::vars_os()
+    let keys = environ_vars()
         .map(|(key, _)| Value::string(environ_key_string(&key)))
         .collect();
     Ok(Value::generator(Box::new(NativeIterFrame::generator(keys))))
@@ -402,13 +418,13 @@ pub(super) fn environ_len(args: &[ExpandedCallArg], fn_name: &str) -> Result<Val
         ));
     }
     let _guard = ENV_LOCK.lock().unwrap_or_else(|error| error.into_inner());
-    Ok(Value::int(std::env::vars_os().count() as i64))
+    Ok(Value::int(environ_vars().count() as i64))
 }
 
 pub(super) fn environ_repr(args: &[ExpandedCallArg], fn_name: &str) -> Result<Value> {
     require_self(args, fn_name)?;
     let _guard = ENV_LOCK.lock().unwrap_or_else(|error| error.into_inner());
-    let count = std::env::vars_os().count();
+    let count = environ_vars().count();
     Ok(Value::string(format!("environ({{...{count} entries...}})")))
 }
 
@@ -436,7 +452,7 @@ pub(super) fn environ_get(args: &[ExpandedCallArg], fn_name: &str) -> Result<Val
 pub(super) fn environ_keys(args: &[ExpandedCallArg], fn_name: &str) -> Result<Value> {
     require_no_user_args(args, fn_name, "keys")?;
     let _guard = ENV_LOCK.lock().unwrap_or_else(|error| error.into_inner());
-    let keys = std::env::vars_os()
+    let keys = environ_vars()
         .map(|(key, _)| Value::string(environ_key_string(&key)))
         .collect();
     Ok(Value::list(keys))
@@ -445,7 +461,7 @@ pub(super) fn environ_keys(args: &[ExpandedCallArg], fn_name: &str) -> Result<Va
 pub(super) fn environ_values(args: &[ExpandedCallArg], fn_name: &str) -> Result<Value> {
     require_no_user_args(args, fn_name, "values")?;
     let _guard = ENV_LOCK.lock().unwrap_or_else(|error| error.into_inner());
-    let values = std::env::vars_os()
+    let values = environ_vars()
         .map(|(_, value)| Value::string(value.to_string_lossy()))
         .collect();
     Ok(Value::list(values))
@@ -454,7 +470,7 @@ pub(super) fn environ_values(args: &[ExpandedCallArg], fn_name: &str) -> Result<
 pub(super) fn environ_items(args: &[ExpandedCallArg], fn_name: &str) -> Result<Value> {
     require_no_user_args(args, fn_name, "items")?;
     let _guard = ENV_LOCK.lock().unwrap_or_else(|error| error.into_inner());
-    let items = std::env::vars_os()
+    let items = environ_vars()
         .map(|(key, value)| {
             Value::tuple(vec![
                 Value::string(environ_key_string(&key)),
@@ -470,7 +486,7 @@ pub(super) fn environ_copy(args: &[ExpandedCallArg], fn_name: &str) -> Result<Va
     require_no_user_args(args, fn_name, "copy")?;
     let _guard = ENV_LOCK.lock().unwrap_or_else(|error| error.into_inner());
     let mut dict = PyDict::default();
-    for (key, value) in std::env::vars_os() {
+    for (key, value) in environ_vars() {
         dict.insert(
             PyKey::str_from(environ_key_string(&key)),
             Value::string(value.to_string_lossy()),
@@ -611,7 +627,7 @@ pub(super) fn environ_popitem(
     require_no_user_args(args, fn_name, "popitem")?;
     let first = {
         let _guard = ENV_LOCK.lock().unwrap_or_else(|error| error.into_inner());
-        std::env::vars_os().next()
+        environ_vars().next()
     };
     let Some((key, value)) = first else {
         return Err(PyError::named("KeyError", String::new()));
@@ -640,7 +656,7 @@ pub(super) fn environ_clear(
     require_no_user_args(args, fn_name, "clear")?;
     let keys: Vec<String> = {
         let _guard = ENV_LOCK.lock().unwrap_or_else(|error| error.into_inner());
-        std::env::vars_os()
+        environ_vars()
             .map(|(key, _)| environ_key_string(&key))
             .collect()
     };
