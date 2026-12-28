@@ -81,7 +81,8 @@ pub(crate) struct MpInterpreterState {
     pub parent_process: Option<Value>,
     pub active_children: Vec<Value>,
     pub process_counter: u64,
-    pub authkey: Vec<u8>,
+    /// `None` until first use (see `current_authkey`).
+    pub authkey: Option<Vec<u8>>,
     pub forkserver_preload: Vec<String>,
     pub after_fork_callbacks: Vec<(u64, Value)>,
     pub next_after_fork_id: u64,
@@ -97,7 +98,7 @@ impl MpInterpreterState {
             parent_process: None,
             active_children: Vec::new(),
             process_counter: 0,
-            authkey: random_bytes(32),
+            authkey: None,
             forkserver_preload: Vec::new(),
             after_fork_callbacks: Vec::new(),
             next_after_fork_id: 1,
@@ -110,38 +111,46 @@ gil_local! {
     pub(crate) static MP_STATE: RefCell<MpInterpreterState> = RefCell::new(MpInterpreterState::new());
 }
 
-/// Generate `n` cryptographically strong random bytes.
-pub(crate) fn random_bytes(n: usize) -> Vec<u8> {
+/// `n` bytes filled by `fill`; a CSPRNG failure is an error, never a
+/// predictable substitute (CPython's `os.urandom` raises `OSError`).
+fn random_bytes_with(
+    n: usize,
+    fill: impl FnOnce(&mut [u8]) -> std::result::Result<(), getrandom::Error>,
+) -> std::io::Result<Vec<u8>> {
     let mut buf = vec![0u8; n];
-    if getrandom::getrandom(&mut buf).is_err() {
-        // Deterministic fallback only if OS CSPRNG somehow fails.
-        let seed = std::process::id() as u64 ^ 0x9e37_79b9_7f4a_7c15;
-        let mut x = seed;
-        for b in &mut buf {
-            x = x.wrapping_mul(6_364_136_223_846_793_005).wrapping_add(1);
-            *b = (x >> 56) as u8;
-        }
-    }
-    buf
+    fill(&mut buf).map_err(|e| match e.raw_os_error() {
+        Some(code) => std::io::Error::from_raw_os_error(code),
+        None => std::io::Error::other(e.to_string()),
+    })?;
+    Ok(buf)
+}
+
+/// Generate `n` cryptographically strong random bytes.
+pub(crate) fn random_bytes(n: usize) -> std::io::Result<Vec<u8>> {
+    random_bytes_with(n, getrandom::getrandom)
+}
+
+/// Map an OS-level I/O failure to the `OSError` Python would raise.
+pub(crate) fn os_error(e: std::io::Error) -> PyError {
+    PyError::from_io_error(&e, None)
 }
 
 /// Generate a random 16-byte authentication token.
-pub(crate) fn random_token_16() -> [u8; 16] {
-    let bytes = random_bytes(16);
+pub(crate) fn random_token_16() -> std::io::Result<[u8; 16]> {
     let mut out = [0u8; 16];
-    out.copy_from_slice(&bytes);
-    out
+    out.copy_from_slice(&random_bytes(16)?);
+    Ok(out)
 }
 
 /// Generate a random lowercase hex suffix of `n_bytes` random bytes (`2 * n_bytes` hex chars).
-pub(crate) fn random_hex(n_bytes: usize) -> String {
-    let bytes = random_bytes(n_bytes);
+pub(crate) fn random_hex(n_bytes: usize) -> std::io::Result<String> {
+    let bytes = random_bytes(n_bytes)?;
     let mut out = String::with_capacity(n_bytes * 2);
     for b in bytes {
         use std::fmt::Write as _;
         let _ = write!(&mut out, "{b:02x}");
     }
-    out
+    Ok(out)
 }
 
 /// Resolve the Python executable path (`set_executable` override or `current_exe`).
@@ -208,15 +217,24 @@ pub(crate) fn next_process_number() -> u64 {
     })
 }
 
-/// Return the current process's authkey bytes.
-pub(crate) fn current_authkey() -> Vec<u8> {
-    MP_STATE.with(|s| s.borrow().authkey.clone())
+/// Return the current process's authkey bytes, drawing a random one on first
+/// use (so a CSPRNG failure surfaces as `OSError` instead of a weak key).
+pub(crate) fn current_authkey() -> Result<Vec<u8>> {
+    MP_STATE.with(|s| {
+        let mut st = s.borrow_mut();
+        if let Some(key) = &st.authkey {
+            return Ok(key.clone());
+        }
+        let key = random_bytes(32).map_err(os_error)?;
+        st.authkey = Some(key.clone());
+        Ok(key)
+    })
 }
 
 /// Set the current process's authkey bytes.
 pub(crate) fn set_current_authkey(key: Vec<u8>) {
     MP_STATE.with(|s| {
-        s.borrow_mut().authkey = key;
+        s.borrow_mut().authkey = Some(key);
     });
 }
 
@@ -427,4 +445,23 @@ pub(crate) fn py_delitem(interp: &mut Interpreter, obj: Value, key: Value) -> Re
     let f = interp.get_attr(&op, "delitem")?;
     let _ = call_pos(interp, f, &[obj, key])?;
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{random_bytes, random_bytes_with};
+
+    #[test]
+    fn csprng_failure_is_an_error_not_a_fallback() {
+        let err = random_bytes_with(16, |_| Err(getrandom::Error::UNSUPPORTED))
+            .expect_err("a failing CSPRNG must not yield bytes");
+        assert!(!err.to_string().is_empty());
+    }
+
+    #[test]
+    fn csprng_success_fills_requested_length() {
+        let (a, b) = (random_bytes(32).unwrap(), random_bytes(32).unwrap());
+        assert_eq!((a.len(), b.len()), (32, 32));
+        assert_ne!(a, b);
+    }
 }

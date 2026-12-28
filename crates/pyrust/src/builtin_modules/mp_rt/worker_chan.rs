@@ -134,7 +134,7 @@ impl WorkerProcess {
         listener
             .set_nonblocking(true)
             .map_err(WorkerStartError::Spawn)?;
-        let token = random_token_16();
+        let token = random_token_16().map_err(WorkerStartError::Spawn)?;
 
         let mut child = Command::new(exe)
             .args(["-c", bootstrap])

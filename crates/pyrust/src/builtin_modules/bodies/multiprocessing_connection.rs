@@ -196,7 +196,7 @@ pyrust_module! {
         if fam == "AF_INET" {
             return Ok(Value::tuple(vec![Value::string("localhost"), Value::int(0)]));
         }
-        Ok(Value::string(arbitrary_address_str(&fam)))
+        Ok(Value::string(arbitrary_address_str(&fam)?))
     }
 
     #[py_name = "Pipe"]

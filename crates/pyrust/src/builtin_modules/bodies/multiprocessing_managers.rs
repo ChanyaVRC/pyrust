@@ -26,9 +26,9 @@ use pyrust_derive::pyrust_module;
 
 use crate::builtin_modules::macros::native_state::{set_native_state, with_native_state};
 use crate::builtin_modules::mp_rt::{
-    SHUTDOWN_POLL_SLICE, call_pos, call_pos_kw, current_authkey, indexmap_to_pydict, pickle_dumps,
-    pickle_loads, py_contains, py_delitem, py_eq, py_getitem, py_setitem, raise_context_error,
-    random_hex,
+    SHUTDOWN_POLL_SLICE, call_pos, call_pos_kw, current_authkey, indexmap_to_pydict, os_error,
+    pickle_dumps, pickle_loads, py_contains, py_delitem, py_eq, py_getitem, py_setitem,
+    raise_context_error, random_hex,
 };
 use crate::error::{PyError, Result};
 use crate::interpreter::builtin_args::{
@@ -2122,7 +2122,7 @@ pyrust_module! {
             typeid,
             address,
             id,
-            current_authkey(),
+            current_authkey()?,
         )
     }
 
@@ -3031,11 +3031,11 @@ pyrust_module! {
                         {
                             b.as_slice().to_vec()
                         } else {
-                            current_authkey()
+                            current_authkey()?
                         }
                     }
                 },
-                _ => current_authkey(),
+                _ => current_authkey()?,
             };
             let ser = match serializer.as_value() {
                 Some(v) if !v.is_none() => v
@@ -3338,7 +3338,7 @@ pyrust_module! {
                 &[
                     ExpandedCallArg {
                         name: Some("name".to_string()),
-                        value: Value::string(format!("ManagerServer-{}", random_hex(3))),
+                        value: Value::string(format!("ManagerServer-{}", random_hex(3).map_err(os_error)?)),
                     },
                     ExpandedCallArg {
                         name: Some("target".to_string()),

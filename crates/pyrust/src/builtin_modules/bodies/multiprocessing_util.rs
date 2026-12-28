@@ -9,7 +9,7 @@ use std::rc::Rc;
 use indexmap::IndexMap;
 use pyrust_derive::pyrust_module;
 
-use crate::builtin_modules::mp_rt::{MP_STATE, call_pos, call_pos_kw, random_hex};
+use crate::builtin_modules::mp_rt::{MP_STATE, call_pos, call_pos_kw, os_error, random_hex};
 use crate::error::{PyError, Result};
 use crate::interpreter::builtin_args::{OptValueRef, OptionalArg, PyIndex, PyStr, PyValueRef};
 use crate::interpreter::{ExpandedCallArg, Interpreter};
@@ -310,17 +310,17 @@ pyrust_module! {
     }
 
     fn get_temp_dir() -> Result<Value> {
-        let dir = MP_STATE.with(|s| {
+        let dir = MP_STATE.with(|s| -> Result<_> {
             let mut st = s.borrow_mut();
             if let Some(ref p) = st.temp_dir {
-                return p.clone();
+                return Ok(p.clone());
             }
             let mut p = std::env::temp_dir();
-            p.push(format!("pymp-{}", random_hex(4)));
+            p.push(format!("pymp-{}", random_hex(4).map_err(os_error)?));
             let _ = std::fs::create_dir_all(&p);
             st.temp_dir = Some(p.clone());
-            p
-        });
+            Ok(p)
+        })?;
         Ok(Value::string(dir.to_string_lossy().as_ref()))
     }
 
