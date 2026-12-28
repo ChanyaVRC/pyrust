@@ -20,7 +20,9 @@
 // Reference: <https://docs.python.org/3.12/library/os.html>
 
 use crate::error::{PyError, Result};
-use crate::interpreter::builtin_args::{PyBool, PyBytesLike, PyIndex, PyPath, PyStr, PyValueRef};
+use crate::interpreter::builtin_args::{
+    OptValueRef, OptionalArg, PyBool, PyBytesLike, PyIndex, PyPath, PyStr, PyValueRef,
+};
 use crate::interpreter::{ExpandedCallArg, Interpreter};
 use crate::value::{PySet, Value};
 use pyrust_derive::pyrust_module;
@@ -52,6 +54,9 @@ pub(crate) use result_types::make_stat_result;
 mod scandir;
 #[path = "os/system.rs"]
 mod system;
+#[path = "os/walk.rs"]
+mod walk;
+pub(crate) use walk::native_attr;
 #[cfg(windows)]
 #[path = "os/windows.rs"]
 pub(crate) mod windows;
@@ -199,7 +204,14 @@ pyrust_module! {
     fn renames(old: PyPath, new: PyPath) -> Result<Value> { filesystem::renames(_interp, old, new) }
     fn replace(src: PyPath, dst: PyPath) -> Result<Value> { filesystem::replace(_interp, src, dst) }
     fn link(src: PyPath, dst: PyPath) -> Result<Value> { filesystem::link(_interp, src, dst) }
-    fn walk(args) -> Result<Value> { filesystem::walk(_interp, args, FN_NAME) }
+    fn walk(
+        top: PyValueRef<'_>,
+        #[default(OptionalArg::Omitted)] topdown: OptValueRef<'_>,
+        #[default(OptionalArg::Omitted)] onerror: OptValueRef<'_>,
+        #[default(OptionalArg::Omitted)] followlinks: OptValueRef<'_>,
+    ) -> Result<Value> {
+        walk::walk(_interp, top.0, topdown, onerror, followlinks)
+    }
     fn stat(args) -> Result<Value> { filesystem::stat(_interp, args, FN_NAME) }
     fn lstat(args) -> Result<Value> { filesystem::lstat(_interp, args, FN_NAME) }
     fn access(args) -> Result<Value> { filesystem::access(_interp, args, FN_NAME) }
@@ -593,6 +605,7 @@ mod boundary_tests {
     const RESULT_TYPES: &str = include_str!("os/result_types.rs");
     const SCANDIR: &str = include_str!("os/scandir.rs");
     const SYSTEM: &str = include_str!("os/system.rs");
+    const WALK: &str = include_str!("os/walk.rs");
     const IMPLEMENTATIONS: &str = concat!(
         include_str!("os/arguments.rs"),
         include_str!("os/environment.rs"),
@@ -603,6 +616,7 @@ mod boundary_tests {
         include_str!("os/result_types.rs"),
         include_str!("os/scandir.rs"),
         include_str!("os/system.rs"),
+        include_str!("os/walk.rs"),
     );
 
     #[test]
@@ -629,7 +643,8 @@ mod boundary_tests {
         assert!(ARGUMENTS.contains("fn require_str"));
         assert!(ENVIRONMENT.contains("static ENV_LOCK"));
         assert!(FD_OPS.contains("static FD_TABLE"));
-        assert!(FILESYSTEM.contains("fn walk_collect"));
+        assert!(FILESYSTEM.contains("fn makedirs"));
+        assert!(WALK.contains("fn step"));
         assert!(PATH_PROTOCOL.contains("\"__fspath__\""));
         assert!(PROCESS.contains("fn waitstatus_to_exitcode"));
         assert!(RESULT_TYPES.contains("STAT_RESULT_CLASS"));
@@ -641,7 +656,7 @@ mod boundary_tests {
         assert!(!ENVIRONMENT.contains("std::fs::"));
         assert!(!PATH_PROTOCOL.contains("std::fs::"));
         assert!(!PATH_PROTOCOL.contains("std::env::"));
-        assert!(!SYSTEM.contains("walk_collect"));
+        assert!(!SYSTEM.contains("fn step"));
     }
 
     #[test]
