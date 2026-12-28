@@ -96,7 +96,7 @@ fn format_int_value(
         // in CPython; `push_codepoint` writes it without a `char` (#3315).
         let mut raw = String::new();
         pyrust_core::push_codepoint(&mut raw, n as u32);
-        return Ok(pad_value(&raw, fs, '<', fs.fill));
+        return pad_value(&raw, fs, '<', fs.fill);
     }
 
     // 'n' already implies locale-aware grouping, so CPython rejects an
@@ -149,7 +149,7 @@ fn format_int_value(
     // Apply zero-pad / width / alignment.  Pass `group_size` so that
     // zero-pad + grouping with non-decimal bases (e.g. `{:0_12x}`) re-groups
     // the zero-padded body every 4 digits rather than every 3.
-    Ok(assemble_numeric(
+    assemble_numeric(
         sign_prefix,
         alt_prefix,
         body,
@@ -157,7 +157,7 @@ fn format_int_value(
         // Numeric default alignment is right.
         '>',
         group_size,
-    ))
+    )
 }
 
 /// Format a `BigInt` value according to an integer `FormatSpec`.
@@ -242,12 +242,5 @@ fn format_bigint_value(b: &PyBigInt, fs: &FormatSpec, type_char: Option<char>) -
         body = group_digits(&body, g, group_size);
     }
 
-    Ok(assemble_numeric(
-        sign_prefix,
-        alt_prefix,
-        body,
-        fs,
-        '>',
-        group_size,
-    ))
+    assemble_numeric(sign_prefix, alt_prefix, body, fs, '>', group_size)
 }

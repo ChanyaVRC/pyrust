@@ -53,6 +53,9 @@ mod string_io;
 mod text_codec;
 #[path = "io/text_io.rs"]
 mod text_io;
+#[cfg(windows)]
+#[path = "io/windows_console.rs"]
+mod windows_console;
 
 /// Post-build wiring for the `io` module (see `finalization.rs`).
 pub(crate) fn prepare_module(interp: &mut crate::interpreter::Interpreter, module: &Value) {
@@ -669,6 +672,13 @@ pyrust_module! {
     // ── The concrete classes of `_io` (CPython's `Modules/_io/*.c`) ──────────
     // `base_classes::prepare_module` registers them (`classes.rs`), gives them
     // their `_io.` type names and makes their getsets read-only properties.
+
+    #[cfg(windows)]
+    class _WindowsConsoleIO : "RawIOBase" {
+        fn __init__(args) -> Result<Value> {
+            windows_console::init(args)
+        }
+    }
 
     class FileIO : "RawIOBase" {
         constants {

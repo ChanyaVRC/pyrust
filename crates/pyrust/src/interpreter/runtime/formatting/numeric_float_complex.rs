@@ -28,6 +28,11 @@ fn format_float_value(
         ));
     }
 
+    // CPython's float formatter rejects a precision beyond a C `int`.
+    if fs.precision.is_some_and(|p| p > i32::MAX as usize) {
+        return Err(pyrust_core::value_err!("precision too big"));
+    }
+
     let f = fmt_value_to_float(value)?;
     let t = type_char.unwrap_or('\0'); // '\0' = no type, use shortest repr-ish
 
@@ -55,7 +60,7 @@ fn format_float_value(
             grouping: None,
             ..fs.clone()
         };
-        return Ok(assemble_numeric(sign_prefix, "", body, &fs, '>', 3));
+        return assemble_numeric(sign_prefix, "", body, &fs, '>', 3);
     }
     if f.is_infinite() {
         let mut body = if matches!(t, 'E'..='G') {
@@ -73,7 +78,7 @@ fn format_float_value(
             grouping: None,
             ..fs.clone()
         };
-        return Ok(assemble_numeric(sign_prefix, "", body, &fs, '>', 3));
+        return assemble_numeric(sign_prefix, "", body, &fs, '>', 3);
     }
 
     // Validate grouping vs type.  Comma and '_' are allowed on all float
@@ -171,7 +176,7 @@ fn format_float_value(
         body = group_float_int_part(&body, g);
     }
 
-    Ok(assemble_numeric(sign_prefix, alt_prefix, body, fs, '>', 3))
+    assemble_numeric(sign_prefix, alt_prefix, body, fs, '>', 3)
 }
 
 /// True when the mantissa digits of a rendered finite float body (`0.00`,
@@ -296,5 +301,5 @@ fn format_complex_value(value: &Value, fs: &FormatSpec) -> Result<String> {
     };
 
     // CPython right-aligns complex on width (numeric default).
-    Ok(pad_value(&body, fs, '>', fs.fill))
+    pad_value(&body, fs, '>', fs.fill)
 }

@@ -161,7 +161,12 @@ pub(super) fn prepare_module(interp: &mut Interpreter, module: &Value) {
             class.bump_mutation_version();
         }
     }
-    for (name, error_name) in [("BytesIO", "_io.BytesIO"), ("StringIO", "_io.StringIO")] {
+    for (name, error_name) in [
+        ("BytesIO", "_io.BytesIO"),
+        ("StringIO", "_io.StringIO"),
+        #[cfg(windows)]
+        ("_WindowsConsoleIO", "_io._WindowsConsoleIO"),
+    ] {
         let class = module_rc.borrow().attrs.get(name).cloned();
         if let Some(class) = class
             && let ValueKind::PyClass(class) = class.kind()
