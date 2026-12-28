@@ -383,6 +383,11 @@ impl Interpreter {
         target: &Value,
         name: &str,
     ) -> Option<Result<Value>> {
+        // `method.__getattribute__` forwards these to `__func__`.
+        if matches!(name, "__code__" | "__globals__" | "__closure__") {
+            let func = self.try_get_bound_method_attribute(target, "__func__")?;
+            return Some(func.and_then(|func| self.get_attr(&func, name)));
+        }
         match target.kind() {
             ValueKind::BoundMethod { function, receiver } => {
                 if name == "__func__" {
