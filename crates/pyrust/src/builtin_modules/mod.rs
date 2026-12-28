@@ -19,6 +19,7 @@
 pub(crate) mod macros;
 pub(crate) mod asyncio_rt;
 pub(crate) mod asyncio_submodules;
+pub(crate) mod capi_rt;
 pub(crate) mod cli_support;
 #[cfg(any(unix, test))]
 pub(crate) mod crypt_engine;

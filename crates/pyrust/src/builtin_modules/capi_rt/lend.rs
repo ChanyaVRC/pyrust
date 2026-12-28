@@ -1,0 +1,89 @@
+//! Closure-scoped lending of the running `&mut Interpreter` to C callbacks.
+//!
+//! (a) Why `thread_local!`: a C library invokes its callbacks synchronously on
+//!     the OS thread that called into it, so "which interpreter is driving this
+//!     call" is a per-OS-thread fact.
+//! (b) Multi-interpreter / multi-threaded impact: each OS thread sees only the
+//!     interpreter it is itself running; a callback that releases the GIL
+//!     cannot observe another thread's pointer.
+
+use std::cell::Cell;
+
+use crate::interpreter::Interpreter;
+
+thread_local! {
+    static ACTIVE_INTERP: Cell<*mut Interpreter> = const { Cell::new(std::ptr::null_mut()) };
+}
+
+/// Restores the previously lent pointer on drop, so unwinding out of `f` in
+/// [`lend`] cannot leave a dangling pointer published.
+struct Restore(*mut Interpreter);
+
+impl Drop for Restore {
+    fn drop(&mut self) {
+        ACTIVE_INTERP.with(|c| c.set(self.0));
+    }
+}
+
+/// Run `f` (a call into C that may call back into Python) with `interp`
+/// reachable from those callbacks through [`with_active_interp`].
+///
+/// `f` cannot capture `interp` (it is mutably borrowed for the whole call), so
+/// during `f` the only path to the interpreter is the lent pointer.
+pub(crate) fn lend<R>(interp: &mut Interpreter, f: impl FnOnce() -> R) -> R {
+    let prev = ACTIVE_INTERP.with(|c| c.replace(interp as *mut Interpreter));
+    let _restore = Restore(prev);
+    f()
+}
+
+/// Run `f` with the interpreter of the innermost enclosing [`lend`] scope on
+/// this thread, or return `None` outside one.
+pub(crate) fn with_active_interp<R>(f: impl FnOnce(&mut Interpreter) -> R) -> Option<R> {
+    let ptr = ACTIVE_INTERP.with(Cell::get);
+    if ptr.is_null() {
+        return None;
+    }
+    // SAFETY: `lend` published `ptr` from a live `&mut Interpreter` whose
+    // borrow is held by the `lend` frame, which is blocked inside `f` (the C
+    // call) on this thread, and `ptr` is cleared again before that borrow
+    // ends. No other `&mut` to the interpreter is in use while the C code runs,
+    // so this reborrow is the only live access.
+    Some(f(unsafe { &mut *ptr }))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn active() -> *mut Interpreter {
+        ACTIVE_INTERP.with(Cell::get)
+    }
+
+    #[test]
+    fn unset_outside_lend() {
+        assert!(with_active_interp(|_| ()).is_none());
+    }
+
+    #[test]
+    fn nested_lend_restores_in_lifo_order() {
+        let mut outer = Interpreter::default();
+        let mut inner = Interpreter::default();
+        let (outer_ptr, inner_ptr) = (&mut outer as *mut Interpreter, &mut inner as *mut _);
+        lend(&mut outer, || {
+            assert_eq!(active(), outer_ptr);
+            lend(&mut inner, || assert_eq!(active(), inner_ptr));
+            assert_eq!(active(), outer_ptr);
+        });
+        assert!(active().is_null());
+    }
+
+    #[test]
+    fn restores_after_panic() {
+        let mut interp = Interpreter::default();
+        let caught = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            lend(&mut interp, || panic!("boom"));
+        }));
+        assert!(caught.is_err());
+        assert!(active().is_null());
+    }
+}

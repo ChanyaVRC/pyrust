@@ -6,7 +6,6 @@
 use std::borrow::Cow;
 use std::cell::{Cell, RefCell};
 use std::ffi::{CStr, c_char, c_int, c_void};
-use std::ptr;
 use std::rc::Rc;
 
 use rusqlite::ffi;
@@ -526,47 +525,19 @@ pub(super) fn errstr(rc: c_int) -> String {
 
 // ── Callback bridge ──────────────────────────────────────────────────────────
 
-// (a) Why `thread_local!` here: SQLite invokes its callbacks synchronously on
-//     the OS thread that called into it, so the interpreter driving that call
-//     and the exception a callback leaves behind (CPython's per-thread
-//     `PyErr_Occurred()` state) are per-OS-thread, not per-GIL-group, facts.
-// (b) Multi-interpreter / multi-threaded impact: each OS thread sees only the
-//     interpreter it is itself running; a callback that releases the GIL
-//     cannot observe another thread's pointer.
+// `PENDING_ERROR` is a thread-local for the same reason the lent interpreter
+// is: SQLite invokes its callbacks synchronously on the calling OS thread, and
+// the exception a callback leaves behind (CPython's per-thread
+// `PyErr_Occurred()` state) is a per-OS-thread fact.
 thread_local! {
-    static ACTIVE_INTERP: Cell<*mut Interpreter> = const { Cell::new(ptr::null_mut()) };
     static PENDING_ERROR: RefCell<Option<PyError>> = const { RefCell::new(None) };
 }
 
-struct InterpScope {
-    prev: *mut Interpreter,
-}
-
-impl Drop for InterpScope {
-    fn drop(&mut self) {
-        ACTIVE_INTERP.with(|cell| cell.set(self.prev));
-    }
-}
-
-/// Run `f` (a call into SQLite that may invoke Python callbacks) with
-/// `interp` reachable from those callbacks.
-pub(super) fn with_callbacks<R>(interp: &mut Interpreter, f: impl FnOnce() -> R) -> R {
-    let prev = ACTIVE_INTERP.with(|cell| cell.replace(interp as *mut Interpreter));
-    let _scope = InterpScope { prev };
-    f()
-}
-
-/// Run `f` with the interpreter of the enclosing [`with_callbacks`] scope.
-pub(super) fn with_interp<R>(f: impl FnOnce(&mut Interpreter) -> R) -> Option<R> {
-    let ptr = ACTIVE_INTERP.with(Cell::get);
-    if ptr.is_null() {
-        return None;
-    }
-    // SAFETY: `with_callbacks` published `ptr` from a live `&mut Interpreter`
-    // whose owner is blocked inside SQLite for the duration of the scope, so
-    // this is the only live access to it.
-    Some(f(unsafe { &mut *ptr }))
-}
+/// Run a call into SQLite that may invoke Python callbacks with `interp`
+/// reachable from them, and run a callback with that interpreter.
+pub(super) use crate::builtin_modules::capi_rt::lend::{
+    lend as with_callbacks, with_active_interp as with_interp,
+};
 
 /// `PyErr_Occurred()` after a callback.
 pub(super) fn pending_error() -> bool {
