@@ -3299,7 +3299,12 @@ impl<'a> AstParser<'a> {
                     Some(sp),
                 ));
             } else {
-                if seen_kw || seen_double_star {
+                if seen_double_star {
+                    return Err(
+                        self.err_here("positional argument follows keyword argument unpacking")
+                    );
+                }
+                if seen_kw {
                     return Err(self.err_here("positional argument follows keyword argument"));
                 }
                 let item = self.parse_named_expr()?;

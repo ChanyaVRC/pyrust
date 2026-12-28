@@ -211,7 +211,7 @@ fn parse_fstring_expr_str(
                 if is_compile_stage_message(msg) || msg == "too many nested parentheses" {
                     return Err(err);
                 }
-                if msg == "positional argument follows keyword argument" {
+                if msg.starts_with("positional argument follows keyword argument") {
                     let end = (p.pos + 1).min(p.tokens.len());
                     return Err(p.locate_error_at_tokenizer_line(err, p.pos, end, delim_line));
                 }

@@ -307,7 +307,7 @@ fn decode_str_escapes(s: &str) -> Result<String, String> {
                     return Err("malformed \\N character escape".to_string());
                 }
                 let name: String = chars[i + 2..end].iter().collect();
-                let ch = unicode_names2::character(&name)
+                let ch = crate::builtin_modules::unicodedata::unicode15_lookup(&name)
                     .ok_or_else(|| format!("unknown Unicode character name: {name}"))?;
                 out.push(ch);
                 i = end + 1;

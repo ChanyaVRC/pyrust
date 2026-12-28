@@ -196,6 +196,16 @@ impl Parser {
         // of `args`, to locate a repeated keyword (#3434).
         let mut keyword_ranges: Vec<(usize, usize)> = Vec::new();
         let mut seen_keyword = false;
+        let mut seen_double_star = false;
+        // `*a` after a keyword: CPython evaluates every positional/`*` argument
+        // before any keyword/`**` one, so such calls are reordered below.
+        let mut star_after_keyword = false;
+        let positional_after_keyword = |double_star: bool| {
+            PyError::parse(format!(
+                "positional argument follows keyword argument{}",
+                if double_star { " unpacking" } else { "" }
+            ))
+        };
         if self.is(&Token::RParen) {
             return Ok(args);
         }
@@ -204,6 +214,7 @@ impl Parser {
             if self.is(&Token::StarStar) {
                 self.bump();
                 seen_keyword = true;
+                seen_double_star = true;
                 args.push(CallArg {
                     name: None,
                     value: self.parse_expr()?,
@@ -212,11 +223,13 @@ impl Parser {
                 });
             } else if self.is(&Token::Star) {
                 self.bump();
-                if seen_keyword {
+                if seen_double_star {
                     return Err(PyError::parse(
-                        "positional argument follows keyword argument".to_string(),
+                        "iterable argument unpacking follows keyword argument unpacking"
+                            .to_string(),
                     ));
                 }
+                star_after_keyword |= seen_keyword;
                 args.push(CallArg {
                     name: None,
                     value: self.parse_expr()?,
@@ -237,9 +250,7 @@ impl Parser {
                     keyword_ranges.push((arg_start, self.pos));
                 } else {
                     if seen_keyword {
-                        return Err(PyError::parse(
-                            "positional argument follows keyword argument".to_string(),
-                        ));
+                        return Err(positional_after_keyword(seen_double_star));
                     }
                     let elt_lineno = self.current_lineno();
                     let val = self.parse_expr()?;
@@ -268,9 +279,7 @@ impl Parser {
                 }
             } else {
                 if seen_keyword {
-                    return Err(PyError::parse(
-                        "positional argument follows keyword argument".to_string(),
-                    ));
+                    return Err(positional_after_keyword(seen_double_star));
                 }
                 let elt_lineno = self.current_lineno();
                 let val = self.parse_expr()?;
@@ -307,6 +316,9 @@ impl Parser {
             if self.is(&Token::RParen) {
                 break;
             }
+        }
+        if star_after_keyword {
+            args.sort_by_key(|a| a.name.is_some() || a.double_splat);
         }
         // CPython rejects a literal keyword repeated in a call (`f(x=1, x=2)`)
         // at compile time.  `**dict` splats are not checked here.
