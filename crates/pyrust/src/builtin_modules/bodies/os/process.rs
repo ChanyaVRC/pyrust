@@ -277,7 +277,7 @@ pub(super) fn popen_read(st: &mut PopenStreamState, size: Option<i64>) -> Result
             let n = n as usize;
             let mut chars = 0;
             st.fill(|new| {
-                chars += new.chars().count();
+                chars += new.chars().take(n.saturating_sub(chars)).count();
                 chars >= n
             })?;
             let end = st
@@ -295,8 +295,11 @@ pub(super) fn popen_readline(st: &mut PopenStreamState, size: Option<i64>) -> Re
     let limit = size.filter(|&n| n >= 0).map(|n| n as usize);
     let mut chars = 0;
     st.fill(|new| {
-        chars += new.chars().count();
-        new.contains('\n') || limit.is_some_and(|limit| chars >= limit)
+        new.contains('\n')
+            || limit.is_some_and(|limit| {
+                chars += new.chars().take(limit.saturating_sub(chars)).count();
+                chars >= limit
+            })
     })?;
     let line_end = st.pending.find('\n').map_or(st.pending.len(), |i| i + 1);
     let end = limit.map_or(line_end, |limit| {
