@@ -91,3 +91,26 @@ fn hidden_drive_variables_are_absent_from_every_environ_lookup() {
         "False\nKeyError '=C:'\nNone\nNone\n7\nKeyError '=C:'\nOSError [Errno 22] Invalid argument"
     );
 }
+
+/// Writes to a leading-`=` name fail the same way through every entry point
+/// (CPython 3.12.3: `OSError(EINVAL)` from `_wputenv`), instead of succeeding
+/// and then reading back as `KeyError`.
+#[cfg(windows)]
+#[test]
+fn leading_equals_writes_fail_consistently() {
+    let out = run("import os\n\
+         def t(f):\n\
+        \x20   try: print(repr(f()))\n\
+        \x20   except BaseException as e: print(type(e).__name__, e)\n\
+         t(lambda: os.putenv('=X', '1'))\n\
+         t(lambda: os.unsetenv('=X'))\n\
+         t(lambda: os.environ.__setitem__('=X', '1'))\n\
+         t(lambda: os.environ.setdefault('=X', '1'))\n\
+         t(lambda: os.environ.__delitem__('=X'))\n\
+         t(lambda: ('=X' in os.environ, os.getenv('=X')))");
+    let einval = "OSError [Errno 22] Invalid argument";
+    assert_eq!(
+        out,
+        format!("{einval}\n{einval}\n{einval}\n{einval}\n{einval}\n(False, None)")
+    );
+}

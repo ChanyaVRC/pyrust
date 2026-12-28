@@ -133,6 +133,16 @@ fn environ_lookup(key: &str) -> Option<std::ffi::OsString> {
     std::env::var_os(key)
 }
 
+/// Windows' CRT rejects a leading `=` in `_wputenv`, so CPython's `putenv`,
+/// `unsetenv` and every `os.environ` write raise `OSError(EINVAL)` for the
+/// hidden `=C:` names (after the `ValueError` checks and the audit event).
+fn reject_hidden_name(key: &str) -> Result<()> {
+    if cfg!(windows) && key.starts_with('=') {
+        return Err(PyError::from_errno(22, None));
+    }
+    Ok(())
+}
+
 fn validate_env_pair(key: &str, value: &str) -> Result<()> {
     validate_env_name(key)?;
     if value.contains('\0') {
@@ -194,6 +204,7 @@ pub(super) fn putenv(
     })?;
     #[cfg(not(unix))]
     interp.emit_audit_event_with("os.putenv", |_| Ok([name.clone(), value.clone()]))?;
+    reject_hidden_name(&key)?;
     let _guard = ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
     // SAFETY: serialized by `ENV_LOCK`.
     unsafe { std::env::set_var(&key, &val) };
@@ -209,6 +220,7 @@ pub(super) fn unsetenv(interp: &mut Interpreter, name: &Value, fn_name: &str) ->
     })?;
     #[cfg(not(unix))]
     interp.emit_audit_event_with("os.unsetenv", |_| Ok([name.clone()]))?;
+    reject_hidden_name(&key)?;
     let _guard = ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
     // SAFETY: serialized by `ENV_LOCK`.
     unsafe { std::env::remove_var(&key) };
@@ -366,7 +378,7 @@ pub(super) fn environ_setitem(
     interp.emit_audit_event_with("os.putenv", |_| {
         Ok([Value::string(&key), Value::string(&value)])
     })?;
-
+    reject_hidden_name(&key)?;
     let _guard = ENV_LOCK.lock().unwrap_or_else(|error| error.into_inner());
     // SAFETY: all process-environment access controlled by this module holds `ENV_LOCK`.
     unsafe { std::env::set_var(&key, &value) };
@@ -386,11 +398,9 @@ pub(super) fn environ_delitem(
     })?;
     #[cfg(not(unix))]
     interp.emit_audit_event_with("os.unsetenv", |_| Ok([Value::string(&key)]))?;
-    let _guard = ENV_LOCK.lock().unwrap_or_else(|error| error.into_inner());
     // CPython's `unsetenv` rejects a leading `=` on Windows before `_data` is consulted.
-    if cfg!(windows) && key.starts_with('=') {
-        return Err(PyError::from_errno(22, None));
-    }
+    reject_hidden_name(&key)?;
+    let _guard = ENV_LOCK.lock().unwrap_or_else(|error| error.into_inner());
     if environ_lookup(&key).is_none() {
         return Err(PyError::key_error(Value::string(key)));
     }
