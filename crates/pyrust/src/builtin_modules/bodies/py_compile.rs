@@ -310,7 +310,7 @@ pub(crate) fn compile_impl(
 
     let source_path = Path::new(file);
     let source_bytes =
-        std::fs::read(source_path).map_err(|e| PyError::from_io_error(&e, Some(file)))?;
+        std::fs::read(source_path).map_err(|e| PyError::from_crt_io_error(&e, Some(file)))?;
     let mtime = file_mtime_u32(source_path);
 
     let display_file = dfile.as_deref().unwrap_or(file);
@@ -383,7 +383,7 @@ pub(crate) fn compile_impl(
 
     let cfile_path = Path::new(&cfile_str);
     write_pyc_atomic(cfile_path, &pyc_data)
-        .map_err(|e| PyError::from_io_error(&e, Some(&cfile_str)))?;
+        .map_err(|e| PyError::from_crt_io_error(&e, Some(&cfile_str)))?;
 
     Ok(Value::string(cfile_str))
 }
