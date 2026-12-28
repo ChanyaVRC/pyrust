@@ -512,28 +512,6 @@ def write_github_step_summary(
 # File output builders
 # ---------------------------------------------------------------------------
 
-def build_benchmark_action(rows: list[ScriptResult]) -> list[dict]:
-    """Format for benchmark-action/github-action-benchmark (customSmallerIsBetter)."""
-    entries = []
-    for r in rows:
-        name = r.rel.split("/")[-1].removesuffix(".py")
-        entries.append({
-            "name": f"{name} [PyRust]",
-            "value": round(r.rs_avg_ms, 3),
-            "unit": "ms",
-            "range": f"±{round(r.rs_std_ms, 3)} ms",
-            "extra": f"iters={r.cfg.iterations} trim={r.cfg.trim:.0f}%",
-        })
-        entries.append({
-            "name": f"{name} [Python]",
-            "value": round(r.py_avg_ms, 3),
-            "unit": "ms",
-            "range": f"±{round(r.py_std_ms, 3)} ms",
-            "extra": f"iters={r.cfg.iterations} trim={r.cfg.trim:.0f}%",
-        })
-    return entries
-
-
 def build_json_snapshot(rows: list[ScriptResult]) -> dict:
     commit = os.environ.get("GITHUB_SHA", "local")
     total_py = sum(r.py_avg_ms for r in rows)
@@ -673,7 +651,6 @@ def main() -> int:
                    help="write memory-usage comment to PATH (requires --memory-dir)")
     p.add_argument("--memory-full-out",      default="", metavar="PATH",
                    help="write the complete (untruncated) memory report to PATH for attachment")
-    p.add_argument("--benchmark-action-out", default="", metavar="PATH")
     p.add_argument("--svg-out",              default="", metavar="PATH")
     p.add_argument("--markdown-out",         default="", metavar="PATH")
     p.add_argument("--json-out",             default="", metavar="PATH")
@@ -724,10 +701,6 @@ def main() -> int:
     if rows and args.memory_full_out and memory:
         Path(args.memory_full_out).write_text(
             _memory_comment_md(rows, memory), encoding="utf-8"
-        )
-    if rows and args.benchmark_action_out:
-        Path(args.benchmark_action_out).write_text(
-            json.dumps(build_benchmark_action(rows), indent=2), encoding="utf-8"
         )
     if rows and args.markdown_out:
         Path(args.markdown_out).write_text(

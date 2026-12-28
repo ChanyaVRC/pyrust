@@ -13,7 +13,6 @@
 #   --pr-full-out PATH     write the complete (untruncated) timing report to PATH
 #   --memory-comment-out PATH  write Markdown memory comment (top-N) to PATH
 #   --memory-full-out PATH     write the complete (untruncated) memory report to PATH
-#   --benchmark-action-out PATH
 #   --svg-out PATH
 #   --markdown-out PATH
 #   --json-out PATH
@@ -60,7 +59,6 @@ PR_COMMENT_OUT=""
 PR_FULL_OUT=""
 MEMORY_COMMENT_OUT=""
 MEMORY_FULL_OUT=""
-BENCHMARK_ACTION_OUT=""
 SVG_OUT=""
 MARKDOWN_OUT=""
 JSON_OUT=""
@@ -76,7 +74,6 @@ while [[ $# -gt 0 ]]; do
     --pr-full-out)          PR_FULL_OUT="$2";           shift ;;
     --memory-comment-out)   MEMORY_COMMENT_OUT="$2";    shift ;;
     --memory-full-out)      MEMORY_FULL_OUT="$2";       shift ;;
-    --benchmark-action-out) BENCHMARK_ACTION_OUT="$2";  shift ;;
     --svg-out)              SVG_OUT="$2";               shift ;;
     --markdown-out)         MARKDOWN_OUT="$2";          shift ;;
     --json-out)             JSON_OUT="$2";              shift ;;
@@ -356,7 +353,6 @@ REPORT_ARGS=(
 [[ -n "$PR_FULL_OUT"          ]] && REPORT_ARGS+=(--pr-full-out          "$PR_FULL_OUT")
 [[ -n "$MEMORY_COMMENT_OUT"   ]] && REPORT_ARGS+=(--memory-comment-out   "$MEMORY_COMMENT_OUT")
 [[ -n "$MEMORY_FULL_OUT"      ]] && REPORT_ARGS+=(--memory-full-out      "$MEMORY_FULL_OUT")
-[[ -n "$BENCHMARK_ACTION_OUT" ]] && REPORT_ARGS+=(--benchmark-action-out "$BENCHMARK_ACTION_OUT")
 [[ -n "$SVG_OUT"              ]] && REPORT_ARGS+=(--svg-out              "$SVG_OUT")
 [[ -n "$MARKDOWN_OUT"         ]] && REPORT_ARGS+=(--markdown-out         "$MARKDOWN_OUT")
 [[ -n "$JSON_OUT"             ]] && REPORT_ARGS+=(--json-out             "$JSON_OUT")
