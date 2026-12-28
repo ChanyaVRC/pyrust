@@ -286,8 +286,7 @@ fn bootstrap_impl(
 
     // Offline-safe bootstrap: if an offline pip wheel is configured and present
     // on disk, invoke pip strictly offline (`--no-cache-dir --no-index
-    // --find-links`). Otherwise succeed cleanly without attempting any network
-    // access or crashing during unit/integration tests.
+    // --find-links`); never attempt network access.
     if let Some(wheel_path) = discover_offline_wheel(interp) {
         let wheel_dir = wheel_path
             .parent()
@@ -325,7 +324,12 @@ fn bootstrap_impl(
         );
     }
 
-    Ok(Value::int(0))
+    // No bundled wheel: failing loudly beats leaving a pip-less environment
+    // behind a successful exit status.
+    Err(PyError::named(
+        "FileNotFoundError",
+        "ensurepip: no bundled pip wheel found (set ensurepip._WHEEL_PKG_DIR or the WHEEL_PKG_DIR sysconfig variable to a directory containing pip-*.whl)",
+    ))
 }
 
 fn write_stderr(interp: &mut Interpreter, text: &str) {

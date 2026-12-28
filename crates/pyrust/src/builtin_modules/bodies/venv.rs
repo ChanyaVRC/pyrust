@@ -711,12 +711,16 @@ pyrust_module! {
                     &[Value::string(&executable), Value::string(&env_exe)],
                 )?;
                 // PyRust's binary is typically named `pyrust.exe`; also install
-                // `Scripts/python.exe` so standard venv activation & tooling work.
-                if !python_exe.eq_ignore_ascii_case("python.exe") {
+                // `Scripts/python.exe` and `Scripts/pythonw.exe` (CPython's venv
+                // layout) so standard venv activation & tooling work.
+                for name in ["python.exe", "pythonw.exe"] {
+                    if python_exe.eq_ignore_ascii_case(name) {
+                        continue;
+                    }
                     let py_dst_val = os_path_call(
                         _interp,
                         "join",
-                        &[Value::string(&binpath), Value::string("python.exe")],
+                        &[Value::string(&binpath), Value::string(name)],
                     )?;
                     let py_dst = render_instance_str(_interp, &py_dst_val)?;
                     call_method(
