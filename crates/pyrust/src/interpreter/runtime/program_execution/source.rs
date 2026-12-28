@@ -63,12 +63,17 @@ impl Interpreter {
         origin: SyntaxErrorSource<'_>,
     ) -> Result<(Vec<crate::ast::Stmt>, Vec<u32>)> {
         let synthetic_names = crate::lexer::take_synthetic_names_arm();
-        let (mut tokens, line_nos, cols, cols_end, warnings) =
+        let line_remap = crate::lexer::take_line_remap_arm();
+        let (mut tokens, mut line_nos, cols, cols_end, mut warnings) =
             crate::lexer::Lexer::new(origin.source)
                 .map_err(|e| resolve_syntax_error(e, origin))?
                 .into_tokens_with_pos_and_warnings();
         if synthetic_names {
             crate::lexer::decode_synthetic_names(&mut tokens);
+        }
+        if let Some(map) = line_remap {
+            crate::lexer::remap_lines(&mut line_nos, &map);
+            crate::lexer::remap_lines(warnings.iter_mut().map(|(line, _)| line), &map);
         }
         for (lineno, msg) in warnings {
             crate::interpreter::emit_syntax_warning_via_module(
@@ -107,11 +112,17 @@ impl Interpreter {
             mode: SourceMode::Single,
         };
         let synthetic_names = crate::lexer::take_synthetic_names_arm();
-        let (mut tokens, line_nos, cols, cols_end, warnings) = crate::lexer::Lexer::new(source)
-            .map_err(|e| resolve_syntax_error(e, origin))?
-            .into_tokens_with_pos_and_warnings();
+        let line_remap = crate::lexer::take_line_remap_arm();
+        let (mut tokens, mut line_nos, cols, cols_end, mut warnings) =
+            crate::lexer::Lexer::new(source)
+                .map_err(|e| resolve_syntax_error(e, origin))?
+                .into_tokens_with_pos_and_warnings();
         if synthetic_names {
             crate::lexer::decode_synthetic_names(&mut tokens);
+        }
+        if let Some(map) = line_remap {
+            crate::lexer::remap_lines(&mut line_nos, &map);
+            crate::lexer::remap_lines(warnings.iter_mut().map(|(line, _)| line), &map);
         }
         for (lineno, msg) in warnings {
             crate::interpreter::emit_syntax_warning_via_module(
