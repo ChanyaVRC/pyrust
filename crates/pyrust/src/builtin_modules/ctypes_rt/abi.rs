@@ -2,38 +2,15 @@
 //! callback trampoline pool (ZERO `libffi`, ZERO JIT/W^X, works across
 //! Linux x86_64/aarch64, macOS x86_64/aarch64, and Windows x64).
 
-use std::cell::{Cell, RefCell};
+use std::cell::RefCell;
 
+use crate::builtin_modules::capi_rt::lend::{lend, with_active_interp};
 use crate::error::{PyError, Result};
 use crate::interpreter::{ExpandedCallArg, Interpreter};
 use crate::value::{Value, ValueKind};
 
 use super::dynlib;
 use super::types::{CTypeInfo, PrimKind};
-
-// ── Active Interpreter TLS Guard for C -> Python Callbacks ───────────────────
-
-thread_local! {
-    static ACTIVE_INTERP: Cell<*mut Interpreter> = const { Cell::new(std::ptr::null_mut()) };
-}
-
-struct ActiveInterpGuard {
-    prev: *mut Interpreter,
-}
-
-impl ActiveInterpGuard {
-    fn push(interp: &mut Interpreter) -> Self {
-        let ptr: *mut Interpreter = interp;
-        let prev = ACTIVE_INTERP.with(|c| c.replace(ptr));
-        Self { prev }
-    }
-}
-
-impl Drop for ActiveInterpGuard {
-    fn drop(&mut self) {
-        ACTIVE_INTERP.with(|c| c.set(self.prev));
-    }
-}
 
 // ── ABI Value Classification ─────────────────────────────────────────────────
 
@@ -761,8 +738,18 @@ pub(crate) fn invoke_c_function(
         return Err(PyError::named("ValueError", "NULL function pointer"));
     }
 
-    let _guard = ActiveInterpGuard::push(interp);
+    lend(interp, || {
+        call_with_errno_sync(addr, args, ret_kind, use_errno, use_last_error)
+    })
+}
 
+fn call_with_errno_sync(
+    addr: usize,
+    args: &[AbiVal],
+    ret_kind: AbiRetKind,
+    use_errno: bool,
+    use_last_error: bool,
+) -> Result<AbiRet> {
     if use_errno {
         dynlib::sync_os_errno_before_call();
     }
@@ -940,36 +927,33 @@ fn run_callback(pool: CallbackPoolKind, idx: usize, raw_args: &[AbiVal]) -> AbiV
     let Some(slot) = slot_opt else {
         return AbiVal::Int(0);
     };
-    let interp_ptr = ACTIVE_INTERP.with(Cell::get);
-    if interp_ptr.is_null() {
-        return AbiVal::Int(0);
-    }
-    // SAFETY: `ACTIVE_INTERP` is exclusively set by `ActiveInterpGuard` on this exact
-    // thread for the duration of the enclosing `invoke_c_function` call.
-    let interp = unsafe { &mut *interp_ptr };
+    with_active_interp(|interp| {
+        let mut py_args = Vec::with_capacity(slot.argtypes.len());
+        for (i, arg_type) in slot.argtypes.iter().enumerate() {
+            let raw = raw_args.get(i).copied().unwrap_or(AbiVal::Int(0));
+            let py_val = match super::abi_val_to_python(interp, arg_type, raw) {
+                Ok(v) => v,
+                Err(_) => return AbiVal::Int(0),
+            };
+            py_args.push(ExpandedCallArg {
+                name: None,
+                value: py_val,
+            });
+        }
 
-    let mut py_args = Vec::with_capacity(slot.argtypes.len());
-    for (i, arg_type) in slot.argtypes.iter().enumerate() {
-        let raw = raw_args.get(i).copied().unwrap_or(AbiVal::Int(0));
-        let py_val = match super::abi_val_to_python(interp, arg_type, raw) {
+        let ret_val = match interp.call_function_expanded(slot.callable, &py_args) {
             Ok(v) => v,
             Err(_) => return AbiVal::Int(0),
         };
-        py_args.push(ExpandedCallArg {
-            name: None,
-            value: py_val,
-        });
-    }
 
-    let ret_val = match interp.call_function_expanded(slot.callable, &py_args) {
-        Ok(v) => v,
-        Err(_) => return AbiVal::Int(0),
-    };
-
-    match slot.restype {
-        None => AbiVal::Int(0),
-        Some(ref rt) => super::python_to_abi_return(interp, rt, &ret_val).unwrap_or(AbiVal::Int(0)),
-    }
+        match slot.restype {
+            None => AbiVal::Int(0),
+            Some(ref rt) => {
+                super::python_to_abi_return(interp, rt, &ret_val).unwrap_or(AbiVal::Int(0))
+            }
+        }
+    })
+    .unwrap_or(AbiVal::Int(0))
 }
 
 macro_rules! define_int4_ret_int_trampolines {
