@@ -75,3 +75,10 @@ def Special(self, params):
 print(Special[int], Special[[int]], Special.__doc__)
 print(sorted(typing._prohibited), sorted(typing._special))
 print(type(typing._prohibited).__name__, type(typing._special).__name__)
+
+# The wrappers are plain functions in CPython: an unbound __call__() needs a receiver.
+for wrapper in (double, typing.dataclass_transform(), typing.no_type_check_decorator(lambda f: f)):
+    try:
+        type(wrapper).__call__()
+    except TypeError as error:
+        print("TypeError", error)

@@ -162,16 +162,22 @@ pub(super) fn no_type_check_decorator(
     Ok(wrapper)
 }
 
+/// Split off `self` from an unbound `type(wrapper).__call__(...)`; the wrappers
+/// are plain functions in CPython, hence its wording for a missing receiver.
+fn split_receiver(args: &[ExpandedCallArg]) -> Result<(Value, &[ExpandedCallArg])> {
+    let [this, rest @ ..] = args else {
+        return Err(pyrust_core::descriptor_needs_arg!("__call__", "function"));
+    };
+    Ok((this.value.clone(), rest))
+}
+
 pub(super) fn no_type_check_decorated_call(
     interp: &mut Interpreter,
     args: &[ExpandedCallArg],
 ) -> Result<Value> {
-    let this = args
-        .first()
-        .map(|a| a.value.clone())
-        .unwrap_or_else(Value::none);
+    let (this, rest) = split_receiver(args)?;
     let decorator = own_attr(&this, "__wrapped__").unwrap_or_else(Value::none);
-    let func = interp.call_function_expanded(decorator, &args[1..])?;
+    let func = interp.call_function_expanded(decorator, rest)?;
     no_type_check_value(interp, func)
 }
 
@@ -206,17 +212,14 @@ pub(super) fn tp_cache(interp: &mut Interpreter, args: &[ExpandedCallArg]) -> Re
 /// The wrapper's `__call__`: the cached call, else the plain call after a
 /// `TypeError` (CPython's `inner`).
 pub(super) fn tp_cache_call(interp: &mut Interpreter, args: &[ExpandedCallArg]) -> Result<Value> {
-    let this = args
-        .first()
-        .map(|a| a.value.clone())
-        .unwrap_or_else(Value::none);
+    let (this, rest) = split_receiver(args)?;
     let cache = own_attr(&this, "_cache").unwrap_or_else(Value::none);
     let func = own_attr(&this, "__wrapped__").unwrap_or_else(Value::none);
     match try_except(interp, "TypeError", |interp| {
-        interp.call_function_expanded(cache, &args[1..])
+        interp.call_function_expanded(cache, rest)
     })? {
         Ok(value) => Ok(value),
-        Err(_) => interp.call_function_expanded(func, &args[1..]),
+        Err(_) => interp.call_function_expanded(func, rest),
     }
 }
 
@@ -299,11 +302,8 @@ pub(super) fn dataclass_transform_call(
     interp: &mut Interpreter,
     args: &[ExpandedCallArg],
 ) -> Result<Value> {
-    let this = args
-        .first()
-        .map(|a| a.value.clone())
-        .unwrap_or_else(Value::none);
-    let mut bound = bind(&args::DATACLASS_TRANSFORM_DECORATOR, &args[1..])?;
+    let (this, rest) = split_receiver(args)?;
+    let mut bound = bind(&args::DATACLASS_TRANSFORM_DECORATOR, rest)?;
     let cls_or_fn = bound.or_none(0);
     let record = new_dict();
     for key in [
