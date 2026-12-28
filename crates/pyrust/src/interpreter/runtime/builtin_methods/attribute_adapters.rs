@@ -709,11 +709,12 @@ impl Interpreter {
         }
         // CPython's C callables (and the builtin types PyRust spells as
         // callables, like `property`) expose their Argument Clinic signature,
-        // `None` when they have none (#3796).
-        if name == "__text_signature__"
-            && let Some(signature) = pyrust_builtins::text_signature::for_key(func_name)
-        {
-            return Ok(text_signature_value(signature));
+        // `None` when they have none (#3796); a callable CPython implements in
+        // Python has no table row, and `None` is the answer for those too.
+        if name == "__text_signature__" {
+            return Ok(text_signature_value(
+                pyrust_builtins::text_signature::for_key(func_name).flatten(),
+            ));
         }
         if func_name == "str" {
             match name {
@@ -964,6 +965,7 @@ impl Interpreter {
             {
                 return Ok(signature);
             }
+            return Ok(Value::none());
         }
         // A module-level native callable is bound to its module, like every
         // builtin function (`operator.index.__self__` is `_operator`).
