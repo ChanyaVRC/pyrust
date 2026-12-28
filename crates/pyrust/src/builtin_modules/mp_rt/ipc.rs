@@ -24,6 +24,8 @@ pub(crate) const CHALLENGE: &[u8] = b"#CHALLENGE#";
 pub(crate) const WELCOME: &[u8] = b"#WELCOME#";
 pub(crate) const FAILURE: &[u8] = b"#FAILURE#";
 pub(crate) const MESSAGE_LENGTH: usize = 20;
+/// Largest pre-auth frame accepted (CPython: `recv_bytes(256)`).
+const MAX_AUTH_MESSAGE: usize = 256;
 
 /// Payload transferred to the broker for a one-shot full-duplex pipe relay.
 pub(crate) struct PipeRelayTarget {
@@ -274,8 +276,13 @@ impl ConnectionCore {
     }
 
     /// Receive a raw framed byte message (releasing GIL while blocked).
-    /// Returns `Ok(None)` on clean EOF.
-    pub(crate) fn recv_bytes_raw(&self, interp: &mut Interpreter) -> Result<Option<Vec<u8>>> {
+    /// Returns `Ok(None)` on clean EOF. A length header above `max` raises
+    /// `OSError("bad message length")` before any body buffer is allocated.
+    pub(crate) fn recv_bytes_raw(
+        &self,
+        interp: &mut Interpreter,
+        max: Option<usize>,
+    ) -> Result<Option<Vec<u8>>> {
         if !self.readable {
             return Err(PyError::named("OSError", "connection is write-only"));
         }
@@ -283,6 +290,7 @@ impl ConnectionCore {
             return Err(PyError::named("OSError", "handle is closed"));
         }
         let gil = Arc::clone(&interp.cold.gil_state);
+        let mut too_long = false;
         let res: io::Result<Option<Vec<u8>>> = interp.release_gil_during(|| {
             let mut guard = self
                 .reader
@@ -323,6 +331,10 @@ impl ConnectionCore {
                 }
             }
             let len = u32::from_be_bytes(hdr) as usize;
+            if max.is_some_and(|max| len > max) {
+                too_long = true;
+                return Ok(None);
+            }
             let mut buf = vec![0u8; len];
             let mut body_read = 0usize;
             while body_read < len {
@@ -350,6 +362,9 @@ impl ConnectionCore {
             let _ = stream.set_read_timeout(None);
             Ok(Some(buf))
         });
+        if too_long {
+            return Err(PyError::named("OSError", "bad message length"));
+        }
         res.map_err(|e| PyError::from_io_error(&e, None))
     }
 
@@ -698,9 +713,11 @@ pub(crate) fn deliver_challenge_core(
     challenge_payload.extend_from_slice(&msg_raw);
     conn.send_bytes_raw(interp, &challenge_payload)?;
 
-    let response = conn.recv_bytes_raw(interp)?.ok_or_else(|| {
-        super::raise_context_error(interp, "AuthenticationError", "digest received was wrong")
-    })?;
+    let response = conn
+        .recv_bytes_raw(interp, Some(MAX_AUTH_MESSAGE))?
+        .ok_or_else(|| {
+            super::raise_context_error(interp, "AuthenticationError", "digest received was wrong")
+        })?;
     let expected = compute_hmac_digest(
         interp,
         authkey,
@@ -726,9 +743,11 @@ pub(crate) fn answer_challenge_core(
     conn: &ConnectionCore,
     authkey: &[u8],
 ) -> Result<()> {
-    let message = conn.recv_bytes_raw(interp)?.ok_or_else(|| {
-        super::raise_context_error(interp, "AuthenticationError", "missing challenge")
-    })?;
+    let message = conn
+        .recv_bytes_raw(interp, Some(MAX_AUTH_MESSAGE))?
+        .ok_or_else(|| {
+            super::raise_context_error(interp, "AuthenticationError", "missing challenge")
+        })?;
     if !message.starts_with(CHALLENGE) {
         return Err(super::raise_context_error(
             interp,
@@ -743,9 +762,11 @@ pub(crate) fn answer_challenge_core(
         compute_hmac_digest(interp, authkey, body, "md5")?
     };
     conn.send_bytes_raw(interp, &digest)?;
-    let reply = conn.recv_bytes_raw(interp)?.ok_or_else(|| {
-        super::raise_context_error(interp, "AuthenticationError", "digest sent was rejected")
-    })?;
+    let reply = conn
+        .recv_bytes_raw(interp, Some(MAX_AUTH_MESSAGE))?
+        .ok_or_else(|| {
+            super::raise_context_error(interp, "AuthenticationError", "digest sent was rejected")
+        })?;
     if reply != WELCOME {
         return Err(super::raise_context_error(
             interp,
