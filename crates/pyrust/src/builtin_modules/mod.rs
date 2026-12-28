@@ -510,6 +510,7 @@ macro_rules! pyrust_builtin_modules {
                 "codecs" => return codecs::post_load_init(interp, module),
                 "asyncio" => return asyncio::post_load_init(interp, module),
                 "asyncio.__main__" => return asyncio_main::post_load_init(interp, module),
+                "_pyrust_cli" => return _pyrust_cli::post_load_init(interp, module),
                 "asyncio.proactor_events" => {
                     return asyncio_proactor_events::post_load_init(interp, module);
                 }

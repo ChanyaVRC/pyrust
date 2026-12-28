@@ -23,8 +23,7 @@
 //
 // Deliberate differences: native functions have no `__doc__`, the module
 // constants (`NV_MAGICCONST`, `TWOPI`, ...) are read when a distribution
-// starts rather than at every use, and `_sha512`, `_test_generator` and
-// `_test` are not bound.
+// starts rather than at every use, and `_sha512` is not bound.
 //
 // Reference: <https://docs.python.org/3.12/library/random.html>
 
@@ -36,6 +35,7 @@ use pyrust_derive::pyrust_module;
 use crate::builtin_modules::json::args::{self, Sig};
 use crate::builtin_modules::macros::link_class_bases;
 use crate::error::{PyError, Result};
+use crate::interpreter::builtin_args::PyValueRef;
 use crate::interpreter::{ExpandedCallArg, Interpreter};
 use crate::value::{PyClass, PyModule, Value, ValueKind};
 
@@ -49,6 +49,8 @@ mod dists;
 mod docs;
 #[path = "random/methods.rs"]
 mod methods;
+#[path = "random/selftest.rs"]
+mod selftest;
 #[path = "random/seq.rs"]
 mod seq;
 #[path = "random/support.rs"]
@@ -469,6 +471,7 @@ pub(crate) fn post_load_init(
     }
     let mut order: Vec<&str> = MODULE_ORDER.to_vec();
     order.extend(INST_METHODS);
+    order.extend(["_test_generator", "_test"]);
     reorder(&mut module.attrs, &order);
     Ok(())
 }
@@ -759,5 +762,19 @@ pyrust_module! {
                 "System entropy source does not have state.",
             ))
         }
+    }
+
+    /// `python -m random` timing and moment report for one generator.
+    fn _test_generator(
+        n: PyValueRef<'_>,
+        func: PyValueRef<'_>,
+        args: PyValueRef<'_>,
+    ) -> Result<Value> {
+        selftest::test_generator(_interp, n.0, func.0, args.0)
+    }
+
+    /// `python -m random` self-test over every distribution.
+    fn _test(#[default(None)] n: Option<PyValueRef<'_>>) -> Result<Value> {
+        selftest::test(_interp, n.map_or_else(|| Value::int(10_000), |n| n.0.clone()))
     }
 }

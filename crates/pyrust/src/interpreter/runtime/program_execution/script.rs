@@ -648,6 +648,14 @@ impl Interpreter {
             }
         };
 
+        if matches!(
+            target,
+            crate::interpreter::namespaces::MainModuleTarget::Runpy
+        ) {
+            self.seed_module_dunders(false, false);
+            return self.run_runpy_main(module_name, true);
+        }
+
         // `runpy._run_module_as_main` gives `__main__` the running module's
         // spec, its loader, `spec.cached` and `spec.parent` (issue #3851).
         let main_spec = self.main_module_spec(module_name, &target);
@@ -664,6 +672,7 @@ impl Interpreter {
                 let argv0 = resolved_path.clone();
                 (src, resolved_path, package_name, true, argv0)
             }
+            crate::interpreter::namespaces::MainModuleTarget::Runpy => unreachable!(),
             crate::interpreter::namespaces::MainModuleTarget::Builtin {
                 virtual_path,
                 source,
@@ -710,7 +719,13 @@ impl Interpreter {
         self.ensure_main_module_registered();
         self.seed_module_dunders(false, false);
         self.initialize_script_argv()?;
+        self.run_runpy_main("__main__", false)
+    }
 
+    /// Execute `module_name` through `runpy._run_module_as_main(module_name,
+    /// alter_argv)`, which resolves it with `importlib` (so through
+    /// `sys.path_hooks`, e.g. inside a `.zip` archive on `sys.path`).
+    fn run_runpy_main(&mut self, module_name: &str, alter_argv: bool) -> Result<()> {
         pyrust_core::reset_captured_error_frames();
         let outcome = (|| -> Result<Value> {
             let runpy = self.load_module("runpy")?;
@@ -720,11 +735,11 @@ impl Interpreter {
                 &[
                     ExpandedCallArg {
                         name: None,
-                        value: Value::string("__main__"),
+                        value: Value::string(module_name),
                     },
                     ExpandedCallArg {
                         name: None,
-                        value: Value::bool_(false),
+                        value: Value::bool_(alter_argv),
                     },
                 ],
             )

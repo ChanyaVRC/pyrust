@@ -7,6 +7,21 @@
 // module code), so theirs go through the private native `_pyrust_cli` module,
 // which keeps `code` and `http.server` namespaces identical to CPython's.
 
+/// `import <module>` the way `runpy` does for `-m`: a module's import-time
+/// `DeprecationWarning` is attributed to `runpy` there, which the default
+/// filters hide, whereas here the importer is `__main__`.
+macro_rules! quiet_import {
+    ($module:literal, $rest:literal) => {
+        concat!(
+            "import warnings\nwith warnings.catch_warnings():\n    \
+             warnings.simplefilter(\"ignore\", DeprecationWarning)\n    import ",
+            $module,
+            "\n",
+            $rest
+        )
+    };
+}
+
 /// The `__main__` source and `sys.argv[0]` to run `-m <module_name>` with, for
 /// a natively ported stdlib module that has a command line.
 ///
@@ -67,6 +82,28 @@ fn stdlib_cli_main(module_name: &str) -> Option<(String, &'static str)> {
         "pickletools" => (
             "pickletools.py",
             "import _pyrust_cli\n_pyrust_cli.pickletools()\n",
+        ),
+        // The module-level `__main__` blocks of these are plain calls into
+        // names the native modules bind like CPython's.
+        "difflib" => ("difflib.py", "import difflib\ndifflib._test()\n"),
+        "random" => ("random.py", "import random\nrandom._test()\n"),
+        "pickle" => ("pickle.py", "import _pyrust_cli\n_pyrust_cli.pickle()\n"),
+        "pstats" => ("pstats.py", "import _pyrust_cli\n_pyrust_cli.pstats()\n"),
+        "uu" => ("uu.py", quiet_import!("uu", "uu.test()\n")),
+        "imghdr" => ("imghdr.py", quiet_import!("imghdr", "imghdr.test()\n")),
+        "sndhdr" => ("sndhdr.py", quiet_import!("sndhdr", "sndhdr.test()\n")),
+        "mailcap" => ("mailcap.py", quiet_import!("mailcap", "mailcap.test()\n")),
+        "runpy" => (
+            "runpy.py",
+            "import sys, runpy\nif len(sys.argv) < 2:\n    print(\"No module specified for execution\", file=sys.stderr)\nelse:\n    del sys.argv[0]\n    runpy._run_module_as_main(sys.argv[0])\n",
+        ),
+        "textwrap" => (
+            "textwrap.py",
+            "import textwrap\nprint(textwrap.dedent(\"Hello there.\\n  This is indented.\"))\n",
+        ),
+        "getopt" => (
+            "getopt.py",
+            "import sys, getopt\nprint(getopt.getopt(sys.argv[1:], \"a:b\", [\"alpha=\", \"beta\"]))\n",
         ),
         "http.cookies" => ("cookies.py", "import http.cookies\n"),
         "encodings.rot_13" => (
