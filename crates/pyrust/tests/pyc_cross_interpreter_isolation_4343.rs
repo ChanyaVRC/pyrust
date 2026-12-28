@@ -57,14 +57,13 @@ fn compiled_pyc_does_not_carry_cpythons_magic() {
     assert_eq!(out, "True True");
 }
 
-#[test]
-fn pyc_with_cpythons_magic_is_stale_and_recompiled() {
-    let dir = Scratch::new("stale");
+/// `magic` heads a `.pyc` whose payload PyRust cannot run (garbage stands in
+/// for it): the loader must treat it as stale and compile `m.py` instead.
+fn stale_pyc_is_recompiled(name: &str, magic: [u8; 4]) {
+    let dir = Scratch::new(name);
     let cache = dir.0.join("__pycache__");
     fs::create_dir(&cache).expect("mkdir");
-    // A CPython-written pyc: its magic, a zero header, and a code object PyRust
-    // cannot run (garbage payload stands in for it).
-    let mut pyc = CPYTHON_MAGIC.to_vec();
+    let mut pyc = magic.to_vec();
     pyc.extend_from_slice(&[0; 12]);
     pyc.extend_from_slice(b"not PyRust bytecode");
     fs::write(cache.join("m.cpython-312.pyc"), pyc).expect("write pyc");
@@ -77,4 +76,15 @@ fn pyc_with_cpythons_magic_is_stale_and_recompiled() {
          print(namespace['VALUE'])",
     );
     assert_eq!(out, "7");
+}
+
+#[test]
+fn pyc_with_cpythons_magic_is_stale_and_recompiled() {
+    stale_pyc_is_recompiled("stale", CPYTHON_MAGIC);
+}
+
+/// PyRust's own earlier magic (`PR`), whose `.pyc`s lack the code payload.
+#[test]
+fn pyc_with_a_retired_pyrust_magic_is_stale_and_recompiled() {
+    stale_pyc_is_recompiled("retired", *b"PR\r\n");
 }
