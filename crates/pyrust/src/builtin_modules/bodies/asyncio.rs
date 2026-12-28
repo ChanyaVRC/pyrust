@@ -59,6 +59,16 @@ struct DefaultPolicyState {
 }
 
 /// The calling thread's `(_local._loop, _local._set_called)` of `policy`.
+/// `asyncio.coroutines._is_debug_mode()`: the initial `loop.get_debug()`.
+/// `-X dev` enables it; `PYTHONASYNCIODEBUG` does when set to any non-empty
+/// string (even `0`) unless `-E` / `-I` ignore the environment.
+fn is_debug_mode(interp: &Interpreter) -> bool {
+    let config = &interp.cold.runtime_config;
+    config.dev_mode
+        || (config.ignore_environment == 0
+            && std::env::var_os("PYTHONASYNCIODEBUG").is_some_and(|value| !value.is_empty()))
+}
+
 fn policy_local_loop(interp: &mut Interpreter, policy: &Value) -> Result<(Option<Value>, bool)> {
     let local = with_native_state::<DefaultPolicyState, _>(policy, "EventLoopPolicy", |st| {
         Ok(st.local.clone())
@@ -4666,8 +4676,9 @@ pyrust_module! {
     #[native_state(LoopState)]
     class BaseEventLoop("AbstractEventLoop") {
         fn __init__(#[positional_only] self_val: PyValueRef<'_>) -> Result<Value> {
-            let _ = _interp;
-            set_state(self_val.0, LoopState::new())?;
+            let mut state = LoopState::new();
+            state.debug = is_debug_mode(_interp);
+            set_state(self_val.0, state)?;
             Ok(Value::none())
         }
 
