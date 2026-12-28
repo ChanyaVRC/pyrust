@@ -184,3 +184,36 @@ fn damaged_pyrust_payload_raises_instead_of_crashing() {
     );
     assert!(out.starts_with("[] "), "{out}");
 }
+
+/// `co_code` ignores constants, so `x = 'A'` and `x = 'B'` share a token:
+/// loading must not hand back whichever body the registry holds first.
+#[test]
+fn same_shape_code_with_other_constants_is_not_swapped_in_process() {
+    let dir = Scratch::new("collide_local");
+    let out = run_ok(
+        &dir.0,
+        "import marshal\n\
+         a = compile(\"x = 'A'\", 'm.py', 'exec')\n\
+         b = compile(\"x = 'B'\", 'm.py', 'exec')\n\
+         ns = {}\n\
+         exec(marshal.loads(marshal.dumps(b)), ns)\n\
+         print(ns['x'])",
+    );
+    assert_eq!(out, "B");
+}
+
+#[test]
+fn same_shape_code_with_other_constants_is_not_swapped_across_processes() {
+    let dir = Scratch::new("collide_fresh");
+    let out = cross_process(
+        &dir.0,
+        "import marshal\n\
+         open('code.bin', 'wb').write(marshal.dumps(compile(\"x = 'B'\", 'm.py', 'exec')))",
+        "import marshal\n\
+         a = compile(\"x = 'A'\", 'm.py', 'exec')\n\
+         ns = {}\n\
+         exec(marshal.loads(open('code.bin', 'rb').read()), ns)\n\
+         print(ns['x'], a.co_consts)",
+    );
+    assert_eq!(out, "B ('A',)");
+}

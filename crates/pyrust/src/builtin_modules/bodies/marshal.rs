@@ -1256,9 +1256,19 @@ impl<S: ByteSource> MarshalReader<S> {
                     flags,
                     argcount,
                     &varnames,
-                );
-                // Another process wrote this: its token resolves to nothing
-                // here, so compile the source again.
+                )
+                // The token ignores constants, so `x = 'A'` and `x = 'B'`
+                // share one: reuse a body only if it was built from this source.
+                .filter(|res| {
+                    origin.as_ref().is_none_or(|want| {
+                        res.exec_meta
+                            .as_deref()
+                            .and_then(|meta| meta.downcast_ref::<crate::interpreter::CodeState>())
+                            .is_some_and(|cs| cs.origin.as_ref() == Some(want))
+                    })
+                });
+                // Another process wrote this, or the token matched other
+                // code: compile the source again.
                 if resolved.is_none()
                     && let Some(origin) = origin
                 {
