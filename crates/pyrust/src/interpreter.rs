@@ -2443,6 +2443,9 @@ pub(crate) struct CodeState {
     /// The parsed program `compile()` built `code` from, for the name-mode
     /// rebuild a non-dict `locals` mapping needs (issue #3897).
     pub(crate) name_mode: Option<Rc<NameModeProgram>>,
+    /// What `compile()` built `code` from, so `marshal` can rebuild it in
+    /// another process (#4345).  `None` once `code.replace()` changed it.
+    pub(crate) origin: Option<Rc<compile_origin::CompileOrigin>>,
 }
 
 /// Construct a unified `code` object (`pyrust_builtins::code::CODE_OPS`)
@@ -2456,6 +2459,7 @@ pub(crate) fn value_code_object_with_flags(
     local_index: Rc<HashMap<String, crate::bytecode::Reg>>,
     extra_flags: i64,
     name_mode: Option<Rc<NameModeProgram>>,
+    origin: Option<Rc<compile_origin::CompileOrigin>>,
 ) -> Value {
     let firstlineno = if code.first_lineno != 0 {
         code.first_lineno as i64
@@ -2488,6 +2492,7 @@ pub(crate) fn value_code_object_with_flags(
         mode,
         local_index,
         name_mode,
+        origin,
     });
     let code_bytes = register_pyrust_co_code(&code, None, Some(&meta));
     pyrust_builtins::code::install_raw_code_body_eq(fncode_body_eq);
@@ -2557,5 +2562,6 @@ include!("interpreter/runtime.rs");
 include!("interpreter/helpers.rs");
 
 pub(crate) mod builtin_args;
+pub(crate) mod compile_origin;
 
 include!("interpreter/tests.rs");

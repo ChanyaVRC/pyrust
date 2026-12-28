@@ -628,15 +628,6 @@ pyrust_module! {
         const PYCF_ALLOW_TOP_LEVEL_AWAIT: i64 = 0x2000;
         const PYCF_ALLOW_INCOMPLETE_INPUT: i64 = 0x4000;
         const CO_FUTURE_ANNOTATIONS: i64 = 0x100_0000;
-        // The `__future__` feature bits (`CO_FUTURE_*`) a code object carries.
-        const FUTURE_FLAGS_MASK: i64 = 0x2_0000 // CO_FUTURE_DIVISION
-            | 0x4_0000 // CO_FUTURE_ABSOLUTE_IMPORT
-            | 0x8_0000 // CO_FUTURE_WITH_STATEMENT
-            | 0x10_0000 // CO_FUTURE_PRINT_FUNCTION
-            | 0x20_0000 // CO_FUTURE_UNICODE_LITERALS
-            | 0x40_0000 // CO_FUTURE_BARRY_AS_BDFL
-            | 0x80_0000 // CO_FUTURE_GENERATOR_STOP
-            | CO_FUTURE_ANNOTATIONS;
         // All recognised CPython 3.12 compiler & __future__ flags.
         const KNOWN_FLAGS_MASK: i64 = 0x0010 // CO_NESTED
             | 0x0100 // PyCF_SOURCE_IS_UTF8
@@ -729,8 +720,6 @@ pyrust_module! {
 
         let only_ast = (flags_int & PYCF_ONLY_AST) != 0;
         let type_comments = (flags_int & PYCF_TYPE_COMMENTS) != 0;
-        let allow_top_level_await = (flags_int & PYCF_ALLOW_TOP_LEVEL_AWAIT) != 0;
-        let future_annotations = (flags_int & CO_FUTURE_ANNOTATIONS) != 0;
 
         let compile_filename = extract_compile_filename(_interp, filename.0)?;
 
@@ -886,201 +875,22 @@ pyrust_module! {
             ));
         }
 
-        let inject_future_annotations = |program: &mut Vec<crate::ast::Stmt>,
-                                         linenos: &mut Vec<u32>| {
-            if !future_annotations {
-                return;
-            }
-            let future_sym = pyrust_core::Symbol::intern("__future__");
-            let annotations_sym = pyrust_core::Symbol::intern("annotations");
-            let mut future_end = 0usize;
-            while let Some(crate::ast::Stmt::ImportFrom { module, names, .. }) = program.get(future_end)
-            {
-                if *module != future_sym {
-                    break;
-                }
-                if names.iter().any(|(name, _)| *name == annotations_sym) {
-                    return;
-                }
-                future_end += 1;
-            }
-            let alias = pyrust_core::Symbol::intern("__pyrust_future_annotations__");
-            let first_line = linenos.first().copied().unwrap_or(1);
-            program.insert(
-                0,
-                crate::ast::Stmt::ImportFrom {
-                    module: future_sym,
-                    names: vec![(annotations_sym, Some(alias))],
-                    span: crate::ast::SrcSpan::UNKNOWN,
-                },
-            );
-            linenos.insert(0, first_line);
-            let del_pos = future_end + 1;
-            program.insert(
-                del_pos,
-                crate::ast::Stmt::Delete(vec![crate::ast::Expr::Var(alias, None)]),
-            );
-            linenos.insert(del_pos, first_line);
+        let mode = match mode_str {
+            "exec" => crate::interpreter::CodeMode::Exec,
+            "eval" => crate::interpreter::CodeMode::Eval,
+            _ => crate::interpreter::CodeMode::Single,
         };
-
-        let compile_opts = crate::compiler::CompileOptions {
+        let origin = Rc::new(crate::interpreter::compile_origin::CompileOrigin {
+            source: source_text,
+            filename: compile_filename,
+            mode,
+            flags: flags_int,
             optimize: effective_optimize,
-            allow_top_level_await,
-        };
-        // `__future__` feature bits already in force (flags passed in, or inherited
-        // from the calling frame) end up in `co_flags`; statements in the source
-        // add theirs below.
-        let base_co_flags = flags_int & FUTURE_FLAGS_MASK;
-
-        // The unparsed tree spells non-identifier names (`@py_builtins`); the
-        // parse below restores them.
-        crate::lexer::arm_synthetic_names(source_is_ast);
-        crate::lexer::arm_line_remap(line_remap);
-        match mode_str {
-            "exec" => {
-                let (mut program, mut linenos) = _interp
-                    .parse_source_to_stmts_with_warnings(&source_text, &compile_filename)?;
-                if ast_linenos.len() == linenos.len() {
-                    for (dst, &src_ln) in linenos.iter_mut().zip(ast_linenos.iter()) {
-                        if src_ln != 0 {
-                            *dst = src_ln;
-                        }
-                    }
-                }
-                let extra_co_flags = base_co_flags | source_future_flags(&program);
-                inject_future_annotations(&mut program, &mut linenos);
-                let empty: std::collections::HashSet<String> = std::collections::HashSet::new();
-                let global_names = crate::interpreter::collect_global_names(&program);
-                let local_names = crate::interpreter::collect_local_names(
-                    &[],
-                    &program,
-                    &global_names,
-                    &empty,
-                );
-                let local_index: Rc<
-                    std::collections::HashMap<String, crate::bytecode::Reg>,
-                > = Rc::new(
-                    (0u32..)
-                        .zip(local_names.iter())
-                        .map(|(i, n)| (n.clone(), i))
-                        .collect(),
-                );
-                let code = crate::compiler::compile_script_with_options(
-                    &program,
-                    Rc::clone(&local_index),
-                    false,
-                    &linenos,
-                    &compile_filename,
-                    compile_opts,
-                )
-                .map_err(|e| crate::interpreter::resolve_compile_error(e, &source_text))
-                .map(|c| Rc::new(crate::optimizer::optimize(c)))?;
-                let name_mode = crate::interpreter::NameModeProgram::new(
-                    program,
-                    linenos,
-                    &compile_filename,
-                    crate::interpreter::CodeMode::Exec,
-                    compile_opts,
-                );
-                Ok(crate::interpreter::value_code_object_with_flags(
-                    code,
-                    crate::interpreter::CodeMode::Exec,
-                    local_index,
-                    extra_co_flags,
-                    Some(name_mode),
-                ))
-            }
-            "eval" => {
-                let (program, mut linenos) = _interp
-                    .parse_eval_source_to_stmts_with_warnings(&source_text, &compile_filename)?;
-                if ast_linenos.len() == linenos.len() {
-                    for (dst, &src_ln) in linenos.iter_mut().zip(ast_linenos.iter()) {
-                        if src_ln != 0 {
-                            *dst = src_ln;
-                        }
-                    }
-                }
-                let local_index =
-                    crate::interpreter::Interpreter::eval_expression_local_index(&program);
-                let code = crate::compiler::compile_eval_expr_with_options(
-                    &program,
-                    Rc::clone(&local_index),
-                    &linenos,
-                    &compile_filename,
-                    compile_opts,
-                )
-                .map_err(|e| crate::interpreter::resolve_compile_error(e, &source_text))
-                .map(|c| Rc::new(crate::optimizer::optimize(c)))?;
-                let name_mode = crate::interpreter::NameModeProgram::new(
-                    program,
-                    linenos,
-                    &compile_filename,
-                    crate::interpreter::CodeMode::Eval,
-                    compile_opts,
-                );
-                Ok(crate::interpreter::value_code_object_with_flags(
-                    code,
-                    crate::interpreter::CodeMode::Eval,
-                    local_index,
-                    base_co_flags,
-                    Some(name_mode),
-                ))
-            }
-            "single" => {
-                let (mut program, mut linenos) = _interp
-                    .parse_single_source_to_stmts_with_warnings(&source_text, &compile_filename)?;
-                if ast_linenos.len() == linenos.len() {
-                    for (dst, &src_ln) in linenos.iter_mut().zip(ast_linenos.iter()) {
-                        if src_ln != 0 {
-                            *dst = src_ln;
-                        }
-                    }
-                }
-                let extra_co_flags = base_co_flags | source_future_flags(&program);
-                inject_future_annotations(&mut program, &mut linenos);
-                let empty: std::collections::HashSet<String> = std::collections::HashSet::new();
-                let global_names = crate::interpreter::collect_global_names(&program);
-                let local_names = crate::interpreter::collect_local_names(
-                    &[],
-                    &program,
-                    &global_names,
-                    &empty,
-                );
-                let local_index: Rc<
-                    std::collections::HashMap<String, crate::bytecode::Reg>,
-                > = Rc::new(
-                    (0u32..)
-                        .zip(local_names.iter())
-                        .map(|(i, n)| (n.clone(), i))
-                        .collect(),
-                );
-                let code = crate::compiler::compile_script_with_options(
-                    &program,
-                    Rc::clone(&local_index),
-                    true,
-                    &linenos,
-                    &compile_filename,
-                    compile_opts,
-                )
-                .map_err(|e| crate::interpreter::resolve_compile_error(e, &source_text))
-                .map(|c| Rc::new(crate::optimizer::optimize(c)))?;
-                let name_mode = crate::interpreter::NameModeProgram::new(
-                    program,
-                    linenos,
-                    &compile_filename,
-                    crate::interpreter::CodeMode::Single,
-                    compile_opts,
-                );
-                Ok(crate::interpreter::value_code_object_with_flags(
-                    code,
-                    crate::interpreter::CodeMode::Single,
-                    local_index,
-                    extra_co_flags,
-                    Some(name_mode),
-                ))
-            }
-            _ => unreachable!(),
-        }
+            synthetic_names: source_is_ast,
+            line_remap,
+            ast_linenos,
+        });
+        compile_from_origin(_interp, &origin)
     }
 
     /// CPython: dir([object]) — list of attribute names.

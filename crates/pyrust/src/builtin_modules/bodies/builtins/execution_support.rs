@@ -374,6 +374,7 @@ fn exec_source_audited(
         Rc::clone(&local_index),
         extra_co_flags,
         Some(name_mode.clone()),
+        None,
     );
     interp.emit_audit_event_slow("exec", std::slice::from_ref(&code_obj))?;
     if let Some((mapping, globals)) = mapping_locals {
@@ -443,6 +444,7 @@ fn eval_source_audited(
         Rc::clone(&local_index),
         0,
         Some(name_mode.clone()),
+        None,
     );
     interp.emit_audit_event_slow("exec", std::slice::from_ref(&code_obj))?;
     if let Some(mapping) = locals_opt
@@ -617,6 +619,218 @@ fn source_future_flags(program: &[crate::ast::Stmt]) -> i64 {
         }
     }
     flags
+}
+
+/// `__future__` feature bits (`CO_FUTURE_*`) a code object carries in `co_flags`.
+const FUTURE_FLAGS_MASK: i64 = 0x2_0000 // CO_FUTURE_DIVISION
+    | 0x4_0000 // CO_FUTURE_ABSOLUTE_IMPORT
+    | 0x8_0000 // CO_FUTURE_WITH_STATEMENT
+    | 0x10_0000 // CO_FUTURE_PRINT_FUNCTION
+    | 0x20_0000 // CO_FUTURE_UNICODE_LITERALS
+    | 0x40_0000 // CO_FUTURE_BARRY_AS_BDFL
+    | 0x80_0000 // CO_FUTURE_GENERATOR_STOP
+    | 0x100_0000; // CO_FUTURE_ANNOTATIONS
+
+/// Compile `origin` into a `code` object: the tail of `compile()`, also run by
+/// `marshal.loads` to rebuild a code object another process wrote (#4345).
+pub(crate) fn compile_from_origin(
+    interp: &mut Interpreter,
+    origin: &Rc<crate::interpreter::compile_origin::CompileOrigin>,
+) -> Result<Value> {
+    const PYCF_ALLOW_TOP_LEVEL_AWAIT: i64 = 0x2000;
+    const CO_FUTURE_ANNOTATIONS: i64 = 0x100_0000;
+    let flags_int = origin.flags;
+    let allow_top_level_await = (flags_int & PYCF_ALLOW_TOP_LEVEL_AWAIT) != 0;
+    let future_annotations = (flags_int & CO_FUTURE_ANNOTATIONS) != 0;
+    let source_text = &origin.source;
+    let compile_filename = &origin.filename;
+    let ast_linenos = &origin.ast_linenos;
+
+    let inject_future_annotations = |program: &mut Vec<crate::ast::Stmt>,
+                                     linenos: &mut Vec<u32>| {
+        if !future_annotations {
+            return;
+        }
+        let future_sym = pyrust_core::Symbol::intern("__future__");
+        let annotations_sym = pyrust_core::Symbol::intern("annotations");
+        let mut future_end = 0usize;
+        while let Some(crate::ast::Stmt::ImportFrom { module, names, .. }) = program.get(future_end)
+        {
+            if *module != future_sym {
+                break;
+            }
+            if names.iter().any(|(name, _)| *name == annotations_sym) {
+                return;
+            }
+            future_end += 1;
+        }
+        let alias = pyrust_core::Symbol::intern("__pyrust_future_annotations__");
+        let first_line = linenos.first().copied().unwrap_or(1);
+        program.insert(
+            0,
+            crate::ast::Stmt::ImportFrom {
+                module: future_sym,
+                names: vec![(annotations_sym, Some(alias))],
+                span: crate::ast::SrcSpan::UNKNOWN,
+            },
+        );
+        linenos.insert(0, first_line);
+        let del_pos = future_end + 1;
+        program.insert(
+            del_pos,
+            crate::ast::Stmt::Delete(vec![crate::ast::Expr::Var(alias, None)]),
+        );
+        linenos.insert(del_pos, first_line);
+    };
+
+    let compile_opts = crate::compiler::CompileOptions {
+        optimize: origin.optimize,
+        allow_top_level_await,
+    };
+    // `__future__` feature bits already in force (flags passed in, or inherited
+    // from the calling frame) end up in `co_flags`; statements in the source
+    // add theirs below.
+    let base_co_flags = flags_int & FUTURE_FLAGS_MASK;
+
+    // The unparsed tree spells non-identifier names (`@py_builtins`); the
+    // parse below restores them.
+    crate::lexer::arm_synthetic_names(origin.synthetic_names);
+    crate::lexer::arm_line_remap(origin.line_remap.clone());
+    match origin.mode {
+        crate::interpreter::CodeMode::Exec => {
+            let (mut program, mut linenos) =
+                interp.parse_source_to_stmts_with_warnings(source_text, compile_filename)?;
+            if ast_linenos.len() == linenos.len() {
+                for (dst, &src_ln) in linenos.iter_mut().zip(ast_linenos.iter()) {
+                    if src_ln != 0 {
+                        *dst = src_ln;
+                    }
+                }
+            }
+            let extra_co_flags = base_co_flags | source_future_flags(&program);
+            inject_future_annotations(&mut program, &mut linenos);
+            let empty: std::collections::HashSet<String> = std::collections::HashSet::new();
+            let global_names = crate::interpreter::collect_global_names(&program);
+            let local_names =
+                crate::interpreter::collect_local_names(&[], &program, &global_names, &empty);
+            let local_index: Rc<std::collections::HashMap<String, crate::bytecode::Reg>> = Rc::new(
+                (0u32..)
+                    .zip(local_names.iter())
+                    .map(|(i, n)| (n.clone(), i))
+                    .collect(),
+            );
+            let code = crate::compiler::compile_script_with_options(
+                &program,
+                Rc::clone(&local_index),
+                false,
+                &linenos,
+                compile_filename,
+                compile_opts,
+            )
+            .map_err(|e| crate::interpreter::resolve_compile_error(e, source_text))
+            .map(|c| Rc::new(crate::optimizer::optimize(c)))?;
+            let name_mode = crate::interpreter::NameModeProgram::new(
+                program,
+                linenos,
+                compile_filename,
+                crate::interpreter::CodeMode::Exec,
+                compile_opts,
+            );
+            Ok(crate::interpreter::value_code_object_with_flags(
+                code,
+                crate::interpreter::CodeMode::Exec,
+                local_index,
+                extra_co_flags,
+                Some(name_mode),
+                Some(Rc::clone(origin)),
+            ))
+        }
+        crate::interpreter::CodeMode::Eval => {
+            let (program, mut linenos) =
+                interp.parse_eval_source_to_stmts_with_warnings(source_text, compile_filename)?;
+            if ast_linenos.len() == linenos.len() {
+                for (dst, &src_ln) in linenos.iter_mut().zip(ast_linenos.iter()) {
+                    if src_ln != 0 {
+                        *dst = src_ln;
+                    }
+                }
+            }
+            let local_index =
+                crate::interpreter::Interpreter::eval_expression_local_index(&program);
+            let code = crate::compiler::compile_eval_expr_with_options(
+                &program,
+                Rc::clone(&local_index),
+                &linenos,
+                compile_filename,
+                compile_opts,
+            )
+            .map_err(|e| crate::interpreter::resolve_compile_error(e, source_text))
+            .map(|c| Rc::new(crate::optimizer::optimize(c)))?;
+            let name_mode = crate::interpreter::NameModeProgram::new(
+                program,
+                linenos,
+                compile_filename,
+                crate::interpreter::CodeMode::Eval,
+                compile_opts,
+            );
+            Ok(crate::interpreter::value_code_object_with_flags(
+                code,
+                crate::interpreter::CodeMode::Eval,
+                local_index,
+                base_co_flags,
+                Some(name_mode),
+                Some(Rc::clone(origin)),
+            ))
+        }
+        crate::interpreter::CodeMode::Single => {
+            let (mut program, mut linenos) =
+                interp.parse_single_source_to_stmts_with_warnings(source_text, compile_filename)?;
+            if ast_linenos.len() == linenos.len() {
+                for (dst, &src_ln) in linenos.iter_mut().zip(ast_linenos.iter()) {
+                    if src_ln != 0 {
+                        *dst = src_ln;
+                    }
+                }
+            }
+            let extra_co_flags = base_co_flags | source_future_flags(&program);
+            inject_future_annotations(&mut program, &mut linenos);
+            let empty: std::collections::HashSet<String> = std::collections::HashSet::new();
+            let global_names = crate::interpreter::collect_global_names(&program);
+            let local_names =
+                crate::interpreter::collect_local_names(&[], &program, &global_names, &empty);
+            let local_index: Rc<std::collections::HashMap<String, crate::bytecode::Reg>> = Rc::new(
+                (0u32..)
+                    .zip(local_names.iter())
+                    .map(|(i, n)| (n.clone(), i))
+                    .collect(),
+            );
+            let code = crate::compiler::compile_script_with_options(
+                &program,
+                Rc::clone(&local_index),
+                true,
+                &linenos,
+                compile_filename,
+                compile_opts,
+            )
+            .map_err(|e| crate::interpreter::resolve_compile_error(e, source_text))
+            .map(|c| Rc::new(crate::optimizer::optimize(c)))?;
+            let name_mode = crate::interpreter::NameModeProgram::new(
+                program,
+                linenos,
+                compile_filename,
+                crate::interpreter::CodeMode::Single,
+                compile_opts,
+            );
+            Ok(crate::interpreter::value_code_object_with_flags(
+                code,
+                crate::interpreter::CodeMode::Single,
+                local_index,
+                extra_co_flags,
+                Some(name_mode),
+                Some(Rc::clone(origin)),
+            ))
+        }
+    }
 }
 
 /// Detect whether the active caller scope has `from __future__ import annotations`

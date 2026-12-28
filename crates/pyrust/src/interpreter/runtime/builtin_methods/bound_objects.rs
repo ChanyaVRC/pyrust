@@ -596,6 +596,7 @@ impl Interpreter {
                             // The retained program no longer describes the
                             // replaced code (#3897).
                             name_mode: None,
+                            origin: None,
                         });
                         meta
                     })
