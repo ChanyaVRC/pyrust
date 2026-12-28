@@ -385,7 +385,7 @@ pyrust_module! {
 
         fn recv(#[positional_only] self_val: PyValueRef<'_>) -> Result<Value> {
             let core = with_state(self_val.0, |st| Ok(Arc::clone(&st.core)))?;
-            let Some(bytes) = core.recv_bytes_raw(_interp)? else {
+            let Some(bytes) = core.recv_bytes_raw(_interp, None)? else {
                 return Err(PyError::named("EOFError", ""));
             };
             pickle_loads(_interp, &bytes)
@@ -439,14 +439,9 @@ pyrust_module! {
                     Some(n as usize)
                 }
             };
-            let Some(bytes) = core.recv_bytes_raw(_interp)? else {
+            let Some(bytes) = core.recv_bytes_raw(_interp, max_len)? else {
                 return Err(PyError::named("EOFError", ""));
             };
-            if let Some(lim) = max_len
-                && bytes.len() > lim
-            {
-                return Err(PyError::named("OSError", "bad message length"));
-            }
             Ok(Value::bytes(bytes))
         }
 
@@ -461,7 +456,7 @@ pyrust_module! {
                 return Err(PyError::named("ValueError", "negative offset"));
             }
             let off = off_i64 as usize;
-            let Some(bytes) = core.recv_bytes_raw(_interp)? else {
+            let Some(bytes) = core.recv_bytes_raw(_interp, None)? else {
                 return Err(PyError::named("EOFError", ""));
             };
             let target = acquire_writable_buffer(_interp, buf.0)?;

@@ -25,6 +25,9 @@ use indexmap::IndexMap;
 use pyrust_derive::pyrust_module;
 
 use crate::builtin_modules::macros::native_state::{set_native_state, with_native_state};
+use crate::builtin_modules::mp_rt::ipc::{
+    ConnectionCore, answer_challenge_core, deliver_challenge_core,
+};
 use crate::builtin_modules::mp_rt::{
     SHUTDOWN_POLL_SLICE, call_pos, call_pos_kw, current_authkey, indexmap_to_pydict, os_error,
     pickle_dumps, pickle_loads, py_contains, py_delitem, py_eq, py_getitem, py_setitem,
@@ -118,7 +121,9 @@ struct ValueBoxState {
 }
 
 fn write_rpc_frame(stream: &mut TcpStream, data: &[u8]) -> io::Result<()> {
-    let hdr = (data.len() as u32).to_be_bytes();
+    let hdr = u32::try_from(data.len())
+        .map_err(|_| io::Error::new(io::ErrorKind::InvalidInput, "RPC frame is too large"))?
+        .to_be_bytes();
     stream.write_all(&hdr)?;
     if !data.is_empty() {
         stream.write_all(data)?;
@@ -229,32 +234,40 @@ fn client_rpc_call(
     let cached_stream = CLIENT_RPC_CONNS.with(|c| c.borrow_mut().remove(&cache_key));
     let gil = Arc::clone(&interp.cold.gil_state);
 
-    let io_res: io::Result<(Option<TcpStream>, Option<Vec<u8>>)> =
-        interp.release_gil_during(|| {
-            let should_abort = || gil.is_shutting_down() && current_thread_is_daemon_worker();
-            if let Some(mut stream) = cached_stream
-                && stream.write_all(&[op]).is_ok()
-                && write_rpc_frame(&mut stream, &req_bytes).is_ok()
-                && let Ok(Some(reply)) = read_rpc_frame(&mut stream, None, should_abort)
-            {
-                return Ok((Some(stream), Some(reply)));
-            }
-
-            let mut stream = TcpStream::connect(&addr_owned)?;
+    let should_abort = || gil.is_shutting_down() && current_thread_is_daemon_worker();
+    let cached_reply = interp.release_gil_during(|| {
+        if let Some(mut stream) = cached_stream
+            && stream.write_all(&[op]).is_ok()
+            && write_rpc_frame(&mut stream, &req_bytes).is_ok()
+            && let Ok(Some(reply)) = read_rpc_frame(&mut stream, None, should_abort)
+        {
+            return Some((stream, reply));
+        }
+        None
+    });
+    let io_err = |e: io::Error| PyError::from_io_error(&e, None);
+    let (ret_stream, reply_opt) = match cached_reply {
+        Some((stream, reply)) => (Some(stream), Some(reply)),
+        None => {
+            let mut stream = interp
+                .release_gil_during(|| TcpStream::connect(&addr_owned))
+                .map_err(io_err)?;
             let _ = stream.set_nodelay(true);
-            // Send authkey frame once on fresh connection, then op byte + request frame.
-            write_rpc_frame(&mut stream, &key_owned)?;
-            stream.write_all(&[op])?;
-            write_rpc_frame(&mut stream, &req_bytes)?;
-            let reply = read_rpc_frame(&mut stream, None, should_abort)?;
-            if reply.is_some() {
-                Ok((Some(stream), reply))
-            } else {
-                Ok((None, None))
-            }
-        });
-
-    let (ret_stream, reply_opt) = io_res.map_err(|e| PyError::from_io_error(&e, None))?;
+            // Mutual HMAC challenge on a fresh connection: the key never crosses the wire.
+            let conn = ConnectionCore::from_stream(stream.try_clone().map_err(io_err)?, true, true)
+                .map_err(io_err)?;
+            answer_challenge_core(interp, &conn, authkey)?;
+            deliver_challenge_core(interp, &conn, authkey)?;
+            let reply = interp
+                .release_gil_during(|| {
+                    stream.write_all(&[op])?;
+                    write_rpc_frame(&mut stream, &req_bytes)?;
+                    read_rpc_frame(&mut stream, None, should_abort)
+                })
+                .map_err(io_err)?;
+            (reply.is_some().then_some(stream), reply)
+        }
+    };
     if let Some(s) = ret_stream {
         CLIENT_RPC_CONNS.with(|c| {
             c.borrow_mut().insert(cache_key, s);
@@ -1880,16 +1893,16 @@ pyrust_module! {
             };
             let gil = Arc::clone(&_interp.cold.gil_state);
 
-            // Read authkey frame
-            let auth = _interp.release_gil_during(|| {
-                read_rpc_frame(&mut stream, Some(&shared.stop), || {
-                    gil.is_shutting_down() && current_thread_is_daemon_worker()
-                })
-            });
-            let Ok(Some(client_key)) = auth else {
+            // Mutual HMAC challenge; a failed handshake just drops the connection.
+            let Ok(conn) = stream
+                .try_clone()
+                .and_then(|s| ConnectionCore::from_stream(s, true, true))
+            else {
                 return Ok(Value::none());
             };
-            if client_key != expected_token {
+            if deliver_challenge_core(_interp, &conn, &expected_token).is_err()
+                || answer_challenge_core(_interp, &conn, &expected_token).is_err()
+            {
                 return Ok(Value::none());
             }
 
