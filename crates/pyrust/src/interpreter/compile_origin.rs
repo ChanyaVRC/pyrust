@@ -13,6 +13,7 @@ use super::CodeMode;
 pub(crate) const PAYLOAD_MAGIC: &[u8; 6] = b"PRSRC\x01";
 
 /// The inputs `compile()` fed to the compiler after validating its arguments.
+#[derive(PartialEq)]
 pub(crate) struct CompileOrigin {
     /// Source text; for an `ast` tree, the tree unparsed (names the lexer
     /// cannot spell are encoded, see `lexer::encode_synthetic_name`).
