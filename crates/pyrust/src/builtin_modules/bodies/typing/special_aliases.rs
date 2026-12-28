@@ -19,6 +19,7 @@ use crate::error::{PyError, Result};
 use crate::interpreter::{ExpandedCallArg, Interpreter};
 use crate::value::{PyInstance, Value, ValueKind};
 
+use super::args::{self, bind};
 use super::{aliases, generation};
 
 const SUBSCRIPTED_CHECK_ERROR: &str =
@@ -318,6 +319,48 @@ fn subscripted_origin(value: &Value) -> Option<Value> {
 /// CPython 3.12 `typing._type_check` for a generic-alias parameter.
 pub(super) fn type_check(interp: &mut Interpreter, arg: Value, msg: &str) -> Result<Value> {
     type_check_with(interp, arg, msg, true, &Value::none(), false)
+}
+
+/// The module-level `typing._type_check(arg, msg, is_argument=True, module=None,
+/// *, allow_special_forms=False)`.
+pub(super) fn type_check_function(
+    interp: &mut Interpreter,
+    args: &[ExpandedCallArg],
+) -> Result<Value> {
+    let mut bound = bind(&args::TYPE_CHECK, args)?;
+    let arg = bound.or_none(0);
+    let msg = bound.or_none(1);
+    let is_argument = bound.or(2, || Value::bool_(true));
+    let module = bound.or_none(3);
+    let allow_special_forms = bound.or(4, || Value::bool_(false));
+    let msg = render_str(interp, &msg)?;
+    let is_argument = interp.truthy_value(&is_argument)?;
+    let allow_special_forms = interp.truthy_value(&allow_special_forms)?;
+    type_check_with(interp, arg, &msg, is_argument, &module, allow_special_forms)
+}
+
+/// `__text_signature__` of the native `typing._type_check` (what
+/// `inspect.signature` reports for the source's `def`).
+pub(crate) fn native_attr(registry_key: &str, name: &str) -> Option<Value> {
+    if name != "__text_signature__" {
+        return None;
+    }
+    match registry_key {
+        "typing._type_check" => Some(Value::string(
+            "(arg, msg, is_argument=True, module=None, *, allow_special_forms=False)",
+        )),
+        "typing._type_repr" => Some(Value::string("(obj)")),
+        _ => None,
+    }
+}
+
+/// The module-level `typing._type_repr(obj)`.
+pub(super) fn type_repr_function(
+    interp: &mut Interpreter,
+    args: &[ExpandedCallArg],
+) -> Result<Value> {
+    let obj = bind(&args::TYPE_REPR, args)?.or_none(0);
+    Ok(Value::string(super::support::type_repr(interp, &obj)?))
 }
 
 /// `_type_check(arg, msg, is_argument=True, module=None, *,
