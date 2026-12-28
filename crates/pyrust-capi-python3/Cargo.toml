@@ -1,0 +1,10 @@
+[package]
+name = "pyrust-capi-python3"
+version = "0.1.0"
+edition = "2024"
+description = "Windows python3.dll that forwards the stable-ABI exports to pyrust_capi.dll"
+build = "build.rs"
+
+[lib]
+name = "python3"
+crate-type = ["cdylib"]

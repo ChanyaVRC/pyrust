@@ -1,0 +1,9 @@
+[package]
+name = "pyrust-capi-shim"
+version = "0.1.0"
+edition = "2024"
+description = "Dynamic CPython C-API symbol shim (pyrust_capi) that extension modules link against"
+
+[lib]
+name = "pyrust_capi"
+crate-type = ["cdylib", "rlib"]
