@@ -20,18 +20,12 @@ use crate::interpreter::builtin_args::{PyBool, PyIndex, PyPath, PyStr, PyValue, 
 use crate::interpreter::{ExpandedCallArg, Interpreter, value_class};
 use crate::value::{Value, ValueKind};
 
-/// PyRust's bytecode magic number (`b"PR\r\n"`, far from every CPython magic).
+/// PyRust's bytecode magic number (`b"PS\r\n"`, far from every CPython magic).
 /// A `.pyc` in a `__pycache__` shared with CPython 3.12 (same `cache_tag`) is
 /// then stale to each side instead of being trusted: CPython would run
 /// PyRust's placeholder `co_code` and crash, and PyRust would be handed code
 /// it cannot execute.
-pub(crate) const PYC_MAGIC_NUMBER: [u8; 4] = *b"PR\r\n";
-
-/// Trailer appended after the standard marshal v4 `CodeType` payload in
-/// PyRust-compiled `.pyc` files so sourceless `.pyc` imports remain executable
-/// across processes while keeping CPython 3.12's 16-byte header and
-/// `marshal.loads(pyc[16:])` wire compatibility intact.
-pub(crate) const PYRUST_PYC_TRAILER_MAGIC: &[u8] = b"\x00PYRUST_PYC_V1\x00";
+pub(crate) const PYC_MAGIC_NUMBER: [u8; 4] = *b"PS\r\n";
 
 pub(crate) const INVALIDATION_TIMESTAMP: i64 = 1;
 pub(crate) const INVALIDATION_CHECKED_HASH: i64 = 2;
@@ -377,18 +371,9 @@ pub(crate) fn compile_impl(
 
     let marshaled = super::marshal::marshal_dumps_impl(&code, 4)?;
     let header = build_pyc_header(inv_mode, mtime, &source_bytes);
-    let opt_byte = optimize.clamp(-1, 2) as i8 as u8;
-    let source_len = u32::try_from(source_bytes.len())
-        .map_err(|_| PyError::named("OverflowError", "source too large for .pyc cache"))?;
-    let mut pyc_data = Vec::with_capacity(
-        16 + marshaled.len() + PYRUST_PYC_TRAILER_MAGIC.len() + 1 + 4 + source_bytes.len(),
-    );
+    let mut pyc_data = Vec::with_capacity(16 + marshaled.len());
     pyc_data.extend_from_slice(&header);
     pyc_data.extend_from_slice(&marshaled);
-    pyc_data.extend_from_slice(PYRUST_PYC_TRAILER_MAGIC);
-    pyc_data.push(opt_byte);
-    pyc_data.extend_from_slice(&source_len.to_le_bytes());
-    pyc_data.extend_from_slice(&source_bytes);
 
     let cfile_path = Path::new(&cfile_str);
     write_pyc_atomic(cfile_path, &pyc_data)
