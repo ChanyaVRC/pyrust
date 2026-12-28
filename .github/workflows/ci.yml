@@ -100,6 +100,36 @@ jobs:
       - name: Build
         run: cargo build --verbose
 
+      # `cargo build` above already built pyrust_capi (and python3.dll on
+      # Windows); check the exports so an export regression fails here, not
+      # when an extension first fails to load.
+      - name: Verify C-API shim exports
+        shell: bash
+        run: |
+          set -euo pipefail
+          # Every exported Py* name must be listed here: unimplemented symbols must stay
+          # unexported so extensions fail to load cleanly. Keep in sync with
+          # crates/pyrust-capi-shim and crates/pyrust-capi-python3/build.rs.
+          want=$(printf '%s\n' Py_GetVersion _Py_NoneStruct | sort)
+          case "$RUNNER_OS" in
+            Linux)
+              names=$(nm -D --defined-only target/debug/libpyrust_capi.so | awk '{print $3}') ;;
+            macOS)
+              names=$(nm -gU target/debug/libpyrust_capi.dylib | awk '{print $3}' | sed 's/^_//') ;;
+            Windows)
+              vswhere="/c/Program Files (x86)/Microsoft Visual Studio/Installer/vswhere.exe"
+              dumpbin=$("$vswhere" -latest -products '*' -find 'VC/Tools/MSVC/**/bin/Hostx64/x64/dumpbin.exe' | head -n 1)
+              names=$("$dumpbin" -exports target/debug/pyrust_capi.dll | awk '$1 ~ /^[0-9]+$/ && NF >= 4 {print $4}')
+              fwd=$("$dumpbin" -exports target/debug/python3.dll)
+              echo "$fwd"
+              for s in Py_GetVersion _Py_NoneStruct; do
+                echo "$fwd" | grep -F "$s (forwarded to pyrust_capi.$s)"
+              done ;;
+          esac
+          echo "$names"
+          echo "$names" | grep -qx pyrust_capi_init
+          test "$(echo "$names" | grep -E '^_?Py' | sort)" = "$want"
+
       # `cargo test` rebuilds the `pyrust` binary (dev-dependency feature
       # unification) next to its unit-test harness, and each of those two
       # rustc processes peaks at ~8.5 GB on Linux. Built in parallel they
