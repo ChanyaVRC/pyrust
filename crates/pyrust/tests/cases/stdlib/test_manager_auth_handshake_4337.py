@@ -88,6 +88,11 @@ def main():
         b.recv_bytes(10)
     except OSError as exc:
         print("recv_bytes", type(exc).__name__, exc)
+    # The oversized frame closes the handle; the unread body is never parsed as a header.
+    try:
+        b.recv_bytes()
+    except OSError as exc:
+        print("recv_bytes again", type(exc).__name__)
 
     # Drop the proxy first: its finalizer talks to the manager through the relay.
     del d
