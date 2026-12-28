@@ -666,17 +666,6 @@ pub(super) fn utime(
     }
 }
 
-pub(super) fn walk(
-    interp: &mut Interpreter,
-    args: &[ExpandedCallArg],
-    fn_name: &str,
-) -> Result<Value> {
-    let top = single_fspath_arg(interp, fn_name, args)?;
-    let mut results = Vec::new();
-    walk_collect(&top, &mut results)?;
-    Ok(Value::list(results))
-}
-
 pub(super) fn stat(
     interp: &mut Interpreter,
     args: &[ExpandedCallArg],
@@ -1015,40 +1004,4 @@ pub(super) fn readlink(
     let target =
         std::fs::read_link(&path).map_err(|error| PyError::from_io_error(&error, Some(&path)))?;
     Ok(Value::string(target.to_string_lossy()))
-}
-
-/// Recursive eager traversal used by the current `os.walk` implementation.
-fn walk_collect(directory: &str, output: &mut Vec<Value>) -> Result<()> {
-    let mut subdirectories = Vec::new();
-    let mut files = Vec::new();
-    let entries = std::fs::read_dir(directory)
-        .map_err(|error| PyError::from_io_error(&error, Some(directory)))?;
-
-    for entry in entries {
-        let entry = entry.map_err(|error| PyError::from_io_error(&error, Some(directory)))?;
-        let name = entry.file_name().to_string_lossy().into_owned();
-        let file_type = entry
-            .file_type()
-            .map_err(|error| PyError::from_io_error(&error, Some(directory)))?;
-        if file_type.is_dir() {
-            subdirectories.push(name);
-        } else {
-            files.push(name);
-        }
-    }
-
-    output.push(Value::tuple(vec![
-        Value::string(directory),
-        Value::list(subdirectories.iter().cloned().map(Value::string).collect()),
-        Value::list(files.into_iter().map(Value::string).collect()),
-    ]));
-
-    for subdirectory in subdirectories {
-        let child = Path::new(directory)
-            .join(&subdirectory)
-            .to_string_lossy()
-            .into_owned();
-        walk_collect(&child, output)?;
-    }
-    Ok(())
 }
