@@ -12,11 +12,11 @@ use std::path::Path;
 use pyrust_derive::pyrust_module;
 
 use super::tokenize::lexer::{
-    LexError, TOK_COMMENT, TOK_DEDENT, TOK_INDENT, TOK_NEWLINE, TOK_NL, tokenize_source_relaxed,
+    LexToken, StatefulLexer, TOK_COMMENT, TOK_DEDENT, TOK_INDENT, TOK_NEWLINE, TOK_NL,
 };
 use crate::error::{PyError, Result};
 use crate::interpreter::builtin_args::{PyIndex, PyPath, PyStr, PyValue, PyValueRef};
-use crate::interpreter::{ExpandedCallArg, Interpreter, make_iterator};
+use crate::interpreter::{ExpandedCallArg, Interpreter, make_iterator, render_instance_str};
 use crate::value::{Value, ValueKind};
 
 // ── Exact CPython `Whitespace` indentation model ─────────────────────────────
@@ -226,6 +226,32 @@ struct TokenRecord {
     line: String,
 }
 
+/// `except TabError as e: raise NannyNag(e.lineno, e.msg, e.text)`.
+fn nanny_nag_from_tab_error(interp: &mut Interpreter, err: PyError) -> Result<PyError> {
+    let exc = match err.kind() {
+        pyrust_core::PyErrorKind::Raised(exc) => exc.clone(),
+        _ => return Err(err),
+    };
+    let lineno = interp.get_attr(&exc, "lineno")?.as_int().unwrap_or(0);
+    let msg = interp.get_attr(&exc, "msg")?;
+    let text = interp.get_attr(&exc, "text")?;
+    Ok(raise_nanny_nag(
+        interp,
+        lineno,
+        msg.as_str().unwrap_or_default().to_string(),
+        text.as_str().unwrap_or_default().to_string(),
+    ))
+}
+
+fn token_record(t: LexToken) -> TokenRecord {
+    TokenRecord {
+        tok_type: t.tok_type,
+        string: t.string,
+        start_line: t.start_line as i64,
+        line: t.line,
+    }
+}
+
 fn run_token_check(interp: &mut Interpreter, tokens: &[TokenRecord]) -> Result<()> {
     let mut indents = vec![WsModel::new("")];
     let mut check_equal = false;
@@ -287,35 +313,49 @@ fn check_single_file(interp: &mut Interpreter, file_str: &str) -> Result<()> {
         write_stream(interp, "stdout", &format!("checking {file_repr} ...\n"));
     }
 
-    let lex_tokens = match tokenize_source_relaxed(&source) {
-        Ok(t) => t,
-        Err(LexError::TokenError { msg, line, col }) => {
-            let msg_repr = py_repr(interp, &msg)?;
-            return errprint_exit(
-                interp,
-                &format!("{file_repr}: Token Error: ({msg_repr}, ({line}, {col}))"),
-            );
+    // Drive the same lexer as `tokenize.generate_tokens`: tokens up to the
+    // first error are checked first, then the error itself is reported.
+    interp.load_module("tokenize")?;
+    let mut lexer = StatefulLexer::for_tokenize();
+    let mut records = Vec::new();
+    let mut lex_err = None;
+    let translated = source.replace("\r\n", "\n").replace('\r', "\n");
+    for line in translated.split_inclusive('\n') {
+        let fed = lexer.feed_line(line);
+        let deferred = lexer.take_deferred_error();
+        match fed {
+            Ok(tokens) => records.extend(tokens.into_iter().map(token_record)),
+            Err(err) => lex_err = Some(err),
         }
-        Err(LexError::IndentationError { msg, line, .. })
-        | Err(LexError::TabError { msg, line, .. }) => {
-            return errprint_exit(
-                interp,
-                &format!("{file_repr}: Indentation Error: {msg} (line {line})"),
-            );
+        if lex_err.is_none() {
+            lex_err = deferred;
         }
-    };
+        if lex_err.is_some() {
+            break;
+        }
+    }
+    if lex_err.is_none() {
+        match lexer.finish() {
+            Ok(tokens) => records.extend(tokens.into_iter().map(token_record)),
+            Err(err) => lex_err = Some(err),
+        }
+    }
 
-    let records: Vec<TokenRecord> = lex_tokens
-        .into_iter()
-        .map(|t| TokenRecord {
-            tok_type: t.tok_type,
-            string: t.string,
-            start_line: t.start_line as i64,
-            line: t.line,
-        })
-        .collect();
+    let mut outcome = run_token_check(interp, &records);
+    if outcome.is_ok()
+        && let Some(err) = lex_err
+    {
+        let err = crate::builtin_modules::tokenize::lex_error_for(&lexer, err);
+        if err.class_name_is("TabError") {
+            outcome = Err(nanny_nag_from_tab_error(interp, err)?);
+        } else {
+            let exc = interp.materialize_pyerror(err)?;
+            let text = render_instance_str(interp, &exc)?;
+            return errprint_exit(interp, &format!("{file_repr}: Token Error: {text}"));
+        }
+    }
 
-    match run_token_check(interp, &records) {
+    match outcome {
         Ok(()) => {
             if verbose > 0 {
                 write_stream(
@@ -615,20 +655,7 @@ pyrust_module! {
         }
         run_token_check(_interp, &records)?;
         if let Some(err) = tab_error {
-            // raise NannyNag(e.lineno, e.msg, e.text)
-            let exc = match err.kind() {
-                pyrust_core::PyErrorKind::Raised(exc) => exc.clone(),
-                _ => return Err(err),
-            };
-            let lineno = _interp.get_attr(&exc, "lineno")?.as_int().unwrap_or(0);
-            let msg = _interp.get_attr(&exc, "msg")?;
-            let text = _interp.get_attr(&exc, "text")?;
-            return Err(raise_nanny_nag(
-                _interp,
-                lineno,
-                msg.as_str().unwrap_or_default().to_string(),
-                text.as_str().unwrap_or_default().to_string(),
-            ));
+            return Err(nanny_nag_from_tab_error(_interp, err)?);
         }
         Ok(Value::none())
     }

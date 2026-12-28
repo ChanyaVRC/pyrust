@@ -183,7 +183,7 @@ pub(crate) struct StatefulLexer {
     /// Track indentation style for TabError detection: (spaces_count, tabs_count) per level.
     indent_styles: Vec<(usize, usize)>,
     /// Whether to raise `TabError` on mixed tabs/spaces (enabled for `ast.parse`,
-    /// disabled for `tabnanny`).
+    /// disabled for `tokenize`).
     check_tabs: bool,
     /// `tokenize`-module mode: reproduce what CPython 3.12.3's C tokenizer
     /// (driven with `extra_tokens=True`) reports, including its error
@@ -1905,10 +1905,6 @@ impl StatefulLexer {
 /// `\r\n`, `\n`, and `\r` exactly like Python's universal newlines.
 pub(crate) fn tokenize_source(src: &str) -> Result<Vec<LexToken>, LexError> {
     tokenize_source_impl(src, true)
-}
-
-pub(crate) fn tokenize_source_relaxed(src: &str) -> Result<Vec<LexToken>, LexError> {
-    tokenize_source_impl(src, false)
 }
 
 fn tokenize_source_impl(src: &str, check_tabs: bool) -> Result<Vec<LexToken>, LexError> {
