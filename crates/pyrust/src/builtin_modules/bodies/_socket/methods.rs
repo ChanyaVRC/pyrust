@@ -1533,7 +1533,7 @@ pub(crate) fn recv(interp: &mut Interpreter, args: &[ExpandedCallArg]) -> Result
     let bufsize = recv_size(interp, bufsize, "recv")?;
     let peek = peek_flag(interp, flags)?;
     let handle = handle_of(interp, &this)?;
-    let mut buf = vec![0u8; bufsize];
+    let mut buf = pyrust_builtins::bytes::zeroed_bytes(bufsize)?;
     let n = blocking_io(interp, &handle, SocketHandleState::recv_io, |io| {
         io.recv(&mut buf, peek)
     })?;
@@ -1547,7 +1547,7 @@ pub(crate) fn recvfrom(interp: &mut Interpreter, args: &[ExpandedCallArg]) -> Re
     let bufsize = recv_size(interp, bufsize, "recvfrom")?;
     let peek = peek_flag(interp, flags)?;
     let handle = handle_of(interp, &this)?;
-    let mut buf = vec![0u8; bufsize];
+    let mut buf = pyrust_builtins::bytes::zeroed_bytes(bufsize)?;
     let (n, peer) = blocking_io(interp, &handle, SocketHandleState::recv_io, |io| {
         io.recv_from(&mut buf, peek)
     })?;

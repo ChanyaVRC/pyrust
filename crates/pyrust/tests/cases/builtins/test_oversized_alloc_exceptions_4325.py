@@ -82,3 +82,36 @@ outcome("bytes expandtabs ok", lambda: b"a\tb".expandtabs(4))
 print("%5d|%-5d|%05d|%.3f|%10.2f" % (1, 2, 3, 1.5, 2.25))
 print(b"%5d|%-5d|%05d|%.3f" % (1, 2, 3, 1.5))
 print(len(bytes(10)), len(bytearray(10)), (258).to_bytes(3, "little"))
+
+# --- read / recv / padding lengths are fallible too (#4337) ---
+import io
+import os
+import socket
+import tempfile
+
+fd, path = tempfile.mkstemp()
+os.write(fd, b"hello")
+os.close(fd)
+with open(path, "rb") as f:
+    outcome("file read 1<<40", lambda: f.read(1 << 40))
+with open(path, "rb") as f:
+    outcome("file read1 1<<40", lambda: f.read1(1 << 40))
+outcome("BufferedReader buffer 1<<40", lambda: io.BufferedReader(io.BytesIO(b"x"), 1 << 40))
+if os.name == "posix":  # CPython clamps os.read to INT_MAX on Windows
+    rfd = os.open(path, os.O_RDONLY)
+    outcome("os.read 1<<40", lambda: os.read(rfd, 1 << 40))
+    os.close(rfd)
+os.remove(path)
+
+left, right = socket.socketpair()
+outcome("sock.recv 1<<40", lambda: left.recv(1 << 40))
+outcome("sock.recvfrom 1<<40", lambda: left.recvfrom(1 << 40))
+left.close()
+right.close()
+
+for name in ("center", "ljust", "rjust"):
+    outcome("bytes." + name + " 1<<40", lambda: getattr(b"x", name)(1 << 40))
+    outcome("bytearray." + name + " 1<<40", lambda: getattr(bytearray(b"x"), name)(1 << 40))
+outcome("bytes.zfill 1<<40", lambda: b"x".zfill(1 << 40))
+outcome("bytearray.zfill 1<<40", lambda: bytearray(b"x").zfill(1 << 40))
+outcome("bytes.center ok", lambda: b"x".center(5, b"-"))
