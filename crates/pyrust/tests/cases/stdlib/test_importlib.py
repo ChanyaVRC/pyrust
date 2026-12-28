@@ -82,7 +82,7 @@ print(
     "magic:",
     isinstance(importlib.util.MAGIC_NUMBER, bytes),
     len(importlib.util.MAGIC_NUMBER),
-    importlib.util.MAGIC_NUMBER,
+    importlib.util.MAGIC_NUMBER[2:],  # the two magic bytes differ per interpreter
 )
 
 c_default = importlib.util.cache_from_source(os.path.join("foo", "bar.py"))

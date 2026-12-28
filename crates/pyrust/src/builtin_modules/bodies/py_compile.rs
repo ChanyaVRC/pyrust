@@ -1,9 +1,11 @@
 // `py_compile` module — 100% native Rust implementation of Python 3.12's
 // `py_compile` module (issue #3249).
 //
-// Writes genuine CPython 3.12 `.pyc` files (16-byte header: magic `b"\xcb\r\r\n"`,
+// Writes `.pyc` files in CPython 3.12's layout (16-byte header: magic,
 // bitfield, mtime+size or SipHash-1-3 source hash, followed by marshal v4
-// `CodeType` payload) into `__pycache__/<stem>.cpython-312[.opt-N].pyc` or a
+// `CodeType` payload) but with PyRust's own magic number, so CPython never
+// executes PyRust's placeholder `co_code` and PyRust never loads CPython's
+// bytecode as code it cannot run, into `__pycache__/<stem>.cpython-312[.opt-N].pyc` or a
 // custom `cfile`.
 //
 // Reference: <https://docs.python.org/3.12/library/py_compile.html>
@@ -18,8 +20,12 @@ use crate::interpreter::builtin_args::{PyBool, PyIndex, PyPath, PyStr, PyValue, 
 use crate::interpreter::{ExpandedCallArg, Interpreter, value_class};
 use crate::value::{Value, ValueKind};
 
-/// CPython 3.12 bytecode magic number: 3531 (`0x0dcb` LE) + `\r\n`.
-pub(crate) const PYC_MAGIC_NUMBER: [u8; 4] = [0xcb, 0x0d, 0x0d, 0x0a];
+/// PyRust's bytecode magic number (`b"PR\r\n"`, far from every CPython magic).
+/// A `.pyc` in a `__pycache__` shared with CPython 3.12 (same `cache_tag`) is
+/// then stale to each side instead of being trusted: CPython would run
+/// PyRust's placeholder `co_code` and crash, and PyRust would be handed code
+/// it cannot execute.
+pub(crate) const PYC_MAGIC_NUMBER: [u8; 4] = *b"PR\r\n";
 
 /// Trailer appended after the standard marshal v4 `CodeType` payload in
 /// PyRust-compiled `.pyc` files so sourceless `.pyc` imports remain executable
@@ -62,8 +68,11 @@ pub(crate) fn siphash13(key: u64, data: &[u8]) -> u64 {
 
 /// Compute the 8-byte PEP 552 source hash for `source_bytes`.
 pub(crate) fn source_hash_bytes(source_bytes: &[u8]) -> [u8; 8] {
-    let key = u64::from(u32::from_le_bytes(PYC_MAGIC_NUMBER));
-    siphash13(key, source_bytes).to_le_bytes()
+    siphash13(
+        crate::builtin_modules::importlib_util::RAW_MAGIC_NUMBER,
+        source_bytes,
+    )
+    .to_le_bytes()
 }
 
 /// Extract the integer invalidation mode value (`1`, `2`, or `3`) from a

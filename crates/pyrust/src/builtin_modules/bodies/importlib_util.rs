@@ -57,7 +57,10 @@ use crate::builtin_modules::ntpath::ops::nt_splitroot_str;
 const MODULE_DOC: &str = "Utility code for constructing importers, etc.";
 
 /// `_bootstrap_external._RAW_MAGIC_NUMBER`: `3531 | ord("\r") << 16 | ord("\n") << 24`.
-const RAW_MAGIC_NUMBER: u64 = 3531 | (b'\r' as u64) << 16 | (b'\n' as u64) << 24;
+///
+/// Kept at CPython's value (not PyRust's `MAGIC_NUMBER`) so `source_hash` keys
+/// match CPython's.
+pub(super) const RAW_MAGIC_NUMBER: u64 = 3531 | (b'\r' as u64) << 16 | (b'\n' as u64) << 24;
 
 const PYCACHE: &str = "__pycache__";
 const OPT: &str = "opt-";
@@ -1488,7 +1491,7 @@ fn restrictions_override(interp: &mut Interpreter, this: &Value) -> Result<Value
 pyrust_module! {
     constants {
         "__doc__" => Value::string(MODULE_DOC),
-        // `_bootstrap_external.MAGIC_NUMBER`: pyc magic 3531 followed by `\r\n`.
+        // `_bootstrap_external.MAGIC_NUMBER`: PyRust's own pyc magic (see `PYC_MAGIC_NUMBER`).
         "MAGIC_NUMBER" => Value::bytes(crate::builtin_modules::py_compile::PYC_MAGIC_NUMBER.to_vec()),
         "_RAW_MAGIC_NUMBER" => Value::int(RAW_MAGIC_NUMBER as i64),
     }
