@@ -968,11 +968,17 @@ impl Interpreter {
     /// VM and generic call router from depending on exception registration.
     #[inline]
     pub(super) fn recursion_limit_error(&self) -> Result<PyError> {
-        const MESSAGE: &str = "maximum recursion depth exceeded";
+        self.recursion_limit_error_in("")
+    }
+
+    /// `recursion_limit_error` with CPython's `Py_EnterRecursiveCall` context
+    /// suffix (e.g. `" while getting the repr of an object"`).
+    pub(crate) fn recursion_limit_error_in(&self, context: &str) -> Result<PyError> {
+        let message = format!("maximum recursion depth exceeded{context}");
         let exception = if let Some(class) = self.cold.exc_classes.get("RecursionError") {
-            instantiate_exception(class, vec![Value::string(MESSAGE)])
+            instantiate_exception(class, vec![Value::string(&message)])
         } else {
-            self.instantiate_named_exception("RecursionError", MESSAGE.to_string())?
+            self.instantiate_named_exception("RecursionError", message)?
         };
         Ok(PyError::raised(exception))
     }

@@ -1,3 +1,13 @@
+/// `n` zero bytes; an unallocatable `n` raises `MemoryError` instead of
+/// aborting (#4325).
+pub fn zeroed_bytes(n: usize) -> Result<Vec<u8>> {
+    let mut out = Vec::new();
+    out.try_reserve_exact(n)
+        .map_err(|_| PyError::named("MemoryError", String::new()))?;
+    out.resize(n, 0);
+    Ok(out)
+}
+
 /// `bytes.expandtabs(tabsize=8)`
 ///
 /// Return a copy where tab characters (`\t`, 0x09) are replaced by spaces up
@@ -34,7 +44,10 @@ fn bytes_expandtabs(bytes: &[u8], args: &[Value]) -> Result<Value> {
             ));
         }
     };
-    let tabsize = tabsize.max(0) as usize;
+    // CPython parses `tabsize` as a C int.
+    let tabsize = i32::try_from(tabsize)
+        .map_err(|_| pyrust_core::overflow_err!("Python int too large to convert to C int"))?
+        .max(0) as usize;
     let mut out: Vec<u8> = Vec::with_capacity(bytes.len());
     let mut col: usize = 0;
     for &b in bytes {
@@ -42,6 +55,8 @@ fn bytes_expandtabs(bytes: &[u8], args: &[Value]) -> Result<Value> {
             b'\t' => {
                 if tabsize > 0 {
                     let spaces = tabsize - (col % tabsize);
+                    out.try_reserve(spaces)
+                        .map_err(|_| PyError::named("MemoryError", String::new()))?;
                     out.extend(std::iter::repeat_n(b' ', spaces));
                     col += spaces;
                 }

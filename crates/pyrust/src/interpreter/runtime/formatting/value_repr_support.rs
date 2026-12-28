@@ -32,6 +32,7 @@ pub(crate) fn render_key_repr(interp: &mut crate::Interpreter, key: &PyKey) -> R
             if items.is_empty() {
                 return Ok("()".to_string());
             }
+            let _frame = interp.enter_native_frame_in(REPR_RECURSION_CONTEXT)?;
             let mut parts = Vec::with_capacity(items.len());
             for item in items.iter() {
                 parts.push(render_key_repr(interp, item)?);
@@ -47,6 +48,7 @@ pub(crate) fn render_key_repr(interp: &mut crate::Interpreter, key: &PyKey) -> R
             if items.is_empty() {
                 return Ok("frozenset()".to_string());
             }
+            let _frame = interp.enter_native_frame_in(REPR_RECURSION_CONTEXT)?;
             let mut parts = Vec::with_capacity(items.len());
             for item in items.iter() {
                 parts.push(render_key_repr(interp, item)?);

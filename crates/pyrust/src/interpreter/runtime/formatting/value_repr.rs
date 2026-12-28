@@ -135,6 +135,8 @@ fn key_needs_interp_repr(k: &PyKey) -> bool {
     )
 }
 
+pub(crate) const REPR_RECURSION_CONTEXT: &str = " while getting the repr of an object";
+
 /// Render `value` to its Python repr string, honouring `__repr__` on user
 /// instances and recursing into containers (list/tuple/dict/set) with the same
 /// interpreter-aware dispatch on each element.
@@ -221,6 +223,15 @@ pub(crate) fn render_value_repr(interp: &mut crate::Interpreter, value: &Value) 
         let inner = render_value_repr(interp, &owner)?;
         return Ok(format!("mappingproxy({inner})"));
     }
+
+    // Nested containers recurse natively: count each level like CPython's
+    // `Py_EnterRecursiveCall`, so deep nesting raises `RecursionError` instead
+    // of overflowing the stack (#4325).  Scalars skip the thread-local.
+    let _frame = if value_needs_interp_repr(value) {
+        Some(interp.enter_native_frame_in(REPR_RECURSION_CONTEXT)?)
+    } else {
+        None
+    };
 
     // For containers, we need to recurse with interpreter access on each
     // element.  Share `pyrust_core`'s RAII `CycleGuard` repr stack so both

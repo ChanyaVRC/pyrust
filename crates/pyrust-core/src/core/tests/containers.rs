@@ -896,3 +896,27 @@ fn memo_attached_nested_registrations_observe_every_mutation_kind() {
     let again = dict.dict_iteration_mutation_state().unwrap();
     assert_eq!(again.version(), before);
 }
+
+/// A chain far deeper than the stack could recurse through drops iteratively
+/// via the trashcan instead of overflowing (#4325).
+#[test]
+fn deeply_nested_containers_drop_on_a_small_stack() {
+    std::thread::Builder::new()
+        .stack_size(512 * 1024)
+        .spawn(|| {
+            let mut list = Value::list(vec![]);
+            let mut tuple1 = Value::tuple(vec![]);
+            let mut tuple4 = Value::tuple(vec![]);
+            for _ in 0..100_000 {
+                list = Value::list(vec![list]);
+                tuple1 = Value::tuple(vec![tuple1]);
+                tuple4 = Value::tuple(vec![tuple4, Value::int(1), Value::int(2), Value::int(3)]);
+            }
+            drop(list);
+            drop(tuple1);
+            drop(tuple4);
+        })
+        .unwrap()
+        .join()
+        .unwrap();
+}

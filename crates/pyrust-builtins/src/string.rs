@@ -410,7 +410,7 @@ pub fn call_prevalidated(method: &str, src: &Value, args: &[Value]) -> Result<Va
                 ));
             }
             let tabsize = extract_optional_int(args, 0)?.unwrap_or(8);
-            Ok(str_expandtabs(src, s, tabsize))
+            str_expandtabs(src, s, tabsize)
         }
         // Case
         "upper" => Ok(Value::string(if src.str_is_ascii() {

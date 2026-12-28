@@ -39,6 +39,14 @@ pub struct TupleInner {
     pub obj_id: u64,
 }
 
+impl Drop for TupleInner {
+    #[inline]
+    fn drop(&mut self) {
+        // Nested tuples recurse natively; bound it (#4325).
+        crate::pool::trash_clear(&mut self.items);
+    }
+}
+
 /// Shared backing for a Python `set`.  Same shape and rationale as
 /// [`ListInner`]; `items` is an [`IndexSet`] (insertion-ordered) so iteration
 /// order matches the rest of the interpreter's set surface.

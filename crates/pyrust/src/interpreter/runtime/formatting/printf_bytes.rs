@@ -277,27 +277,17 @@ impl Interpreter {
             let width: Option<usize> = if i < len && fmt[i] == b'*' {
                 i += 1;
                 let w = str_printf_take_positional(&positional, &mut pos_idx)?;
-                match w.kind() {
-                    ValueKind::Int(n) if n >= 0 => Some(n as usize),
-                    ValueKind::Int(n) => {
-                        flag_minus = true;
-                        Some((-n) as usize)
-                    }
-                    _ => {
-                        return Err(pyrust_core::type_err!("* wants int"));
-                    }
-                }
+                Some(printf_star_width(&w, &mut flag_minus)?)
             } else if i < len && fmt[i].is_ascii_digit() {
                 let start = i;
                 while i < len && fmt[i].is_ascii_digit() {
                     i += 1;
                 }
-                Some(
-                    std::str::from_utf8(&fmt[start..i])
-                        .unwrap()
-                        .parse::<usize>()
-                        .unwrap(),
-                )
+                Some(parse_printf_digits(
+                    &fmt[start..i],
+                    isize::MAX as usize,
+                    "width",
+                )?)
             } else {
                 None
             };
@@ -308,13 +298,7 @@ impl Interpreter {
                 if i < len && fmt[i] == b'*' {
                     i += 1;
                     let p = str_printf_take_positional(&positional, &mut pos_idx)?;
-                    match p.kind() {
-                        ValueKind::Int(n) if n >= 0 => Some(n as usize),
-                        ValueKind::Int(_) => Some(0),
-                        _ => {
-                            return Err(pyrust_core::type_err!("* wants int"));
-                        }
-                    }
+                    Some(printf_star_precision(&p)?)
                 } else {
                     let start = i;
                     while i < len && fmt[i].is_ascii_digit() {
@@ -323,12 +307,11 @@ impl Interpreter {
                     if i == start {
                         Some(0)
                     } else {
-                        Some(
-                            std::str::from_utf8(&fmt[start..i])
-                                .unwrap()
-                                .parse::<usize>()
-                                .unwrap(),
-                        )
+                        Some(parse_printf_digits(
+                            &fmt[start..i],
+                            i32::MAX as usize,
+                            "prec",
+                        )?)
                     }
                 }
             } else {
@@ -381,7 +364,7 @@ impl Interpreter {
                         Some(p) if data.len() > p => &data[..p],
                         _ => &data[..],
                     };
-                    bytes_printf_apply_width(&mut out, truncated, width, flag_minus);
+                    bytes_printf_apply_width(&mut out, truncated, width, flag_minus)?;
                 }
                 'a' => {
                     let repr = ascii_repr_interp(self, &arg)?;
@@ -390,11 +373,11 @@ impl Interpreter {
                         Some(p) if bytes.len() > p => &bytes[..p],
                         _ => &bytes[..],
                     };
-                    bytes_printf_apply_width(&mut out, truncated, width, flag_minus);
+                    bytes_printf_apply_width(&mut out, truncated, width, flag_minus)?;
                 }
                 'c' => {
                     let byte = self.bytes_printf_to_char(arg)?;
-                    bytes_printf_apply_width(&mut out, &[byte], width, flag_minus);
+                    bytes_printf_apply_width(&mut out, &[byte], width, flag_minus)?;
                 }
                 _ => {
                     let formatted = self.str_printf_convert(
@@ -407,7 +390,7 @@ impl Interpreter {
                         i - 1,
                         true,
                     )?;
-                    let padded = apply_printf_width(formatted, width, flag_minus, flag_zero, conv);
+                    let padded = apply_printf_width(formatted, width, flag_minus, flag_zero, conv)?;
                     out.extend_from_slice(padded.as_bytes());
                 }
             }

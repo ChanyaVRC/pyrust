@@ -398,7 +398,7 @@ fn int_i64_to_bytes(n: i64, length: usize, big_endian: bool, signed: bool) -> Re
         ));
     }
 
-    let mut buf = vec![0u8; length];
+    let mut buf = crate::bytes::zeroed_bytes(length)?;
 
     if n == 0 {
         return Ok(Value::bytes(buf));
@@ -463,10 +463,10 @@ fn bigint_to_bytes(n: &PyBigInt, length: usize, big_endian: bool, signed: bool) 
     }
 
     if n.sign() == PyBigIntSign::NoSign {
-        return Ok(Value::bytes(vec![0u8; length]));
+        return Ok(Value::bytes(crate::bytes::zeroed_bytes(length)?));
     }
 
-    let mut buf = vec![0u8; length];
+    let mut buf = crate::bytes::zeroed_bytes(length)?;
 
     if signed {
         let le_bytes = n.to_signed_bytes_le();

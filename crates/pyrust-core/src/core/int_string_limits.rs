@@ -95,7 +95,7 @@ pub fn check_int_str_conversion(value: &Value) -> std::result::Result<(), PyErro
     if limit == 0 {
         return Ok(());
     }
-    check_value_digits(value, limit)
+    check_value_digits(value, limit, 0)
 }
 
 /// Cheap, allocation-/borrow-free test: could converting `value` to a base-10
@@ -129,7 +129,19 @@ pub fn value_may_exceed_int_str_limit(value: &Value) -> bool {
     }
 }
 
-fn check_value_digits(value: &Value, limit: usize) -> std::result::Result<(), PyError> {
+const INT_STR_WALK_MAX_DEPTH: usize = 1000;
+
+fn check_value_digits(
+    value: &Value,
+    limit: usize,
+    depth: usize,
+) -> std::result::Result<(), PyError> {
+    // A deeper nest is rejected with `RecursionError` by the renderer anyway;
+    // stopping here keeps this walk stack-safe and its cycle-guard scans from
+    // going quadratic on a 200,000-deep chain (#4325).
+    if depth >= INT_STR_WALK_MAX_DEPTH {
+        return Ok(());
+    }
     match value.kind() {
         ValueKind::BigInt(b) if bigint_exceeds_digit_limit(b, limit) => {
             return Err(int_max_str_digits_format_error());
@@ -147,17 +159,17 @@ fn check_value_digits(value: &Value, limit: usize) -> std::result::Result<(), Py
                 None => None,
             };
             for item in items.iter() {
-                check_value_digits(item, limit)?;
+                check_value_digits(item, limit, depth + 1)?;
             }
         }
         ValueKind::Tuple(items) => {
             for item in items.iter() {
-                check_value_digits(item, limit)?;
+                check_value_digits(item, limit, depth + 1)?;
             }
         }
         ValueKind::Set(items) => {
             for key in items.iter() {
-                check_key_digits(key, limit)?;
+                check_key_digits(key, limit, depth + 1)?;
             }
         }
         ValueKind::Dict(entries) => {
@@ -169,8 +181,8 @@ fn check_value_digits(value: &Value, limit: usize) -> std::result::Result<(), Py
                 None => None,
             };
             for (k, v) in entries.iter() {
-                check_key_digits(k, limit)?;
-                check_value_digits(v, limit)?;
+                check_key_digits(k, limit, depth + 1)?;
+                check_value_digits(v, limit, depth + 1)?;
             }
         }
         // `frozenset` is a `BuiltinObject`, not an `Opaque::Set`, so a top-level
@@ -181,7 +193,7 @@ fn check_value_digits(value: &Value, limit: usize) -> std::result::Result<(), Py
         // here and are skipped cheaply.
         ValueKind::BuiltinObject { ops, state } => {
             if let Some(key) = ops.to_key(state) {
-                check_key_digits(&key, limit)?;
+                check_key_digits(&key, limit, depth + 1)?;
             }
         }
         _ => {}
@@ -189,19 +201,22 @@ fn check_value_digits(value: &Value, limit: usize) -> std::result::Result<(), Py
     Ok(())
 }
 
-fn check_key_digits(key: &PyKey, limit: usize) -> std::result::Result<(), PyError> {
+fn check_key_digits(key: &PyKey, limit: usize, depth: usize) -> std::result::Result<(), PyError> {
+    if depth >= INT_STR_WALK_MAX_DEPTH {
+        return Ok(());
+    }
     match key {
         PyKey::BigInt(b) if bigint_exceeds_digit_limit(b, limit) => {
             return Err(int_max_str_digits_format_error());
         }
         PyKey::Tuple(items) => {
             for item in items.iter() {
-                check_key_digits(item, limit)?;
+                check_key_digits(item, limit, depth + 1)?;
             }
         }
         PyKey::FrozenSet(key) => {
             for item in key.items() {
-                check_key_digits(item, limit)?;
+                check_key_digits(item, limit, depth + 1)?;
             }
         }
         _ => {}
