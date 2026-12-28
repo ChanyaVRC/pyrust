@@ -186,7 +186,7 @@ pub(super) fn popen_read(st: &mut PopenStreamState, size: Option<i64>) -> Result
             Ok(Value::string(normalize_newlines(buf)))
         }
         Some(n) => {
-            let mut raw = vec![0u8; n as usize];
+            let mut raw = pyrust_builtins::bytes::zeroed_bytes(n as usize)?;
             let count = reader
                 .read(&mut raw)
                 .map_err(|e| PyError::from_io_error(&e, None))?;
