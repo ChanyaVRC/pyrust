@@ -26,11 +26,15 @@ use std::rc::Rc;
 
 use num_bigint::{BigInt, Sign};
 use num_traits::ToPrimitive;
-use pyrust_builtins::code::{CodeBuild, CodeState, is_code, with_code_state_ref};
+use pyrust_builtins::code::{
+    CodeBuild, CodeState, PYRUST_CO_CODE_TOKEN_LEN, is_code, is_pyrust_co_code_token,
+    with_code_state_ref,
+};
 use pyrust_derive::pyrust_module;
 
 use crate::error::{PyError, Result};
 use crate::interpreter::builtin_args::{PyBytesLike, PyIndex, PyValue};
+use crate::interpreter::compile_origin::CompileOrigin;
 use crate::interpreter::{
     ExpandedCallArg, Interpreter, key_to_value, lookup_exc_class, value_type_name_str,
 };
@@ -352,8 +356,20 @@ impl MarshalWriter {
         self.write_i32_le(cs.stacksize as i32);
         self.write_i32_le(cs.flags as i32);
 
-        // co_code
-        self.write_object(&Value::bytes(cs.code_bytes.clone()))?;
+        // co_code: a PyRust token resolves only inside this process, so a
+        // `compile()` result also carries what it was compiled from (#4345).
+        let mut co_code = cs.code_bytes.clone();
+        if is_pyrust_co_code_token(&co_code)
+            && let Some(payload) = cs
+                .exec_meta
+                .as_ref()
+                .and_then(|meta| meta.downcast_ref::<crate::interpreter::CodeState>())
+                .and_then(|state| state.origin.as_ref())
+                .and_then(|origin| origin.encode())
+        {
+            co_code.extend_from_slice(&payload);
+        }
+        self.write_object(&Value::bytes(co_code))?;
         // co_consts
         self.write_object(&cs.consts)?;
         // co_names
@@ -1217,6 +1233,23 @@ impl<S: ByteSource> MarshalReader<S> {
                     }
                 };
 
+                // A PyRust token followed by a payload (see `write_code_object`).
+                let (code_bytes, origin) =
+                    match code_bytes.split_at_checked(PYRUST_CO_CODE_TOKEN_LEN) {
+                        Some((token, payload))
+                            if !payload.is_empty() && is_pyrust_co_code_token(token) =>
+                        {
+                            let origin = CompileOrigin::decode(payload, filename.clone())
+                                .ok_or_else(|| {
+                                    PyError::named(
+                                        "ValueError",
+                                        "bad marshal data (invalid PyRust code payload)",
+                                    )
+                                })?;
+                            (token.to_vec(), Some(Rc::new(origin)))
+                        }
+                        _ => (code_bytes, None),
+                    };
                 let ln_opt = (firstlineno > 0).then_some(firstlineno);
                 let resolved = crate::interpreter::lookup_pyrust_co_code(
                     &code_bytes,
@@ -1224,6 +1257,20 @@ impl<S: ByteSource> MarshalReader<S> {
                     argcount,
                     &varnames,
                 );
+                // Another process wrote this: its token resolves to nothing
+                // here, so compile the source again.
+                if resolved.is_none()
+                    && let Some(origin) = origin
+                {
+                    let co = crate::builtin_modules::builtins::compile_from_origin(interp, &origin)
+                        .map_err(|_| {
+                            PyError::named(
+                                "ValueError",
+                                "bad marshal data (PyRust code payload does not compile)",
+                            )
+                        })?;
+                    return Ok(Some(self.finish_ref(slot, co)));
+                }
                 let (raw_code, exec_meta, template) = match resolved {
                     Some(res) => (
                         Some(res.fncode as Rc<dyn std::any::Any>),

@@ -1052,6 +1052,7 @@ fn code_type_ctor(interp: &mut Interpreter, args: &[ExpandedCallArg]) -> Result<
                         mode: cs.mode,
                         local_index: Rc::clone(&cs.local_index),
                         name_mode: None,
+                        origin: None,
                     });
                     meta
                 })
