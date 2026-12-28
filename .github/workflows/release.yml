@@ -37,11 +37,16 @@ jobs:
         with:
           python-version: "3.12.3"
 
-      - name: Run unit and integration tests
-        run: cargo test --verbose
+      # Serialize the Linux test build: the bin and its unit-test harness peak
+      # at ~8.5 GB of rustc each and OOM the 16 GB runner if built in parallel
+      # (see ci.yml).
+      - name: Build tests (serialized on Linux)
+        if: runner.os == 'Linux'
+        run: cargo test --no-run --verbose --jobs 1
 
-      - name: Run Python parity test
-        run: cargo test --test parity_compare --verbose
+      # `cargo test` already runs tests/parity_compare.rs.
+      - name: Run unit, integration and parity tests
+        run: cargo test --verbose
 
       - name: Build release binary
         run: cargo build --release --verbose
