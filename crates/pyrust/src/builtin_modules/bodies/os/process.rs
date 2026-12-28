@@ -6,7 +6,7 @@
 
 use std::cell::RefCell;
 use std::ffi::OsString;
-use std::io::{BufRead, BufReader, Read, Write};
+use std::io::{BufRead, BufReader, Write};
 use std::path::PathBuf;
 use std::process::{Child, ChildStdin, ChildStdout, Command, ExitStatus, Stdio};
 use std::rc::Rc;
@@ -82,6 +82,14 @@ pub(super) struct PopenStreamState {
     stream: Option<PopenStream>,
     mode: String,
     closed: bool,
+    /// Decoded, newline-normalised characters read ahead but not yet returned.
+    pending: String,
+    /// Trailing bytes of an incomplete UTF-8 sequence awaiting the next chunk.
+    carry: Vec<u8>,
+    /// The last decoded character was `\r`; whether it is `\n` or `\r\n` is
+    /// decided by the next chunk.
+    pending_cr: bool,
+    eof: bool,
 }
 
 fn closed_pipe_error() -> PyError {
@@ -154,6 +162,10 @@ pub(super) fn popen_open(
             stream: Some(stream),
             mode: mode.to_string(),
             closed: false,
+            pending: String::new(),
+            carry: Vec::new(),
+            pending_cr: false,
+            eof: false,
         },
     )?;
     Ok(inst)
@@ -167,57 +179,123 @@ fn normalize_newlines(s: String) -> String {
     }
 }
 
-pub(super) fn popen_read(st: &mut PopenStreamState, size: Option<i64>) -> Result<Value> {
-    if st.closed {
-        return Err(closed_pipe_error());
+/// Append `data` to `out`, carrying a trailing incomplete UTF-8 sequence over
+/// to the next call; invalid bytes become U+FFFD.
+fn decode_utf8_chunk(carry: &mut Vec<u8>, data: &[u8], out: &mut String) {
+    let mut bytes = std::mem::take(carry);
+    bytes.extend_from_slice(data);
+    let mut rest = bytes.as_slice();
+    while let Err(error) = std::str::from_utf8(rest) {
+        let (valid, after) = rest.split_at(error.valid_up_to());
+        out.push_str(&String::from_utf8_lossy(valid));
+        match error.error_len() {
+            Some(len) => {
+                out.push('\u{fffd}');
+                rest = &after[len..];
+            }
+            None => {
+                carry.extend_from_slice(after);
+                return;
+            }
+        }
     }
-    let Some(PopenStream::Reader(reader)) = st.stream.as_mut() else {
-        return Err(PyError::named(
-            "io.UnsupportedOperation",
-            "not readable".to_string(),
-        ));
-    };
+    out.push_str(&String::from_utf8_lossy(rest));
+}
+
+/// `s` holds at least `n` characters (`chars <= bytes`, so only count when long).
+fn has_chars(s: &str, n: usize) -> bool {
+    n == 0 || (s.len() >= n && s.chars().nth(n - 1).is_some())
+}
+
+impl PopenStreamState {
+    /// Decode pipe output into `pending` until `enough(pending)` or EOF.
+    fn fill(&mut self, enough: impl Fn(&str) -> bool) -> Result<()> {
+        let Some(PopenStream::Reader(reader)) = self.stream.as_mut() else {
+            return Ok(());
+        };
+        while !self.eof && !enough(&self.pending) {
+            let chunk = reader
+                .fill_buf()
+                .map_err(|e| PyError::from_io_error(&e, None))?;
+            let mut text = String::new();
+            if std::mem::take(&mut self.pending_cr) {
+                text.push('\r');
+            }
+            let consumed = chunk.len();
+            if consumed == 0 {
+                self.eof = true;
+                text.push_str(&String::from_utf8_lossy(&self.carry));
+                self.carry.clear();
+            } else {
+                decode_utf8_chunk(&mut self.carry, chunk, &mut text);
+                if text.ends_with('\r') {
+                    text.pop();
+                    self.pending_cr = true;
+                }
+            }
+            reader.consume(consumed);
+            self.pending.push_str(&normalize_newlines(text));
+        }
+        Ok(())
+    }
+
+    /// Remove and return the first `end` bytes of `pending`.
+    fn take_pending(&mut self, end: usize) -> Value {
+        Value::string(self.pending.drain(..end).collect::<String>())
+    }
+
+    fn ensure_readable(&self) -> Result<()> {
+        if self.closed {
+            return Err(closed_pipe_error());
+        }
+        match self.stream {
+            Some(PopenStream::Reader(_)) => Ok(()),
+            _ => Err(PyError::named(
+                "io.UnsupportedOperation",
+                "not readable".to_string(),
+            )),
+        }
+    }
+}
+
+pub(super) fn popen_read(st: &mut PopenStreamState, size: Option<i64>) -> Result<Value> {
+    st.ensure_readable()?;
     match size {
         None | Some(..0) => {
-            let mut buf = String::new();
-            reader
-                .read_to_string(&mut buf)
-                .map_err(|e| PyError::from_io_error(&e, None))?;
-            Ok(Value::string(normalize_newlines(buf)))
+            st.fill(|_| false)?;
+            Ok(st.take_pending(st.pending.len()))
         }
         Some(n) => {
-            let mut raw = pyrust_builtins::bytes::zeroed_bytes(n as usize)?;
-            let count = reader
-                .read(&mut raw)
-                .map_err(|e| PyError::from_io_error(&e, None))?;
-            raw.truncate(count);
-            let s = String::from_utf8_lossy(&raw).into_owned();
-            Ok(Value::string(normalize_newlines(s)))
+            // Probe only: an unallocatable `n` is a MemoryError, as in CPython.
+            Vec::<u8>::new()
+                .try_reserve_exact(n as usize)
+                .map_err(|_| PyError::named("MemoryError", String::new()))?;
+            let n = n as usize;
+            st.fill(|pending| has_chars(pending, n))?;
+            let end = st
+                .pending
+                .char_indices()
+                .nth(n)
+                .map_or(st.pending.len(), |(i, _)| i);
+            Ok(st.take_pending(end))
         }
     }
 }
 
 pub(super) fn popen_readline(st: &mut PopenStreamState, size: Option<i64>) -> Result<Value> {
-    if st.closed {
-        return Err(closed_pipe_error());
-    }
-    let Some(PopenStream::Reader(reader)) = st.stream.as_mut() else {
-        return Err(PyError::named(
-            "io.UnsupportedOperation",
-            "not readable".to_string(),
-        ));
-    };
-    let mut line = String::new();
-    reader
-        .read_line(&mut line)
-        .map_err(|e| PyError::from_io_error(&e, None))?;
-    let mut norm = normalize_newlines(line);
-    if let Some(lim) = size
-        && lim >= 0
-    {
-        norm = norm.chars().take(lim as usize).collect();
-    }
-    Ok(Value::string(norm))
+    st.ensure_readable()?;
+    let limit = size.filter(|&n| n >= 0).map(|n| n as usize);
+    st.fill(|pending| {
+        pending.contains('\n') || limit.is_some_and(|limit| has_chars(pending, limit))
+    })?;
+    let line_end = st.pending.find('\n').map_or(st.pending.len(), |i| i + 1);
+    let end = limit.map_or(line_end, |limit| {
+        st.pending
+            .char_indices()
+            .nth(limit)
+            .map_or(line_end, |(i, _)| i.min(line_end))
+    });
+    Ok(st.take_pending(end))
 }
 
 pub(super) fn popen_readlines(st: &mut PopenStreamState) -> Result<Value> {
