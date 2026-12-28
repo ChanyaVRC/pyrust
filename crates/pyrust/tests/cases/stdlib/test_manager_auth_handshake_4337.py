@@ -88,11 +88,22 @@ def main():
         b.recv_bytes(10)
     except OSError as exc:
         print("recv_bytes", type(exc).__name__, exc)
-    # The oversized frame closes the handle; the unread body is never parsed as a header.
+    # The oversized frame disables reading on a duplex end (it stays open for
+    # sending); the unread body is never parsed as a header.
+    print("duplex", b.closed, b.readable, b.writable)
+    b.send_bytes(b"ok")
+    print(a.recv_bytes())
     try:
         b.recv_bytes()
     except OSError as exc:
-        print("recv_bytes again", type(exc).__name__)
+        print("recv_bytes again", type(exc).__name__, exc)
+    # A read-only end has nothing left to do and closes.
+    r, w = Pipe(duplex=False)
+    w.send_bytes(b"x" * 1000)
+    try:
+        r.recv_bytes(10)
+    except OSError as exc:
+        print("read-only", type(exc).__name__, exc, r.closed)
 
     # Drop the proxy first: its finalizer talks to the manager through the relay.
     del d

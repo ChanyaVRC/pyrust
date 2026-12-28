@@ -10,6 +10,7 @@
 
 use std::io::{self, Read, Write};
 use std::net::{Shutdown, SocketAddr, TcpListener, TcpStream};
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 use std::thread;
 use std::time::{Duration, Instant};
@@ -88,7 +89,8 @@ pub(crate) struct ConnectionCore {
     /// Set to true if this endpoint was handed off to a broker relay via
     /// `__reduce__`, so parent `.close()` doesn't kill the relayed stream.
     transferred: Mutex<bool>,
-    readable: bool,
+    /// Cleared (not closed) when a duplex connection reads a bad message length.
+    readable: AtomicBool,
     writable: bool,
 }
 
@@ -109,7 +111,7 @@ impl ConnectionCore {
             reader: Mutex::new(reader_stream),
             writer: Mutex::new(writer_stream),
             transferred: Mutex::new(false),
-            readable,
+            readable: AtomicBool::new(readable),
             writable,
         }))
     }
@@ -139,7 +141,7 @@ impl ConnectionCore {
     }
 
     pub(crate) fn readable(&self) -> bool {
-        self.readable
+        self.readable.load(Ordering::Relaxed)
     }
 
     pub(crate) fn writable(&self) -> bool {
@@ -283,7 +285,7 @@ impl ConnectionCore {
         interp: &mut Interpreter,
         max: Option<usize>,
     ) -> Result<Option<Vec<u8>>> {
-        if !self.readable {
+        if !self.readable() {
             return Err(PyError::named("OSError", "connection is write-only"));
         }
         if self.is_closed() {
@@ -363,9 +365,14 @@ impl ConnectionCore {
             Ok(Some(buf))
         });
         if too_long {
-            // CPython's _bad_message_length() closes the handle: the unread body would
-            // otherwise be parsed as the next length header.
-            self.close();
+            // CPython's _bad_message_length(): the unread body would otherwise be
+            // parsed as the next length header, so stop reading; a read-only
+            // connection has nothing left to do and closes.
+            if self.writable {
+                self.readable.store(false, Ordering::Relaxed);
+            } else {
+                self.close();
+            }
             return Err(PyError::named("OSError", "bad message length"));
         }
         res.map_err(|e| PyError::from_io_error(&e, None))
@@ -374,7 +381,7 @@ impl ConnectionCore {
     /// Check whether data (or EOF) is immediately readable within `timeout`
     /// (`None` = wait indefinitely, `Some(Duration::ZERO)` = non-blocking poll).
     pub(crate) fn poll(&self, interp: &mut Interpreter, timeout: Option<Duration>) -> Result<bool> {
-        if !self.readable {
+        if !self.readable() {
             return Err(PyError::named("OSError", "connection is write-only"));
         }
         if self.is_closed() {
