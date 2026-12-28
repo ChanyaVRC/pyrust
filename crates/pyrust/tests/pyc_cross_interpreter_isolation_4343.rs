@@ -58,8 +58,9 @@ fn compiled_pyc_does_not_carry_cpythons_magic() {
 }
 
 /// `magic` heads a `.pyc` whose payload PyRust cannot run (garbage stands in
-/// for it): the loader must treat it as stale and compile `m.py` instead.
-fn stale_pyc_is_recompiled(name: &str, magic: [u8; 4]) {
+/// for it): `SourcelessFileLoader` must reject it on the magic alone. A match
+/// would fall through to `marshal.loads` and raise `ValueError` instead.
+fn stale_pyc_magic_is_rejected(name: &str, magic: [u8; 4]) {
     let dir = Scratch::new(name);
     let cache = dir.0.join("__pycache__");
     fs::create_dir(&cache).expect("mkdir");
@@ -70,21 +71,22 @@ fn stale_pyc_is_recompiled(name: &str, magic: [u8; 4]) {
     let out = run(
         &dir.0,
         "import importlib.machinery as machinery\n\
-         loader = machinery.SourceFileLoader('m', 'm.py')\n\
-         namespace = {}\n\
-         exec(loader.get_code('m'), namespace)\n\
-         print(namespace['VALUE'])",
+         loader = machinery.SourcelessFileLoader('m', '__pycache__/m.cpython-312.pyc')\n\
+         try:\n\
+         \x20   loader.get_code('m')\n\
+         except ImportError as e:\n\
+         \x20   print(type(e).__name__, 'bad magic number' in str(e))",
     );
-    assert_eq!(out, "7");
+    assert_eq!(out, "ImportError True");
 }
 
 #[test]
-fn pyc_with_cpythons_magic_is_stale_and_recompiled() {
-    stale_pyc_is_recompiled("stale", CPYTHON_MAGIC);
+fn pyc_with_cpythons_magic_is_rejected() {
+    stale_pyc_magic_is_rejected("stale", CPYTHON_MAGIC);
 }
 
 /// PyRust's own earlier magic (`PR`), whose `.pyc`s lack the code payload.
 #[test]
-fn pyc_with_a_retired_pyrust_magic_is_stale_and_recompiled() {
-    stale_pyc_is_recompiled("retired", *b"PR\r\n");
+fn pyc_with_a_retired_pyrust_magic_is_rejected() {
+    stale_pyc_magic_is_rejected("retired", *b"PR\r\n");
 }
