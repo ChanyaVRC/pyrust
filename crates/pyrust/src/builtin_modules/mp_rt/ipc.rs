@@ -363,6 +363,9 @@ impl ConnectionCore {
             Ok(Some(buf))
         });
         if too_long {
+            // CPython's _bad_message_length() closes the handle: the unread body would
+            // otherwise be parsed as the next length header.
+            self.close();
             return Err(PyError::named("OSError", "bad message length"));
         }
         res.map_err(|e| PyError::from_io_error(&e, None))
