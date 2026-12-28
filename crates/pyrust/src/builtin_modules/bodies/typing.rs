@@ -88,6 +88,7 @@ pub(crate) use aliases::legacy_alias_delegate;
 pub(crate) use generation::{is_protocol_marker_class, is_protocol_subclass};
 pub(crate) use members::post_load_init;
 pub(crate) use special_aliases::is_typing_generic_alias;
+pub(crate) use special_aliases::native_attr;
 pub(crate) use special_aliases::union_substituted_members;
 pub(crate) use subst::generic_alias_getitem;
 
@@ -400,6 +401,10 @@ pyrust_module! {
     fn get_args(args) -> Result<Value> { hints::get_args(_interp, args) }
 
     fn get_type_hints(args) -> Result<Value> { hints::get_type_hints(_interp, args) }
+
+    fn _type_check(args) -> Result<Value> { special_aliases::type_check_function(_interp, args) }
+
+    fn _type_repr(args) -> Result<Value> { special_aliases::type_repr_function(_interp, args) }
 
     // The runtime's `NamedTuple` / `TypedDict` adapter entry points.
 

@@ -228,6 +228,16 @@ pub(super) const GET_TYPE_HINTS: Sig = sig(
     &["obj", "globalns", "localns", "include_extras"],
     3,
 );
+pub(super) const TYPE_CHECK: Sig = Sig {
+    qualname: "_type_check",
+    params: &["arg", "msg", "is_argument", "module"],
+    posonly: 0,
+    defaults: 2,
+    var_pos: false,
+    kwonly: &["allow_special_forms"],
+    var_kw: false,
+};
+pub(super) const TYPE_REPR: Sig = sig("_type_repr", &["obj"], 0);
 pub(super) const RUNTIME_CHECKABLE: Sig = sig("runtime_checkable", &["cls"], 0);
 pub(super) const CAST: Sig = sig("cast", &["typ", "val"], 0);
 pub(super) const ASSERT_TYPE: Sig = sig_posonly("assert_type", &["val", "typ"], 0);

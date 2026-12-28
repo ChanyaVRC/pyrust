@@ -771,6 +771,7 @@ pub(crate) fn native_callable_attr(registry_key: &str, name: &str) -> Option<Val
         .or_else(|| email_parser::native_attr(registry_key, name))
         .or_else(|| email::native_attr(registry_key, name))
         .or_else(|| inspect::native_attr(registry_key, name))
+        .or_else(|| typing::native_attr(registry_key, name))
 }
 
 pyrust_builtin_modules! {
