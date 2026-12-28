@@ -350,6 +350,7 @@ pub(crate) fn native_attr(registry_key: &str, name: &str) -> Option<Value> {
             "(arg, msg, is_argument=True, module=None, *, allow_special_forms=False)",
         )),
         "typing._type_repr" => Some(Value::string("(obj)")),
+        "typing._tp_cache" => Some(Value::string("(func=None, /, *, typed=False)")),
         _ => None,
     }
 }

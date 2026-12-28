@@ -39,6 +39,15 @@ const PROHIBITED: &[&str] = &[
 
 const SPECIAL: &[&str] = &["__module__", "__name__", "__annotations__"];
 
+/// The module-level `typing._prohibited` and `typing._special` frozensets.
+pub(super) fn namedtuple_name_sets(interp: &mut Interpreter) -> Result<[(&'static str, Value); 2]> {
+    let names = |names: &[&str]| names.iter().map(|name| Value::string(*name)).collect();
+    Ok([
+        ("_prohibited", frozenset_of(interp, names(PROHIBITED))?),
+        ("_special", frozenset_of(interp, names(SPECIAL))?),
+    ])
+}
+
 /// `_make_nmtuple(name, types, module, defaults=())`.
 fn make_nmtuple(
     interp: &mut Interpreter,
