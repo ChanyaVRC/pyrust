@@ -169,6 +169,22 @@ impl Drop for Value {
 #[inline(never)]
 unsafe fn recycle_opaque_body(slot_ptr: *mut OpaqueSlot) {
     let opaque_ptr = unsafe { std::ptr::addr_of_mut!((*slot_ptr).value).cast::<Opaque>() };
+    if matches!(
+        unsafe { &*opaque_ptr },
+        Opaque::SmallBytes { .. } | Opaque::Range { .. }
+    ) {
+        return;
+    }
+    // Trashcan (#4325): past the depth limit, park the payload for the
+    // outermost teardown instead of recursing through nested containers.
+    let Some(_trash) = crate::pool::trash_enter() else {
+        // SAFETY: `strong` is already 0, so nothing reads `value` again and
+        // the caller only frees the slot memory; the payload moves out once.
+        crate::pool::trash_defer(crate::pool::Trash::Opaque(unsafe {
+            std::ptr::read(opaque_ptr)
+        }));
+        return;
+    };
     match unsafe { &*opaque_ptr } {
         Opaque::Dict(rc) if Rc::strong_count(rc) == 1 && Rc::weak_count(rc) == 0 => {
             // SAFETY: `(*slot_ptr).strong` is already 0 so no reader can
@@ -181,9 +197,6 @@ unsafe fn recycle_opaque_body(slot_ptr: *mut OpaqueSlot) {
                 }
             };
             pool_dict_recycle(body);
-            return;
-        }
-        Opaque::SmallBytes { .. } | Opaque::Range { .. } => {
             return;
         }
         Opaque::SmallTuple2 { items: [a, b], .. }

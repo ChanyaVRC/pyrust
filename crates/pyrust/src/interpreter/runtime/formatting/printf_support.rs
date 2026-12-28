@@ -9,25 +9,68 @@ fn bytes_printf_apply_width(
     data: &[u8],
     width: Option<usize>,
     left_align: bool,
-) {
+) -> Result<()> {
     let w = match width {
         None | Some(0) => {
             out.extend_from_slice(data);
-            return;
+            return Ok(());
         }
         Some(w) => w,
     };
     if data.len() >= w {
         out.extend_from_slice(data);
-        return;
+        return Ok(());
     }
     let pad = w - data.len();
+    // A width beyond what the allocator can serve raises MemoryError (#4325).
+    out.try_reserve(w).map_err(|_| printf_memory_error())?;
     if left_align {
         out.extend_from_slice(data);
         out.extend(std::iter::repeat_n(b' ', pad));
     } else {
         out.extend(std::iter::repeat_n(b' ', pad));
         out.extend_from_slice(data);
+    }
+    Ok(())
+}
+
+fn printf_memory_error() -> PyError {
+    pyrust_core::py_err!("MemoryError", String::new())
+}
+
+/// Parse a literal width / precision digit run, enforcing CPython's limit
+/// (`ssize_t` for width, C `int` for precision) with its `<what> too big`
+/// `ValueError` (#4325).
+fn parse_printf_digits(digits: &[u8], max: usize, what: &str) -> Result<usize> {
+    std::str::from_utf8(digits)
+        .ok()
+        .and_then(|s| s.parse::<usize>().ok())
+        .filter(|&n| n <= max)
+        .ok_or_else(|| pyrust_core::value_err!("{} too big", what))
+}
+
+/// `*` width: a negative value left-aligns (`flag_minus`) with its magnitude.
+fn printf_star_width(v: &Value, flag_minus: &mut bool) -> Result<usize> {
+    match v.kind() {
+        ValueKind::Int(n) => {
+            *flag_minus |= n < 0;
+            Ok(n.unsigned_abs() as usize)
+        }
+        ValueKind::BigInt(_) => Err(pyrust_core::overflow_err!(
+            "Python int too large to convert to C ssize_t"
+        )),
+        _ => Err(pyrust_core::type_err!("* wants int")),
+    }
+}
+
+/// `.*` precision: negative means 0; beyond a C `int` is an `OverflowError`.
+fn printf_star_precision(v: &Value) -> Result<usize> {
+    match v.kind() {
+        ValueKind::Int(n) if i32::try_from(n).is_ok() => Ok(n.max(0) as usize),
+        ValueKind::Int(_) | ValueKind::BigInt(_) => Err(pyrust_core::overflow_err!(
+            "Python int too large to convert to C int"
+        )),
+        _ => Err(pyrust_core::type_err!("* wants int")),
     }
 }
 
@@ -242,17 +285,21 @@ fn apply_printf_width(
     left_align: bool,
     zero_fill: bool,
     conv: char,
-) -> String {
+) -> Result<String> {
     let w = match width {
-        None | Some(0) => return s,
+        None | Some(0) => return Ok(s),
         Some(w) => w,
     };
     // Lead-byte count: `s` may be a `%s`/`%c` value holding lone surrogates.
     let char_len = pyrust_core::str_codepoint_count(&s);
     if char_len >= w {
-        return s;
+        return Ok(s);
     }
     let pad = w - char_len;
+    // A width beyond what the allocator can serve raises MemoryError (#4325).
+    let mut out = String::new();
+    out.try_reserve(w.saturating_add(s.len() - char_len))
+        .map_err(|_| printf_memory_error())?;
     // Zero-fill only for numeric codes, not %s/%r/%c, and not with left-align.
     if zero_fill
         && !left_align
@@ -280,28 +327,17 @@ fn apply_printf_width(
             }
             n
         };
-        let mut out = String::with_capacity(w);
         out.push_str(&s[..prefix_len]);
-        for _ in 0..pad {
-            out.push('0');
-        }
+        out.extend(std::iter::repeat_n('0', pad));
         out.push_str(&s[prefix_len..]);
-        return out;
-    }
-    if left_align {
-        let mut out = s;
-        for _ in 0..pad {
-            out.push(' ');
-        }
-        out
-    } else {
-        let mut out = String::with_capacity(w);
-        for _ in 0..pad {
-            out.push(' ');
-        }
+    } else if left_align {
         out.push_str(&s);
-        out
+        out.extend(std::iter::repeat_n(' ', pad));
+    } else {
+        out.extend(std::iter::repeat_n(' ', pad));
+        out.push_str(&s);
     }
+    Ok(out)
 }
 
 /// Format a float in scientific notation matching CPython's `%e`/`%E`.

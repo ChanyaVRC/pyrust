@@ -112,17 +112,20 @@ fn str_zfill(src: &Value, s: &str, is_ascii: bool, width: i64) -> Result<Value> 
     Ok(Value::string(out))
 }
 
-fn str_expandtabs(src: &Value, s: &str, tabsize: i64) -> Value {
+fn str_expandtabs(src: &Value, s: &str, tabsize: i64) -> Result<Value> {
+    // CPython parses `tabsize` as a C int, even when `s` has no tab.
+    let tabsize = i32::try_from(tabsize)
+        .map_err(|_| pyrust_core::overflow_err!("Python int too large to convert to C int"))?
+        .max(0) as usize;
     if !s.as_bytes().contains(&b'\t') {
-        return src.clone();
+        return Ok(src.clone());
     }
-    let tabsize = tabsize.max(0) as usize;
     let mut out = String::with_capacity(s.len());
     let mut col: usize = 0;
     if src.str_is_ascii() || !str_has_surrogates(s) {
         for c in s.chars() {
             match c {
-                '\t' => push_tab_expansion(&mut out, &mut col, tabsize),
+                '\t' => push_tab_expansion(&mut out, &mut col, tabsize)?,
                 '\n' | '\r' => {
                     out.push(c);
                     col = 0;
@@ -133,7 +136,7 @@ fn str_expandtabs(src: &Value, s: &str, tabsize: i64) -> Value {
                 }
             }
         }
-        return Value::string(out);
+        return Ok(Value::string(out));
     }
     // Lone surrogates are not `char`s (decoding one is UB, #3315): scan
     // bytes instead.  Tabs and line breaks are ASCII (always codepoint
@@ -145,7 +148,7 @@ fn str_expandtabs(src: &Value, s: &str, tabsize: i64) -> Value {
             b'\t' => {
                 out.push_str(&s[run_start..i]);
                 run_start = i + 1;
-                push_tab_expansion(&mut out, &mut col, tabsize);
+                push_tab_expansion(&mut out, &mut col, tabsize)?;
             }
             b'\n' | b'\r' => col = 0,
             _ if b & 0xC0 != 0x80 => col += 1,
@@ -153,15 +156,17 @@ fn str_expandtabs(src: &Value, s: &str, tabsize: i64) -> Value {
         }
     }
     out.push_str(&s[run_start..]);
-    Value::string(out)
+    Ok(Value::string(out))
 }
 
 /// Expand one tab at column `col`; a tab with size 0 is removed.
 #[inline]
-fn push_tab_expansion(out: &mut String, col: &mut usize, tabsize: usize) {
+fn push_tab_expansion(out: &mut String, col: &mut usize, tabsize: usize) -> Result<()> {
     if tabsize != 0 {
         let spaces = tabsize - (*col % tabsize);
+        try_reserve_str(out, spaces)?;
         out.extend(std::iter::repeat_n(' ', spaces));
         *col += spaces;
     }
+    Ok(())
 }

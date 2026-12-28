@@ -248,22 +248,17 @@ impl Interpreter {
             let width: Option<usize> = if i < len && bytes[i] == b'*' {
                 i += 1;
                 let w = str_printf_take_positional(&positional, &mut pos_idx)?;
-                match w.kind() {
-                    ValueKind::Int(n) if n >= 0 => Some(n as usize),
-                    ValueKind::Int(n) => {
-                        flag_minus = true;
-                        Some((-n) as usize)
-                    }
-                    _ => {
-                        return Err(pyrust_core::type_err!("* wants int"));
-                    }
-                }
+                Some(printf_star_width(&w, &mut flag_minus)?)
             } else if i < len && bytes[i].is_ascii_digit() {
                 let start = i;
                 while i < len && bytes[i].is_ascii_digit() {
                     i += 1;
                 }
-                Some(fmt[start..i].parse::<usize>().unwrap())
+                Some(parse_printf_digits(
+                    &bytes[start..i],
+                    isize::MAX as usize,
+                    "width",
+                )?)
             } else {
                 None
             };
@@ -274,13 +269,7 @@ impl Interpreter {
                 if i < len && bytes[i] == b'*' {
                     i += 1;
                     let p = str_printf_take_positional(&positional, &mut pos_idx)?;
-                    match p.kind() {
-                        ValueKind::Int(n) if n >= 0 => Some(n as usize),
-                        ValueKind::Int(_) => Some(0),
-                        _ => {
-                            return Err(pyrust_core::type_err!("* wants int"));
-                        }
-                    }
+                    Some(printf_star_precision(&p)?)
                 } else {
                     let start = i;
                     while i < len && bytes[i].is_ascii_digit() {
@@ -289,7 +278,11 @@ impl Interpreter {
                     if i == start {
                         Some(0)
                     } else {
-                        Some(fmt[start..i].parse::<usize>().unwrap())
+                        Some(parse_printf_digits(
+                            &bytes[start..i],
+                            i32::MAX as usize,
+                            "precision",
+                        )?)
                     }
                 }
             } else {
@@ -384,7 +377,7 @@ impl Interpreter {
             )?;
 
             // Apply width and alignment.
-            let padded = apply_printf_width(formatted, width, flag_minus, flag_zero, conv);
+            let padded = apply_printf_width(formatted, width, flag_minus, flag_zero, conv)?;
             out.extend_from_slice(padded.as_bytes());
         }
 

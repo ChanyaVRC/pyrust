@@ -46,7 +46,7 @@ use std::rc::Rc;
 use crate::environment::{EnvRef, Environment};
 use crate::gc_registry::gc_untrack;
 use crate::object_model::{
-    FnColdMeta, InstancePoolLane, ListInner, ParamBind, PyClass, PyDict, PyInstance,
+    FnColdMeta, InstancePoolLane, ListInner, Opaque, ParamBind, PyClass, PyDict, PyInstance, PySet,
     STR_SLICE_LAYOUT_SIZE, SetInner, UserFunction, UserFunctionAnnotations, UserFunctionKind,
     UserFunctionParam, UserFunctionParams, Value, opaque_layout,
 };
@@ -452,6 +452,119 @@ pub(crate) fn pool_dict_take() -> Option<Rc<RefCell<PyDict>>> {
         .flatten()
 }
 
+// ── Trashcan: bounded native recursion when dropping nested containers ───────
+//
+// Releasing a container releases its elements, which releases theirs, so a
+// 200,000-deep `x = [x]` chain would recurse 200,000 native frames and
+// overflow a worker thread's stack (#4325).  Like CPython's
+// `Py_TRASHCAN_BEGIN`, container teardown counts its nesting depth; past
+// `TRASH_LIMIT` the payload is parked in a per-thread queue instead, and the
+// outermost teardown drains the queue iteratively.  A shallow drop pays one
+// `Cell<u32>` increment/decrement plus a `Cell<bool>` test.
+
+/// Nested container teardowns allowed on the native stack before deferring.
+const TRASH_LIMIT: u32 = 48;
+
+struct TrashState {
+    depth: Cell<u32>,
+    pending: Cell<bool>,
+}
+
+/// A dying container's payload, parked until the outermost teardown drains it.
+#[allow(dead_code)] // fields are only held to be dropped by `trash_drain`
+pub(crate) enum Trash {
+    Values(Vec<Value>),
+    Opaque(Opaque),
+    Set(PySet),
+}
+
+thread_local! {
+    static TRASH: TrashState = const {
+        TrashState { depth: Cell::new(0), pending: Cell::new(false) }
+    };
+    static TRASH_QUEUE: RefCell<Vec<Trash>> = const { RefCell::new(Vec::new()) };
+}
+
+/// Marks one container teardown on the native stack; the outermost scope
+/// drains whatever nested teardowns deferred.
+pub(crate) struct TrashScope;
+
+impl Drop for TrashScope {
+    #[inline]
+    fn drop(&mut self) {
+        let _ = TRASH.try_with(|t| {
+            let depth = t.depth.get() - 1;
+            t.depth.set(depth);
+            if depth == 0 && t.pending.get() {
+                trash_drain(t);
+            }
+        });
+    }
+}
+
+/// Enter a container teardown.  `None` means the stack is already
+/// `TRASH_LIMIT` teardowns deep: the caller must hand its payload to
+/// [`trash_defer`] instead of dropping it.
+#[inline]
+pub(crate) fn trash_enter() -> Option<TrashScope> {
+    TRASH
+        .try_with(|t| {
+            let depth = t.depth.get();
+            if depth >= TRASH_LIMIT {
+                return None;
+            }
+            t.depth.set(depth + 1);
+            Some(TrashScope)
+        })
+        // A destroyed TLS key (thread exit) has nothing deep left to defer.
+        .unwrap_or_else(|_| Some(TrashScope))
+}
+
+/// Park `item` for the outermost [`TrashScope`] to drop.
+#[cold]
+#[inline(never)]
+pub(crate) fn trash_defer(item: Trash) {
+    let _ = TRASH_QUEUE.try_with(|q| q.borrow_mut().push(item));
+    let _ = TRASH.try_with(|t| t.pending.set(true));
+}
+
+/// Drop every deferred payload iteratively.  Depth stays at 1 meanwhile, so
+/// teardowns triggered by these drops neither re-enter the drain nor lose the
+/// bounded-depth guarantee.
+#[cold]
+#[inline(never)]
+fn trash_drain(t: &TrashState) {
+    t.depth.set(1);
+    // The queue borrow ends before the item drops (its drop may defer more).
+    while let Some(item) = TRASH_QUEUE
+        .try_with(|q| q.borrow_mut().pop())
+        .ok()
+        .flatten()
+    {
+        drop(item);
+    }
+    t.pending.set(false);
+    t.depth.set(0);
+}
+
+/// Drop `items`' elements under the trashcan.
+#[inline]
+pub(crate) fn trash_clear(items: &mut Vec<Value>) {
+    match trash_enter() {
+        Some(_scope) => items.clear(),
+        None => trash_defer(Trash::Values(std::mem::take(items))),
+    }
+}
+
+/// Drop a frozenset key's elements under the trashcan.
+#[inline]
+pub(crate) fn trash_set(set: PySet) {
+    match trash_enter() {
+        Some(_scope) => drop(set),
+        None => trash_defer(Trash::Set(set)),
+    }
+}
+
 /// Park an already-emptied, GC-untracked `Rc<ListInner>` in `POOL_LIST`.
 ///
 /// Kept `#[inline(never)]` so the TLS `try_with` closure and borrow guard stay
@@ -481,10 +594,10 @@ pub(crate) fn pool_list_recycle(mut rc: Rc<ListInner>) {
     gc_untrack(&inner.gc);
     let items = inner.items.get_mut();
     if items.capacity() <= POOL_LIST_MAX_CAP {
-        items.clear();
+        trash_clear(items);
     } else {
-        let old = std::mem::take(items);
-        drop(old);
+        let mut old = std::mem::take(items);
+        trash_clear(&mut old);
     }
     pool_list_park(rc);
 }

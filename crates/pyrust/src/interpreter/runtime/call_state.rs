@@ -172,9 +172,17 @@ pub(crate) struct NativeFrameGuard {
 impl Interpreter {
     /// Count one native `def` frame against the recursion limit.
     pub(crate) fn enter_native_frame(&self) -> crate::error::Result<NativeFrameGuard> {
+        self.enter_native_frame_in("")
+    }
+
+    /// `enter_native_frame` whose `RecursionError` carries a `context` suffix.
+    pub(crate) fn enter_native_frame_in(
+        &self,
+        context: &str,
+    ) -> crate::error::Result<NativeFrameGuard> {
         let depth = CallDepthGuard::enter();
         if call_depth() > max_call_depth(self) {
-            return Err(self.recursion_limit_error()?);
+            return Err(self.recursion_limit_error_in(context)?);
         }
         Ok(NativeFrameGuard { _depth: depth })
     }

@@ -41,11 +41,11 @@ pyrust_module! {
                     if n < 0 {
                         return Err(PyError::named("ValueError", "negative count".to_string()));
                     }
-                    Ok(Value::bytes(vec![0u8; n as usize]))
+                    Ok(Value::bytes(pyrust_builtins::bytes::zeroed_bytes(n as usize)?))
                 }
                 ValueKind::Bool(b) => {
                     // bool is a subclass of int; True == 1, False == 0
-                    Ok(Value::bytes(vec![0u8; b as usize]))
+                    Ok(Value::bytes(pyrust_builtins::bytes::zeroed_bytes(b as usize)?))
                 }
                 ValueKind::Bytes(rc) => Ok(Value::bytes_from_slice(rc.as_slice())),
                 ValueKind::BuiltinObject { ops, .. }
@@ -126,7 +126,7 @@ pyrust_module! {
                     // __index__ is the count form (`bytes(obj)` -> N zero bytes)
                     // and precedes the buffer/iterable fallback (#1908).
                     if let Some(count) = bytes_count_via_index(_interp, &args[0].value)? {
-                        return Ok(Value::bytes(vec![0u8; count]));
+                        return Ok(Value::bytes(pyrust_builtins::bytes::zeroed_bytes(count)?));
                     }
                     // A bytearray subclass exports its backing buffer to bytes(),
                     // even when it overrides __iter__.  Keep __bytes__ and
@@ -268,9 +268,9 @@ pyrust_module! {
                     if n < 0 {
                         return Err(PyError::named("ValueError", "negative count".to_string()));
                     }
-                    Ok(pyrust_builtins::bytearray::bytearray(vec![0u8; n as usize]))
+                    Ok(pyrust_builtins::bytearray::bytearray(pyrust_builtins::bytes::zeroed_bytes(n as usize)?))
                 }
-                ValueKind::Bool(b) => Ok(pyrust_builtins::bytearray::bytearray(vec![0u8; b as usize])),
+                ValueKind::Bool(b) => Ok(pyrust_builtins::bytearray::bytearray(pyrust_builtins::bytes::zeroed_bytes(b as usize)?)),
                 ValueKind::Bytes(rc) => Ok(pyrust_builtins::bytearray::bytearray(rc.to_vec())),
                 ValueKind::BuiltinObject { ops, .. }
                     if ops.canonical_class_tag()
@@ -301,7 +301,7 @@ pyrust_module! {
                     // __index__ count form (`bytearray(obj)` -> N zero bytes)
                     // before falling back to __iter__ (#1908).
                     if let Some(count) = bytes_count_via_index(_interp, &args[0].value)? {
-                        return Ok(pyrust_builtins::bytearray::bytearray(vec![0u8; count]));
+                        return Ok(pyrust_builtins::bytearray::bytearray(pyrust_builtins::bytes::zeroed_bytes(count)?));
                     }
                     // Builtin bytes/bytearray subclasses contribute their
                     // backing buffer here, before an overridden __iter__ can

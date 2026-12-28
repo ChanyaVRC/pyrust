@@ -15,6 +15,15 @@ pub struct FrozenSetKey {
     contains_object: bool,
 }
 
+impl Drop for FrozenSetKey {
+    fn drop(&mut self) {
+        // Nested frozensets recurse natively; bound it (#4325).
+        if let Some(set) = Rc::get_mut(&mut self.items) {
+            crate::pool::trash_set(std::mem::take(set));
+        }
+    }
+}
+
 impl FrozenSetKey {
     pub fn new(items: Rc<PySet>) -> Self {
         let py_hash = py_hash_frozenset_items(&items);
