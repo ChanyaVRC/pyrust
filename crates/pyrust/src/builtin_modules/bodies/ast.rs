@@ -50,17 +50,15 @@ mod validate;
 /// `PyAST_Validate` refuse (missing required fields or locations, ill-typed
 /// fields, malformed shapes) before they are unparsed and compiled.
 ///
-/// Returns the tree unparsed to source text.
+/// Returns the tree unparsed to source text and the tree's `lineno` for each
+/// line of that text.
 pub(crate) fn unparse_for_compile(
     interp: &mut Interpreter,
     root: &Value,
     mode: &str,
-) -> Result<String> {
+) -> Result<(String, Vec<u32>)> {
     validate::validate_for_compile(interp, root, mode)?;
-    let text = unparse::unparse_lenient(interp, root)?;
-    text.as_str()
-        .map(str::to_owned)
-        .ok_or_else(|| PyError::runtime("ast.unparse() did not return str".to_string()))
+    unparse::unparse_lenient(interp, root)
 }
 
 /// The docstring of a native `ast` callable, by registry key.

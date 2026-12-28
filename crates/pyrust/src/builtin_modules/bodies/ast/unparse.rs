@@ -308,6 +308,10 @@ pub(super) struct Unparser {
     indent: usize,
     avoid_backslashes: bool,
     in_try_star: bool,
+    /// `compile(ast)`: record the source `lineno` of each output line in `lines`.
+    track_lines: bool,
+    lines: Vec<u32>,
+    pending_line: u32,
 }
 
 impl Unparser {
@@ -319,11 +323,31 @@ impl Unparser {
             indent: 0,
             avoid_backslashes,
             in_try_star: false,
+            track_lines: false,
+            lines: vec![1],
+            pending_line: 0,
         }
     }
 
     fn write(&mut self, text: impl Into<String>) {
-        self.source.push(text.into());
+        let text = text.into();
+        if self.track_lines {
+            let carry = self.lines.last().copied().unwrap_or(1);
+            self.lines
+                .extend(std::iter::repeat_n(carry, text.matches('\n').count()));
+        }
+        self.source.push(text);
+    }
+
+    /// The next `fill` starts a line that belongs to `node`'s source line.
+    fn mark_line(&mut self, interp: &mut Interpreter, node: &Value) -> Result<()> {
+        if self.track_lines
+            && let Some(n) = try_getattr(interp, node, "lineno")?.and_then(|v| v.as_int())
+            && n > 0
+        {
+            self.pending_line = n as u32;
+        }
+        Ok(())
     }
 
     fn maybe_newline(&mut self) {
@@ -334,6 +358,11 @@ impl Unparser {
 
     fn fill(&mut self, text: &str) {
         self.maybe_newline();
+        if self.pending_line != 0
+            && let Some(line) = self.lines.last_mut()
+        {
+            *line = std::mem::take(&mut self.pending_line);
+        }
         let mut line = "    ".repeat(self.indent);
         line.push_str(text);
         self.write(line);
@@ -388,7 +417,10 @@ impl Unparser {
 
     fn buffered(&mut self, f: impl FnOnce(&mut Self) -> Result<()>) -> Result<Vec<String>> {
         let saved = std::mem::take(&mut self.source);
+        let kept_lines = self.lines.len();
         let res = f(self);
+        // The caller writes the buffer back, which counts its newlines again.
+        self.lines.truncate(kept_lines);
         let buf = std::mem::replace(&mut self.source, saved);
         res?;
         Ok(buf)
@@ -488,6 +520,7 @@ impl Unparser {
     }
 
     fn write_docstring(&mut self, interp: &mut Interpreter, doc_node: &Value) -> Result<()> {
+        self.mark_line(interp, doc_node)?;
         self.fill("");
         if let Some(kind) = opt_str_attr(interp, doc_node, "kind")?
             && kind == "u"
@@ -604,10 +637,12 @@ impl Unparser {
         self.maybe_newline();
         let decos = attr_list(interp, node, "decorator_list")?;
         for deco in &decos {
+            self.mark_line(interp, deco)?;
             self.fill("@");
             self.traverse_node(interp, state, deco)?;
         }
         let name = str_attr(interp, node, "name")?;
+        self.mark_line(interp, node)?;
         self.fill(&format!("{fill_suffix} {name}"));
         self.type_params_helper(interp, state, node)?;
         self.write("(");
@@ -819,6 +854,40 @@ impl Unparser {
             // `compile()` of a user subclass (`class MyPass(ast.Pass)`) is
             // judged by the AST class it derives from.
             cls_name = canonical.into();
+        }
+        if matches!(
+            cls_name.as_ref(),
+            "FunctionDef"
+                | "AsyncFunctionDef"
+                | "ClassDef"
+                | "Return"
+                | "Delete"
+                | "Assign"
+                | "TypeAlias"
+                | "AugAssign"
+                | "AnnAssign"
+                | "For"
+                | "AsyncFor"
+                | "While"
+                | "If"
+                | "With"
+                | "AsyncWith"
+                | "Match"
+                | "Raise"
+                | "Try"
+                | "TryStar"
+                | "Assert"
+                | "Import"
+                | "ImportFrom"
+                | "Global"
+                | "Nonlocal"
+                | "Expr"
+                | "Pass"
+                | "Break"
+                | "Continue"
+                | "ExceptHandler"
+        ) {
+            self.mark_line(interp, node)?;
         }
         match cls_name.as_ref() {
             "Module" => {
@@ -1086,10 +1155,12 @@ impl Unparser {
                 self.maybe_newline();
                 let decos = attr_list(interp, node, "decorator_list")?;
                 for deco in &decos {
+                    self.mark_line(interp, deco)?;
                     self.fill("@");
                     self.traverse_node(interp, state, deco)?;
                 }
                 let name = str_attr(interp, node, "name")?;
+                self.mark_line(interp, node)?;
                 self.fill(&format!("class {name}"));
                 self.type_params_helper(interp, state, node)?;
                 let bases = attr_list(interp, node, "bases")?;
@@ -1161,6 +1232,7 @@ impl Unparser {
                 let mut orelse = attr_list(interp, node, "orelse")?;
                 while orelse.len() == 1 && state.is_instance_of(&orelse[0], "If") {
                     let elif_node = orelse.pop().unwrap();
+                    self.mark_line(interp, &elif_node)?;
                     self.fill("elif ");
                     let elif_test = uattr(interp, &elif_node, "test")?;
                     self.traverse_node(interp, state, &elif_test)?;
@@ -1658,8 +1730,9 @@ impl Unparser {
                 Ok(())
             }
             "match_case" => {
-                self.fill("case ");
                 let pat = uattr(interp, node, "pattern")?;
+                self.mark_line(interp, &pat)?;
+                self.fill("case ");
                 self.traverse_node(interp, state, &pat)?;
                 let guard = uattr(interp, node, "guard")?;
                 if is_truthy_node(interp, &guard)? {
@@ -1793,12 +1866,18 @@ pub(super) fn unparse_impl(interp: &mut Interpreter, ast_obj: &Value) -> Result<
 }
 
 /// `unparse_impl` for `compile(ast_object)`: tolerate the absent fields
-/// CPython's tree conversion defaults.
-pub(super) fn unparse_lenient(interp: &mut Interpreter, ast_obj: &Value) -> Result<Value> {
+/// CPython's tree conversion defaults.  Also returns the source `lineno` of
+/// each output line so the compiled code keeps the tree's line numbers.
+pub(super) fn unparse_lenient(
+    interp: &mut Interpreter,
+    ast_obj: &Value,
+) -> Result<(String, Vec<u32>)> {
     let previous = LENIENT_MISSING_FIELDS.with(|flag| flag.replace(true));
-    let result = unparse_impl(interp, ast_obj);
+    let mut unparser = Unparser::new(false);
+    unparser.track_lines = true;
+    let result = unparser.visit(interp, ast_obj);
     LENIENT_MISSING_FIELDS.with(|flag| flag.set(previous));
-    result
+    Ok((result?, unparser.lines))
 }
 
 /// `_Unparser.visit(self, node)`.

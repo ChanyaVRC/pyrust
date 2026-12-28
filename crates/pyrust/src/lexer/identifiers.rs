@@ -84,6 +84,30 @@ pub(crate) fn take_synthetic_names_arm() -> bool {
     SYNTHETIC_NAMES_ARMED.with(|flag| flag.replace(false))
 }
 
+pyrust_core::gil_local! {
+    /// Armed by `compile(ast_object)`: the source `lineno` of every line of the
+    /// unparsed text, applied to the next parse's token lines by `remap_lines`.
+    static LINE_REMAP: std::cell::RefCell<Option<Vec<u32>>> = const { std::cell::RefCell::new(None) };
+}
+
+pub(crate) fn arm_line_remap(map: Option<Vec<u32>>) {
+    LINE_REMAP.with(|slot| *slot.borrow_mut() = map);
+}
+
+/// Read and clear the arm, like `take_synthetic_names_arm`.
+pub(crate) fn take_line_remap_arm() -> Option<Vec<u32>> {
+    LINE_REMAP.with(|slot| slot.borrow_mut().take())
+}
+
+/// Replace physical line numbers (1-based) by the `map` entry for that line.
+pub(crate) fn remap_lines<'a>(lines: impl IntoIterator<Item = &'a mut u32>, map: &[u32]) {
+    for line in lines {
+        if let Some(&source_line) = line.checked_sub(1).and_then(|i| map.get(i as usize)) {
+            *line = source_line;
+        }
+    }
+}
+
 /// Spell a (dotted) name taken from an AST object so the unparsed source still
 /// lexes: CPython's compiler takes any `str` (`pytest` binds `@py_builtins`),
 /// so each segment that is not a plain identifier becomes the prefix plus its

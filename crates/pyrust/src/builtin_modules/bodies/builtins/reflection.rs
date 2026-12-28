@@ -820,6 +820,7 @@ pyrust_module! {
             );
         }
 
+        let mut line_remap = None;
         // Convert `ast.AST` or `str`/`bytes`/`bytearray` into source text (plus
         // optional AST-derived line overrides).
         let (source_text, ast_linenos): (String, Vec<u32>) = if source_is_ast {
@@ -841,8 +842,9 @@ pyrust_module! {
             _interp.emit_audit_event_with("compile", |_| Ok([source_val.clone(), Value::none()]))?;
             _interp.load_module("ast")?;
             let explicit_linenos = extract_ast_linenos(_interp, source_val, mode_str);
-            let text =
+            let (text, line_map) =
                 crate::builtin_modules::ast::unparse_for_compile(_interp, source_val, mode_str)?;
+            line_remap = Some(line_map);
             (text, explicit_linenos)
         } else {
             let text =
@@ -933,6 +935,7 @@ pyrust_module! {
         // The unparsed tree spells non-identifier names (`@py_builtins`); the
         // parse below restores them.
         crate::lexer::arm_synthetic_names(source_is_ast);
+        crate::lexer::arm_line_remap(line_remap);
         match mode_str {
             "exec" => {
                 let (mut program, mut linenos) = _interp
