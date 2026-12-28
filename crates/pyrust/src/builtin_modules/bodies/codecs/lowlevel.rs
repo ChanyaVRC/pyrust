@@ -11,8 +11,8 @@ use pyrust_core::{cesu8_codepoints, cesu8_encode_codepoint};
 use super::errors::{invoke_decode_error, invoke_encode_error, invoke_encode_error_aligned};
 use super::support::{
     call_method, call_pos, call_with_kw, codepoints_to_string, extract_bytes_like, extract_int,
-    extract_str, is_big_endian_host, make_unicode_decode_error, make_unicode_encode_error,
-    require_str, type_error, value_error,
+    extract_str, extract_str_or_bytes_like, is_big_endian_host, make_unicode_decode_error,
+    make_unicode_encode_error, require_str, type_error, value_error,
 };
 
 pub(super) const BOM_UTF8_BYTES: &[u8] = b"\xef\xbb\xbf";
@@ -1119,7 +1119,7 @@ pub(super) fn unicode_escape_decode_impl(
     input: &Value,
     errors: &str,
 ) -> Result<Value> {
-    let raw = extract_bytes_like(interp, input)?;
+    let raw = extract_str_or_bytes_like(interp, input)?;
     let n = raw.len();
     let text = unicode_escape_decode_raw(interp, &raw, errors)?;
     Ok(Value::tuple(vec![
@@ -1140,7 +1140,7 @@ pub(super) fn raw_unicode_escape_decode_impl(
     input: &Value,
     errors: &str,
 ) -> Result<Value> {
-    let raw = extract_bytes_like(interp, input)?;
+    let raw = extract_str_or_bytes_like(interp, input)?;
     let n = raw.len();
     let text = raw_unicode_escape_decode_raw(interp, &raw, errors)?;
     Ok(Value::tuple(vec![
@@ -1392,7 +1392,7 @@ fn hex_digit(b: u8) -> Option<u8> {
 }
 
 pub(super) fn escape_decode_impl(interp: &mut Interpreter, input: &Value) -> Result<Value> {
-    let raw = extract_bytes_like(interp, input)?;
+    let raw = extract_str_or_bytes_like(interp, input)?;
     let n = raw.len();
     let mut out = Vec::with_capacity(n);
     let mut i = 0;

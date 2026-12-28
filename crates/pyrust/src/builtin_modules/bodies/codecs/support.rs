@@ -216,6 +216,14 @@ pub(super) fn extract_bytes_like(interp: &mut Interpreter, val: &Value) -> Resul
     }
 }
 
+/// Arg-clinic `str(accept={str, buffer})`: a `str` is taken as its UTF-8 bytes.
+pub(super) fn extract_str_or_bytes_like(interp: &mut Interpreter, val: &Value) -> Result<Vec<u8>> {
+    match val.as_str() {
+        Some(text) => Ok(text.as_bytes().to_vec()),
+        None => extract_bytes_like(interp, val),
+    }
+}
+
 /// Validate and normalize the `errors` argument (`None` -> `"strict"`).
 pub(super) fn check_errors_arg(val: Option<Value>) -> Result<String> {
     match val {
