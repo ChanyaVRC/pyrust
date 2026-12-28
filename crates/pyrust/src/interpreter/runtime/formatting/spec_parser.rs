@@ -22,11 +22,15 @@ impl FillChar {
         }
     }
 
-    /// `n` copies of the fill as a new string.
-    pub(crate) fn repeat(self, n: usize) -> String {
+    /// `n` copies of the fill as a new string; a width the allocator cannot
+    /// serve raises `MemoryError` like CPython (#4331).
+    pub(crate) fn try_repeat(self, n: usize) -> Result<String> {
         let mut out = String::new();
+        let bytes = char::from_u32(self.0).map_or(3, char::len_utf8);
+        out.try_reserve(n.saturating_mul(bytes))
+            .map_err(|_| pyrust_core::py_err!("MemoryError", String::new()))?;
         self.push_n(&mut out, n);
-        out
+        Ok(out)
     }
 }
 

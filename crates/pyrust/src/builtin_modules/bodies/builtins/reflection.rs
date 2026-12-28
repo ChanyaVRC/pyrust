@@ -934,6 +934,9 @@ pyrust_module! {
         // add theirs below.
         let base_co_flags = flags_int & FUTURE_FLAGS_MASK;
 
+        // The unparsed tree spells non-identifier names (`@py_builtins`); the
+        // parse below restores them.
+        crate::lexer::arm_synthetic_names(source_is_ast);
         match mode_str {
             "exec" => {
                 let (mut program, mut linenos) = _interp

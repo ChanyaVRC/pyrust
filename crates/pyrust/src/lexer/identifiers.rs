@@ -64,3 +64,71 @@ fn lex_ident_or_keyword(chars: &[char], start: usize) -> (Token, usize) {
 
     (tok, pos)
 }
+
+const SYNTHETIC_NAME_PREFIX: &str = "__pyrust_synth_";
+
+pyrust_core::gil_local! {
+    /// Armed by `compile(ast_object)` just before it parses the tree's unparsed
+    /// text; the next parse consumes it (see `decode_synthetic_names`).
+    static SYNTHETIC_NAMES_ARMED: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
+/// Make the next source parse restore names spelled by `encode_synthetic_name`.
+pub(crate) fn arm_synthetic_names(armed: bool) {
+    SYNTHETIC_NAMES_ARMED.with(|flag| flag.set(armed));
+}
+
+/// Read and clear the arm, before anything (a lexer error, a warning hook that
+/// compiles source) can leave it set for an unrelated parse.
+pub(crate) fn take_synthetic_names_arm() -> bool {
+    SYNTHETIC_NAMES_ARMED.with(|flag| flag.replace(false))
+}
+
+/// Spell a (dotted) name taken from an AST object so the unparsed source still
+/// lexes: CPython's compiler takes any `str` (`pytest` binds `@py_builtins`),
+/// so each segment that is not a plain identifier becomes the prefix plus its
+/// UTF-8 hex.  Real source text never goes through this, so it still rejects them.
+pub(crate) fn encode_synthetic_name(name: &str) -> String {
+    let plain = |seg: &str| {
+        seg == "*"
+            || (seg.starts_with(|c: char| c == '_' || c.is_alphabetic())
+                && seg.chars().all(|c| c == '_' || c.is_alphanumeric())
+                && !seg.starts_with(SYNTHETIC_NAME_PREFIX))
+    };
+    let mut out = String::with_capacity(name.len());
+    for (i, seg) in name.split('.').enumerate() {
+        if i > 0 {
+            out.push('.');
+        }
+        if plain(seg) {
+            out.push_str(seg);
+        } else {
+            out.push_str(SYNTHETIC_NAME_PREFIX);
+            for byte in seg.bytes() {
+                out.push_str(&format!("{byte:02x}"));
+            }
+        }
+    }
+    out
+}
+
+/// Undo `encode_synthetic_name` on the identifier tokens of a parse that
+/// `arm_synthetic_names` armed.
+pub(crate) fn decode_synthetic_names(tokens: &mut [Token]) {
+    for tok in tokens {
+        let Token::Ident(sym) = tok else { continue };
+        let Some(hex) = sym.as_str().strip_prefix(SYNTHETIC_NAME_PREFIX) else {
+            continue;
+        };
+        let bytes: Option<Vec<u8>> = (0..hex.len())
+            .step_by(2)
+            .map(|i| {
+                hex.get(i..i + 2)
+                    .and_then(|h| u8::from_str_radix(h, 16).ok())
+            })
+            .collect();
+        if let Some(name) = bytes.and_then(|b| String::from_utf8(b).ok()) {
+            *sym = pyrust_core::Symbol::intern(&name);
+        }
+    }
+}

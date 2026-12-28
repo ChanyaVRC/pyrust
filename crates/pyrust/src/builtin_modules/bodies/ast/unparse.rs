@@ -119,12 +119,28 @@ fn attr_truthy(interp: &mut Interpreter, node: &Value, attr: &str) -> Result<boo
     interp.truthy_value(&val)
 }
 
+/// While compiling an AST object, spell identifier-valued fields so non-identifier
+/// names (`@py_builtins`) survive the unparse → reparse round trip.
+fn name_text(attr: &str, text: String) -> String {
+    let is_name = matches!(
+        attr,
+        "name" | "id" | "attr" | "arg" | "asname" | "module" | "rest"
+    );
+    if is_name && LENIENT_MISSING_FIELDS.with(std::cell::Cell::get) {
+        crate::lexer::encode_synthetic_name(&text)
+    } else {
+        text
+    }
+}
+
 fn str_attr(interp: &mut Interpreter, node: &Value, attr: &str) -> Result<String> {
     let v = uattr(interp, node, attr)?;
-    if is_str_or_str_subclass(&v) {
-        return Ok(extract_str_value(&v));
-    }
-    interp.render_value_as_str(&v)
+    let text = if is_str_or_str_subclass(&v) {
+        extract_str_value(&v)
+    } else {
+        interp.render_value_as_str(&v)?
+    };
+    Ok(name_text(attr, text))
 }
 
 fn opt_str_attr(interp: &mut Interpreter, node: &Value, attr: &str) -> Result<Option<String>> {
@@ -134,10 +150,12 @@ fn opt_str_attr(interp: &mut Interpreter, node: &Value, attr: &str) -> Result<Op
     if v.is_none() {
         return Ok(None);
     }
-    if is_str_or_str_subclass(&v) {
-        return Ok(Some(extract_str_value(&v)));
-    }
-    Ok(Some(interp.render_value_as_str(&v)?))
+    let text = if is_str_or_str_subclass(&v) {
+        extract_str_value(&v)
+    } else {
+        interp.render_value_as_str(&v)?
+    };
+    Ok(Some(name_text(attr, text)))
 }
 
 fn is_truthy_node(interp: &mut Interpreter, val: &Value) -> Result<bool> {
@@ -957,7 +975,7 @@ impl Unparser {
                     if i > 0 {
                         self.write(", ");
                     }
-                    self.write(extract_str_value(n));
+                    self.write(name_text("name", extract_str_value(n)));
                 }
                 Ok(())
             }
@@ -968,7 +986,7 @@ impl Unparser {
                     if i > 0 {
                         self.write(", ");
                     }
-                    self.write(extract_str_value(n));
+                    self.write(name_text("name", extract_str_value(n)));
                 }
                 Ok(())
             }

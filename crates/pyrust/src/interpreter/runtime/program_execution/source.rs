@@ -62,9 +62,14 @@ impl Interpreter {
         &mut self,
         origin: SyntaxErrorSource<'_>,
     ) -> Result<(Vec<crate::ast::Stmt>, Vec<u32>)> {
-        let (tokens, line_nos, cols, cols_end, warnings) = crate::lexer::Lexer::new(origin.source)
-            .map_err(|e| resolve_syntax_error(e, origin))?
-            .into_tokens_with_pos_and_warnings();
+        let synthetic_names = crate::lexer::take_synthetic_names_arm();
+        let (mut tokens, line_nos, cols, cols_end, warnings) =
+            crate::lexer::Lexer::new(origin.source)
+                .map_err(|e| resolve_syntax_error(e, origin))?
+                .into_tokens_with_pos_and_warnings();
+        if synthetic_names {
+            crate::lexer::decode_synthetic_names(&mut tokens);
+        }
         for (lineno, msg) in warnings {
             crate::interpreter::emit_syntax_warning_via_module(
                 self,
@@ -101,9 +106,13 @@ impl Interpreter {
             filename,
             mode: SourceMode::Single,
         };
-        let (tokens, line_nos, cols, cols_end, warnings) = crate::lexer::Lexer::new(source)
+        let synthetic_names = crate::lexer::take_synthetic_names_arm();
+        let (mut tokens, line_nos, cols, cols_end, warnings) = crate::lexer::Lexer::new(source)
             .map_err(|e| resolve_syntax_error(e, origin))?
             .into_tokens_with_pos_and_warnings();
+        if synthetic_names {
+            crate::lexer::decode_synthetic_names(&mut tokens);
+        }
         for (lineno, msg) in warnings {
             crate::interpreter::emit_syntax_warning_via_module(
                 self,

@@ -65,7 +65,7 @@ fn assemble_numeric(
     fs: &FormatSpec,
     default_align: char,
     group_size: usize,
-) -> String {
+) -> Result<String> {
     let raw_len = pyrust_core::str_codepoint_count(sign_prefix)
         + pyrust_core::str_codepoint_count(alt_prefix)
         + pyrust_core::str_codepoint_count(&body);
@@ -89,12 +89,12 @@ fn assemble_numeric(
     };
 
     if fs.width == 0 || raw_len >= fs.width {
-        return format!("{sign_prefix}{alt_prefix}{body}");
+        return Ok(format!("{sign_prefix}{alt_prefix}{body}"));
     }
     let pad = fs.width - raw_len;
-    let fill_str = effective_fill.repeat(pad);
+    let fill_str = effective_fill.try_repeat(pad)?;
 
-    match effective_align {
+    Ok(match effective_align {
         '=' => {
             // sign + prefix + fill + body
             let body_grouped =
@@ -117,12 +117,12 @@ fn assemble_numeric(
         '^' => {
             let left = pad / 2;
             let right = pad - left;
-            let left_fill = effective_fill.repeat(left);
-            let right_fill = effective_fill.repeat(right);
+            let left_fill = effective_fill.try_repeat(left)?;
+            let right_fill = effective_fill.try_repeat(right)?;
             format!("{left_fill}{sign_prefix}{alt_prefix}{body}{right_fill}")
         }
         _ => format!("{sign_prefix}{alt_prefix}{body}"),
-    }
+    })
 }
 
 /// When zero-padding combines with thousands grouping (e.g. `{-12345:08,}` ->
@@ -222,27 +222,27 @@ fn ensure_alt_float(s: String, alt: bool, precision: Option<usize>) -> String {
 }
 
 /// Pad a string-typed value per the format spec.
-fn pad_value(raw: &str, fs: &FormatSpec, default_align: char, fill: FillChar) -> String {
+fn pad_value(raw: &str, fs: &FormatSpec, default_align: char, fill: FillChar) -> Result<String> {
     // Count codepoints by lead byte: `raw` may hold lone surrogates (#3315).
     let raw_len = pyrust_core::str_codepoint_count(raw);
     if fs.width == 0 || raw_len >= fs.width {
-        return raw.to_string();
+        return Ok(raw.to_string());
     }
     let pad = fs.width - raw_len;
     let align = fs.align.unwrap_or(default_align);
-    let fill_str = fill.repeat(pad);
-    match align {
+    let fill_str = fill.try_repeat(pad)?;
+    Ok(match align {
         '>' => format!("{fill_str}{raw}"),
         '<' => format!("{raw}{fill_str}"),
         '^' => {
             let left = pad / 2;
             let right = pad - left;
-            let left_fill = fill.repeat(left);
-            let right_fill = fill.repeat(right);
+            let left_fill = fill.try_repeat(left)?;
+            let right_fill = fill.try_repeat(right)?;
             format!("{left_fill}{raw}{right_fill}")
         }
         _ => format!("{raw}{fill_str}"),
-    }
+    })
 }
 
 /// Normalise Rust's e-notation digits to Python's: always at least two

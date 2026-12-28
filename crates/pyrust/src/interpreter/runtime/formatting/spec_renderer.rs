@@ -118,5 +118,5 @@ fn format_as_string(value: &Value, fs: &FormatSpec, type_name: &str) -> Result<S
     } else {
         fs.fill
     };
-    Ok(pad_value(&raw, fs, '<', effective_fill))
+    pad_value(&raw, fs, '<', effective_fill)
 }
