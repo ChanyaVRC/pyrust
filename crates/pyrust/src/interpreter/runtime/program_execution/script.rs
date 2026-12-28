@@ -577,7 +577,14 @@ impl Interpreter {
                 let mut message = None;
                 let code = match inst.borrow().attrs.get_slot("args") {
                     Some(args_val) => match args_val.kind() {
-                        ValueKind::Tuple(args) if !args.is_empty() => match args[0].kind() {
+                        ValueKind::Tuple(args) if !args.is_empty() => {
+                            match
+                            // `PyLong_Check` accepts int subclasses (`IntEnum`, ...).
+                            crate::interpreter::coerce_subclass_backing(&args[0], &[])
+                                .as_ref()
+                                .unwrap_or(&args[0])
+                                .kind()
+                        {
                             ValueKind::Int(n) => n as i32,
                             ValueKind::Bool(b) => b as i32,
                             ValueKind::None => 0,
@@ -587,7 +594,8 @@ impl Interpreter {
                                 }
                                 1
                             }
-                        },
+                        }
+                        }
                         _ => 0,
                     },
                     None => 0,
