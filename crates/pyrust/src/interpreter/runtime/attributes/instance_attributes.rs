@@ -283,6 +283,10 @@ impl Interpreter {
             };
             return match tag {
                 AttrKind::UserFunction(f) => Ok(match f.kind {
+                    // A `def __new__` is an implicit staticmethod.
+                    UserFunctionKind::Regular if name == "__new__" => {
+                        Value::user_function(Rc::clone(&f))
+                    }
                     UserFunctionKind::Regular => Value::bound_method(Rc::clone(&f), instance),
                     UserFunctionKind::ClassMethod => {
                         Value::class_bound_method(Rc::clone(&f), Rc::clone(&class))
@@ -303,8 +307,11 @@ impl Interpreter {
                 // canonical owner tag emitted at the registration boundary
                 // (#1477/#1495/#1500).
                 AttrKind::BuiltinFunction(metadata) => {
-                    if metadata.kind
-                        != crate::builtin_registry::BuiltinCallableKind::MethodDescriptor
+                    // `__new__` is an implicit staticmethod (`tp_new` wrapper):
+                    // `p.__new__(P)` receives only `P`.
+                    if name == "__new__"
+                        || metadata.kind
+                            != crate::builtin_registry::BuiltinCallableKind::MethodDescriptor
                     {
                         Ok(value)
                     } else {
