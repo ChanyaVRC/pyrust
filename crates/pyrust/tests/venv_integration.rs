@@ -274,21 +274,20 @@ fn venv_copies_and_symlinks_both_detect_pyvenv_cfg_on_unix() {
 }
 
 #[test]
-fn venv_default_with_pip_and_ensurepip_cli_are_offline_safe() {
+fn venv_default_with_pip_and_ensurepip_cli_fail_honestly_without_wheel() {
     let tmp = TempDir::new("ensurepip_cli");
     let venv_dir = tmp.path().join("with_pip_env");
     let venv_str = venv_dir.to_str().expect("utf-8 path");
 
     // Default `pyrust -m venv <dir>` invokes `-m ensurepip --upgrade --default-pip`
-    // inside the created venv; must succeed cleanly offline.
+    // inside the created venv; with no bundled pip wheel it must fail loudly
+    // instead of exiting 0 with a pip-less environment (#4334 U8).
     let create_out = run_bin(&pyrust_bin(), &["-m", "venv", venv_str]);
-    assert!(
-        create_out.status.success(),
-        "default pyrust -m venv failed:\nstdout: {}\nstderr: {}",
-        stdout_str(&create_out),
-        stderr_str(&create_out)
-    );
-    assert!(venv_dir.join("pyvenv.cfg").is_file());
+    assert!(!create_out.status.success());
+    assert!(stderr_str(&create_out).contains("ensurepip"));
+    let bare = run_bin(&pyrust_bin(), &["-m", "ensurepip", "--default-pip"]);
+    assert!(!bare.status.success());
+    assert!(stderr_str(&bare).contains("no bundled pip wheel"));
 
     // `pyrust -m ensurepip --version` and `pyrust -m ensurepip._uninstall --version`
     let ep_ver = run_bin(&pyrust_bin(), &["-m", "ensurepip", "--version"]);
@@ -310,4 +309,44 @@ fn venv_default_with_pip_and_ensurepip_cli_are_offline_safe() {
     );
     assert!(!conflict.status.success());
     assert!(stderr_str(&conflict).contains("ValueError"));
+}
+
+#[test]
+fn ensurepip_bootstrap_runs_offline_pip_from_wheel_dir() {
+    let tmp = TempDir::new("ensurepip_wheel");
+    let wheel_dir = tmp.path().join("wheels");
+    std::fs::create_dir_all(&wheel_dir).expect("create wheel dir");
+    let code = format!(
+        r#"import zipfile, ensurepip
+d = {dir:?}
+with zipfile.ZipFile(d + "/pip-24.0-py3-none-any.whl", "w") as z:
+    z.writestr("pip/__init__.py", "__version__ = '24.0'\n")
+    z.writestr("pip/__main__.py", "import sys\nprint('fake pip', sys.argv[1:])\n")
+ensurepip._WHEEL_PKG_DIR = d
+ensurepip.bootstrap(default_pip=True)
+"#,
+        dir = wheel_dir.to_str().expect("utf-8 path")
+    );
+    let out = run_bin(&pyrust_bin(), &["-c", &code]);
+    assert!(out.status.success(), "{}", stderr_str(&out));
+    assert!(stdout_str(&out).contains("fake pip ['install', '--no-cache-dir', '--no-index'"));
+}
+
+#[cfg(windows)]
+#[test]
+fn venv_without_pip_installs_python_and_pythonw_exe() {
+    let tmp = TempDir::new("pythonw");
+    let venv_dir = tmp.path().join("env");
+    let out = run_bin(
+        &pyrust_bin(),
+        &[
+            "-m",
+            "venv",
+            "--without-pip",
+            venv_dir.to_str().expect("utf-8 path"),
+        ],
+    );
+    assert!(out.status.success(), "{}", stderr_str(&out));
+    assert!(venv_dir.join("Scripts").join("python.exe").is_file());
+    assert!(venv_dir.join("Scripts").join("pythonw.exe").is_file());
 }
