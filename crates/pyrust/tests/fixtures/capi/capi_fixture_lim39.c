@@ -172,6 +172,25 @@ static PyObject *total(PyObject *self, PyObject *iterable) {
     return PyLong_FromLong(sum);
 }
 
+/* The module and dict pointers `PyInit` saved in statics, used long after init
+ * returned: (dict update, self == module, GetDict identity, ANSWER-like read). */
+static PyObject *g_mod, *g_mod_dict;
+
+static PyObject *late(PyObject *self, PyObject *unused) {
+    PyObject *key = PyUnicode_FromString("LATE"), *value = PyLong_FromLong(31415926);
+    if (key == NULL || value == NULL) return NULL;
+    int rc = PyDict_SetItem(g_mod_dict, key, value);
+    PyObject *back = Py_XNewRef(PyDict_GetItemWithError(g_mod_dict, key)); /* borrowed */
+    Py_DECREF(key);
+    Py_DECREF(value);
+    PyObject *r = PyTuple_New(4);
+    PyTuple_SetItem(r, 0, PyLong_FromLong(rc));
+    PyTuple_SetItem(r, 1, back != NULL ? back : Py_NewRef(Py_None));
+    PyTuple_SetItem(r, 2, PyBool_FromLong(self == g_mod));
+    PyTuple_SetItem(r, 3, PyBool_FromLong(PyModule_GetDict(g_mod) == g_mod_dict));
+    return r;
+}
+
 static PyMethodDef methods[] = {
     {"containers", containers, METH_NOARGS, NULL},
     {"protocols", protocols, METH_O, NULL},
@@ -179,6 +198,7 @@ static PyMethodDef methods[] = {
     {"recurse", recurse, METH_VARARGS, NULL},
     {"total", total, METH_O, NULL},
     {"leak_one", leak_one, METH_NOARGS, NULL},
+    {"late", late, METH_NOARGS, NULL},
     {"type_is_long", type_is_long, METH_O, NULL},
     {"type_is_str", type_is_str, METH_O, NULL},
     {"refcount_delta", refcount_delta, METH_O, NULL},
@@ -193,5 +213,7 @@ static struct PyModuleDef moduledef = {
     PyModuleDef_HEAD_INIT, "capi_fixture_lim39", "lim39 doc", -1, methods, NULL, NULL, NULL, NULL};
 
 PyMODINIT_FUNC PyInit_capi_fixture_lim39(void) {
-    return PyModule_Create(&moduledef);
+    g_mod = PyModule_Create(&moduledef);
+    if (g_mod != NULL) g_mod_dict = PyModule_GetDict(g_mod); /* borrowed */
+    return g_mod;
 }
