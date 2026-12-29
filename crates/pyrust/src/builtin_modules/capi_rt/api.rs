@@ -7,11 +7,12 @@
 //! anchoring the owned reference on the proxy it was read from.
 #![cfg(feature = "capi")]
 
-use std::ffi::{CStr, c_char, c_int, c_long, c_longlong, c_ulonglong, c_void};
+use std::ffi::{CStr, c_char, c_int, c_long, c_longlong, c_ulonglong};
 use std::ptr::{null, null_mut};
 
 use pyrust_core::PyErrorKind;
 
+use super::abi::HostVTable;
 use super::bridge::{
     Head, decref, from_c, is_proxy_of_type, new_building_tuple, to_c, tuple_type, with_prefix,
 };
@@ -33,88 +34,6 @@ use crate::interpreter::value_type_name_str;
 use crate::value::{Value, ValueKind};
 
 type Obj = *mut Head;
-type Def = *mut c_void;
-
-/// Mirrors `pyrust_capi::HostVTable`; slot order is the shim's `capi_table!`
-/// order, its length is checked against `ShimData::vtable_len` at bootstrap.
-#[repr(C)]
-pub(super) struct HostVTable {
-    py_get_version: extern "C" fn() -> *const c_char,
-    py_module_create2: extern "C" fn(Def, c_int) -> Obj,
-    py_module_from_def_and_spec2: extern "C" fn(Def, Obj, c_int) -> Obj,
-    py_module_exec_def: extern "C" fn(Obj, Def) -> c_int,
-    py_module_get_dict: extern "C" fn(Obj) -> Obj,
-    py_module_add_object_ref: extern "C" fn(Obj, *const c_char, Obj) -> c_int,
-    py_module_get_name_object: extern "C" fn(Obj) -> Obj,
-    py_err_set_string: extern "C" fn(Obj, *const c_char),
-    py_err_set_object: extern "C" fn(Obj, Obj),
-    py_err_occurred: extern "C" fn() -> Obj,
-    py_err_clear: extern "C" fn(),
-    py_err_exception_matches: extern "C" fn(Obj) -> c_int,
-    py_err_given_exception_matches: extern "C" fn(Obj, Obj) -> c_int,
-    py_err_fetch: extern "C" fn(*mut Obj, *mut Obj, *mut Obj),
-    py_err_restore: extern "C" fn(Obj, Obj, Obj),
-    py_err_normalize_exception: extern "C" fn(*mut Obj, *mut Obj, *mut Obj),
-    py_long_from_long: extern "C" fn(c_long) -> Obj,
-    py_long_from_long_long: extern "C" fn(c_longlong) -> Obj,
-    py_long_from_ssize_t: extern "C" fn(isize) -> Obj,
-    py_long_from_unsigned_long_long: extern "C" fn(c_ulonglong) -> Obj,
-    py_long_as_long: extern "C" fn(Obj) -> c_long,
-    py_long_as_long_long: extern "C" fn(Obj) -> c_longlong,
-    py_float_from_double: extern "C" fn(f64) -> Obj,
-    py_float_as_double: extern "C" fn(Obj) -> f64,
-    py_unicode_from_string: extern "C" fn(*const c_char) -> Obj,
-    py_unicode_from_string_and_size: extern "C" fn(*const c_char, isize) -> Obj,
-    py_unicode_as_utf8_and_size: extern "C" fn(Obj, *mut isize) -> *const c_char,
-    py_unicode_as_utf8_string: extern "C" fn(Obj) -> Obj,
-    py_bytes_from_string_and_size: extern "C" fn(*const c_char, isize) -> Obj,
-    py_bytes_as_string: extern "C" fn(Obj) -> *mut c_char,
-    py_bytes_size: extern "C" fn(Obj) -> isize,
-    py_tuple_new: extern "C" fn(isize) -> Obj,
-    py_tuple_size: extern "C" fn(Obj) -> isize,
-    py_tuple_get_item: extern "C" fn(Obj, isize) -> Obj,
-    py_tuple_set_item: extern "C" fn(Obj, isize, Obj) -> c_int,
-    py_list_new: extern "C" fn(isize) -> Obj,
-    py_list_size: extern "C" fn(Obj) -> isize,
-    py_list_get_item: extern "C" fn(Obj, isize) -> Obj,
-    py_list_set_item: extern "C" fn(Obj, isize, Obj) -> c_int,
-    py_list_append: extern "C" fn(Obj, Obj) -> c_int,
-    py_dict_new: extern "C" fn() -> Obj,
-    py_dict_size: extern "C" fn(Obj) -> isize,
-    py_dict_get_item_with_error: extern "C" fn(Obj, Obj) -> Obj,
-    py_dict_set_item: extern "C" fn(Obj, Obj, Obj) -> c_int,
-    py_dict_next: extern "C" fn(Obj, *mut isize, *mut Obj, *mut Obj) -> c_int,
-    py_object_get_attr: extern "C" fn(Obj, Obj) -> Obj,
-    py_object_set_attr: extern "C" fn(Obj, Obj, Obj) -> c_int,
-    py_object_set_attr_string: extern "C" fn(Obj, *const c_char, Obj) -> c_int,
-    py_object_call: extern "C" fn(Obj, Obj, Obj) -> Obj,
-    py_object_call_object: extern "C" fn(Obj, Obj) -> Obj,
-    py_object_call_no_args: extern "C" fn(Obj) -> Obj,
-    py_object_str: extern "C" fn(Obj) -> Obj,
-    py_object_repr: extern "C" fn(Obj) -> Obj,
-    py_object_is_true: extern "C" fn(Obj) -> c_int,
-    py_object_size: extern "C" fn(Obj) -> isize,
-    py_object_rich_compare: extern "C" fn(Obj, Obj, c_int) -> Obj,
-    py_object_hash: extern "C" fn(Obj) -> isize,
-    py_object_get_item: extern "C" fn(Obj, Obj) -> Obj,
-    py_object_set_item: extern "C" fn(Obj, Obj, Obj) -> c_int,
-    py_object_del_item: extern "C" fn(Obj, Obj) -> c_int,
-    py_object_is_instance: extern "C" fn(Obj, Obj) -> c_int,
-    py_object_is_subclass: extern "C" fn(Obj, Obj) -> c_int,
-    py_object_get_iter: extern "C" fn(Obj) -> Obj,
-    py_iter_next: extern "C" fn(Obj) -> Obj,
-    py_err_new_exception_with_doc: extern "C" fn(*const c_char, *const c_char, Obj, Obj) -> Obj,
-    py_err_write_unraisable: extern "C" fn(Obj),
-    py_err_warn_ex: extern "C" fn(Obj, *const c_char, isize) -> c_int,
-    py_err_print_ex: extern "C" fn(c_int),
-    py_exception_get_cause: extern "C" fn(Obj) -> Obj,
-    py_exception_set_cause: extern "C" fn(Obj, Obj),
-    py_exception_get_traceback: extern "C" fn(Obj) -> Obj,
-    py_exception_set_traceback: extern "C" fn(Obj, Obj) -> c_int,
-    proxy_dealloc: extern "C" fn(Obj),
-}
-
-pub(super) const VTABLE_LEN: usize = size_of::<HostVTable>() / size_of::<usize>();
 
 pub(super) static HOST_VTABLE: HostVTable = HostVTable {
     py_get_version: get_version,

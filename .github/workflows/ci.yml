@@ -107,9 +107,11 @@ jobs:
         shell: bash
         run: |
           set -euo pipefail
-          # Every exported Py* name must be listed in python3's build.rs: unimplemented
-          # symbols must stay unexported so extensions fail to load cleanly.
-          want=$(grep -o '"[A-Za-z_0-9]*"' crates/pyrust-capi-python3/build.rs | tr -d '"' | grep -E '^_?Py' | sort)
+          # Every exported Py* name must be in the shim's abi.rs (python3's build.rs
+          # writes that list to exports.txt): unimplemented symbols must stay
+          # unexported so extensions fail to load cleanly.
+          exports=$(find target/debug/build -path '*pyrust-capi-python3*/out/exports.txt' | xargs ls -t | head -n 1)
+          want=$(sort "$exports")
           case "$RUNNER_OS" in
             Linux)
               names=$(nm -D --defined-only target/debug/libpyrust_capi.so | awk '{print $3}') ;;
