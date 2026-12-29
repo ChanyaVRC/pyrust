@@ -296,6 +296,32 @@ except ValueError as caught_err:
 show("reraise class", m.reraise, KeyError("k"))
 
 
+class SubInt(int):
+    pass
+
+
+class MyErr(Exception):
+    pass
+
+
+class SubStr(str):
+    pass
+
+
+import enum
+
+
+class Color(enum.IntEnum):
+    RED = 1
+
+
+for cls in (int, bool, float, str, bytes, tuple, list, dict, type, object, ValueError, KeyError,
+            BaseException, Exception, UnicodeDecodeError, SubInt, MyErr, SubStr, Color, Obj):
+    print("type_bits", cls.__name__, m.type_bits(cls), m.exc_class_check(cls))
+for v in (5, "s", ValueError("x"), None, Obj()):
+    print("exc_class_check", repr(v)[:12], m.exc_class_check(v))
+
+
 def fresh_tb(arg):
     try:
         raise KeyError(arg)
@@ -343,6 +369,7 @@ for i in range(1000):
     m.exc_traceback(ValueError(base), fresh_tb(base))
     m.exc_vars()
     m.static_types(1.5, builtins)
+    m.type_bits(MyErr)
     m.new_exc("pkg.Loop" + str(i), "doc", None, {"n": base})
     for bad in (lambda: m.recurse(cb_raise, 16), lambda: m.obj_getitem({base: 1}, "gone"),
                 lambda: m.obj_call_noargs(base), lambda: m.obj_hash([base])):

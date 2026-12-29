@@ -350,12 +350,35 @@ pub extern "C" fn Py_IsInitialized() -> c_int {
     host().is_some() as c_int
 }
 
+/// The static types read their own `tp_flags`; every other type (a class
+/// proxy, which is not a full `PyTypeObject`) asks the host.
+///
 /// # Safety
 /// `ty` must point to a valid type object.
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn PyType_GetFlags(ty: *mut PyTypeObject) -> c_ulong {
-    // SAFETY: caller contract.
-    unsafe { (*ty).tp_flags }
+    let statics = [
+        PyBaseObject_Type.get(),
+        PyType_Type.get(),
+        PyLong_Type.get(),
+        PyBool_Type.get(),
+        PyFloat_Type.get(),
+        PyUnicode_Type.get(),
+        PyBytes_Type.get(),
+        PyTuple_Type.get(),
+        PyModule_Type.get(),
+        PyList_Type.get(),
+        PyDict_Type.get(),
+        NoneType.get(),
+        NotImplementedType.get(),
+        PyModuleDef_Type.get(),
+    ];
+    if statics.contains(&ty) {
+        // SAFETY: a static type is a full `PyTypeObject`.
+        unsafe { (*ty).tp_flags }
+    } else {
+        pyrust_type_get_flags(ty.cast())
+    }
 }
 
 /// Returns a new reference to `True` or `False`.

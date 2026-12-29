@@ -7,7 +7,7 @@
 //! anchoring the owned reference on the proxy it was read from.
 #![cfg(feature = "capi")]
 
-use std::ffi::{CStr, c_char, c_int, c_long, c_longlong, c_ulonglong};
+use std::ffi::{CStr, c_char, c_int, c_long, c_longlong, c_ulong, c_ulonglong};
 use std::ptr::{null, null_mut};
 
 use pyrust_core::PyErrorKind;
@@ -29,8 +29,10 @@ use super::module::{
     py_module_add_object_ref, py_module_create2, py_module_exec_def, py_module_from_def_and_spec2,
     py_module_get_dict, py_module_get_name_object,
 };
-use crate::error::PyError;
-use crate::interpreter::value_type_name_str;
+use crate::builtin_modules::bz2::support::truthy;
+use crate::builtin_modules::email_parseaddr::support::call_builtin;
+use crate::error::{PyError, Result};
+use crate::interpreter::{Interpreter, value_type_name_str};
 use crate::value::{Value, ValueKind};
 
 type Obj = *mut Head;
@@ -109,6 +111,7 @@ pub(super) static HOST_VTABLE: HostVTable = HostVTable {
     py_exception_get_traceback,
     py_exception_set_traceback,
     proxy_dealloc,
+    type_get_flags,
 };
 
 /// `tp_dealloc` of every proxy type.
@@ -117,6 +120,47 @@ extern "C" fn proxy_dealloc(op: Obj) {
         // SAFETY: the shim calls this when the count of proxy `op` hits zero.
         unsafe { super::bridge::dealloc(op) }
     });
+}
+
+/// `PyType_GetFlags` of a class proxy (not a full `PyTypeObject`): the bits an
+/// extension can test through the limited API, not CPython's whole flag word.
+extern "C" fn type_get_flags(ty: Obj) -> c_ulong {
+    entry_interp(0, |interp| class_flags(interp, ty).unwrap_or(0))
+}
+
+fn class_flags(interp: &mut Interpreter, ty: Obj) -> Result<c_ulong> {
+    const HEAPTYPE: c_ulong = 1 << 9;
+    const BASETYPE: c_ulong = 1 << 10;
+    const READY: c_ulong = 1 << 12;
+    const HAVE_GC: c_ulong = 1 << 14;
+    /// `Py_TPFLAGS_*_SUBCLASS` bit and the builtin it tests for.
+    const SUBCLASS_BITS: [(c_ulong, &str); 8] = [
+        (1 << 31, "type"),
+        (1 << 30, "BaseException"),
+        (1 << 24, "int"),
+        (1 << 25, "list"),
+        (1 << 26, "tuple"),
+        (1 << 27, "bytes"),
+        (1 << 28, "str"),
+        (1 << 29, "dict"),
+    ];
+    let class = from_c(ty).ok_or_else(|| PyError::named("SystemError", "bad argument"))?;
+    let builtins = interp.load_module("builtins")?;
+    let name = interp.get_attr(&class, "__name__")?;
+    // Builtin classes are static types in CPython; the rest are heap types.
+    let is_builtin = name
+        .as_str()
+        .and_then(|n| interp.get_attr(&builtins, n).ok())
+        .is_some_and(|b| b.is_identical_to(&class));
+    let mut flags = READY | BASETYPE | if is_builtin { 0 } else { HEAPTYPE | HAVE_GC };
+    for (bit, base) in SUBCLASS_BITS {
+        let base = interp.get_attr(&builtins, base)?;
+        let answer = call_builtin(interp, "issubclass", &[class.clone(), base])?;
+        if truthy(interp, &answer)? {
+            flags |= bit;
+        }
+    }
+    Ok(flags)
 }
 
 extern "C" fn long_from_long(v: c_long) -> Obj {
