@@ -103,10 +103,12 @@ def forge_mi():  # a C type as a later base must not let Empty instances become 
 
 
 def forge_bases():
-    class E:
+    class E(Empty):
         __slots__ = ()
 
+    x = E()
     E.__bases__ = (Empty, m.Counter)
+    return m.Counter(0).__eq__(x)
 
 
 kind("__class__ forgery via MI", forge_mi)
