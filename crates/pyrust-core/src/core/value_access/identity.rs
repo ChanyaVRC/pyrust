@@ -376,6 +376,14 @@ impl Value {
         }
     }
 
+    /// The NaN-box bits: equal bits are the same value (and, for heap values,
+    /// the same allocation). Only the C-API bridge keys its identity map on it;
+    /// it is not Python's `id()`.
+    #[inline(always)]
+    pub fn raw_bits(&self) -> u64 {
+        self.0
+    }
+
     /// Exact Python object-identity comparison.
     ///
     /// This is allocation-free.  The interpreter's `is` / `is not` operators

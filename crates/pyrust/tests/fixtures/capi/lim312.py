@@ -26,6 +26,8 @@ show("echo(2)", m.echo, 1, 2)
 print("echo none", m.echo(None) is None, m.echo((1, "a", b"b")))
 lst, dct = [1], {2: 3}
 print("echo identity", m.echo(lst) is lst)
+show("identity same", m.identity, lst, lst)
+show("identity distinct", m.identity, [1], [1])
 show("add", m.add, 2, 3)
 show("add big", m.add, 2**31 - 1, 1)
 show("add 1", m.add, 1)

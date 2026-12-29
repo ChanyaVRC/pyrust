@@ -44,15 +44,15 @@ fn fixture(file: &str) -> PathBuf {
         .join(file)
 }
 
-/// Compiles `fixtures/capi/<module>.c` into `dir` as the extension `<module>`.
-fn build_extension(dir: &Path, module: &str) -> PathBuf {
+/// The plain extension suffix of this platform.
+const EXT_SUFFIX: &str = if cfg!(windows) { ".pyd" } else { ".so" };
+
+/// Compiles `fixtures/capi/<module>.c` into `dir` as `<module><suffix>`.
+fn build_extension(dir: &Path, module: &str, suffix: &str) -> PathBuf {
     let (include, prefix) = python_paths();
     let src = fixture(&format!("{module}.c"));
     let mut cmd = build_command(&include);
-    let ext = dir.join(format!(
-        "{module}.{}",
-        if cfg!(windows) { "pyd" } else { "so" }
-    ));
+    let ext = dir.join(format!("{module}{suffix}"));
     #[cfg(windows)]
     cmd.current_dir(dir)
         .arg(&src)
@@ -127,12 +127,18 @@ fn scratch(test: &str) -> PathBuf {
     dir
 }
 
-/// Builds `module`, runs `script` under PyRust and CPython with `arg(ext)`;
-/// their output must be identical and end with `leaks 0`.
+/// Builds `module` as `<module><suffix>`, runs `script` under PyRust and
+/// CPython with `arg(ext)`; their output must be identical and end with
+/// `leaks 0`.
 #[cfg(feature = "capi")]
-fn assert_matches_cpython(module: &str, script: &str, arg: impl Fn(&Path) -> PathBuf) {
-    let dir = scratch(module);
-    let ext = build_extension(&dir, module);
+fn assert_matches_cpython(
+    module: &str,
+    suffix: &str,
+    script: &str,
+    arg: impl Fn(&Path) -> PathBuf,
+) {
+    let dir = scratch(&format!("{module}{}", suffix.replace('.', "_")));
+    let ext = build_extension(&dir, module, suffix);
     let (script, arg) = (fixture(script), arg(&ext));
     let pyrust = run(env!("CARGO_BIN_EXE_pyrust"), &script, &arg, &dir);
     let cpython = run(&python(), &script, &arg, &dir);
@@ -148,7 +154,17 @@ fn assert_matches_cpython(module: &str, script: &str, arg: impl Fn(&Path) -> Pat
 #[test]
 fn multi_phase_lim312_module_matches_cpython() {
     // `lim312.py` imports `capi_fixture_lim312` from the directory given.
-    assert_matches_cpython("capi_fixture_lim312", "lim312.py", |ext| {
+    assert_matches_cpython("capi_fixture_lim312", EXT_SUFFIX, "lim312.py", |ext| {
+        ext.parent().unwrap().to_path_buf()
+    });
+}
+
+/// `FileFinder` must pick `<name>.abi3.so` up from `sys.path` (a suffix of
+/// `_imp.extension_suffixes()` on Unix and macOS, not on Windows).
+#[cfg(all(feature = "capi", unix))]
+#[test]
+fn abi3_so_suffix_is_discovered_on_sys_path() {
+    assert_matches_cpython("capi_fixture_lim312", ".abi3.so", "lim312.py", |ext| {
         ext.parent().unwrap().to_path_buf()
     });
 }
@@ -157,14 +173,19 @@ fn multi_phase_lim312_module_matches_cpython() {
 #[test]
 fn single_phase_lim39_module_matches_cpython() {
     // `lim39.py` loads `capi_fixture_lim39` from the extension path given.
-    assert_matches_cpython("capi_fixture_lim39", "lim39.py", Path::to_path_buf);
+    assert_matches_cpython(
+        "capi_fixture_lim39",
+        EXT_SUFFIX,
+        "lim39.py",
+        Path::to_path_buf,
+    );
 }
 
 #[cfg(not(feature = "capi"))]
 #[test]
 fn default_build_refuses_compiled_extension() {
     let dir = scratch("default");
-    build_extension(&dir, "capi_fixture_lim312");
+    build_extension(&dir, "capi_fixture_lim312", EXT_SUFFIX);
     let probe = dir.join("probe.py");
     std::fs::write(
         &probe,

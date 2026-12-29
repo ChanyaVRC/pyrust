@@ -2,16 +2,18 @@
 //! heap *proxy* laid out as `[ProxyPrefix][PyVarObject head]`; C only ever
 //! sees (and refcounts) the head, the prefix keeps the value alive.
 //!
-//! `None`/`True`/`False`/`NotImplemented` map to the shim's immortal singletons.
-//! A proxy is created per conversion (no identity map): C code that needs
-//! pointer identity for a Python object other than those singletons and the
-//! `PyExc_*` classes cannot rely on it yet.
+//! `None`/`True`/`False`/`NotImplemented` map to the shim's immortal singletons
+//! and the ints `-5..=256` to immortal cached proxies. Every other value has at
+//! most one live proxy (`PROXIES`, keyed by the value's NaN-box bits), so
+//! converting the same object twice yields the same `PyObject*`.
 #![cfg(feature = "capi")]
 
 use std::cell::{Cell, RefCell};
 use std::ffi::c_void;
 use std::mem::{ManuallyDrop, offset_of};
 use std::sync::OnceLock;
+
+use rustc_hash::{FxHashMap, FxHashSet};
 
 use crate::interpreter::Interpreter;
 use crate::value::{Value, ValueKind};
@@ -86,8 +88,8 @@ fn data() -> &'static ShimData {
 struct Prefix {
     value: ManuallyDrop<Value>,
     /// Owned references behind pointers returned as *borrowed* (released with
-    /// this proxy).
-    anchors: Vec<*mut Head>,
+    /// this proxy), one per distinct child.
+    anchors: FxHashSet<usize>,
     /// NUL-terminated copy of the `str` (UTF-8) / `bytes` payload for
     /// `PyUnicode_AsUTF8AndSize` / `PyBytes_AsString`.
     text: Option<Box<[u8]>>,
@@ -111,7 +113,16 @@ pyrust_core::gil_local! {
     /// `PyExc_*` classes and their immortal proxies (pointer-identity answers
     /// for `PyErr_Occurred`).
     static EXC_REGISTRY: RefCell<Vec<(Value, usize)>> = const { RefCell::new(Vec::new()) };
+    /// Identity map: `Value` bits -> the live proxy of that value. A proxy
+    /// holds its value, so the bits cannot be reused while it is registered.
+    static PROXIES: RefCell<FxHashMap<u64, usize>> = RefCell::new(FxHashMap::default());
+    /// Immortal proxies of the ints `SMALL_INT_MIN..=SMALL_INT_MAX`, built on first use.
+    static SMALL_INTS: RefCell<Vec<usize>> = const { RefCell::new(Vec::new()) };
 }
+
+/// CPython's small-int cache range.
+const SMALL_INT_MIN: i64 = -5;
+const SMALL_INT_MAX: i64 = 256;
 
 /// Number of live (non-immortal) proxies, for leak checks.
 pub(crate) fn live_proxies() -> usize {
@@ -125,7 +136,7 @@ fn new_proxy(value: Value, ty: *mut c_void, size: usize, immortal: bool) -> *mut
     let proxy = Box::into_raw(Box::new(Proxy {
         prefix: Prefix {
             value: ManuallyDrop::new(value),
-            anchors: Vec::new(),
+            anchors: FxHashSet::default(),
             text: None,
             building: None,
         },
@@ -244,9 +255,30 @@ impl PrefixView<'_> {
 
     /// Keeps the owned reference `child` alive for as long as this proxy lives.
     pub(super) fn anchor(&mut self, child: *mut Head) -> *mut Head {
-        self.prefix.anchors.push(child);
+        // The identity map hands out the same pointer for a repeated borrowed
+        // read, so a second anchor on `child` only needs to give its extra
+        // reference back (the first anchor keeps the count above zero).
+        if !self.prefix.anchors.insert(child as usize) {
+            // SAFETY: `child` is the extra owned reference the caller just made.
+            unsafe { decref(child) };
+        }
         child
     }
+}
+
+/// The immortal cached proxy of the int `n` (`SMALL_INT_MIN..=SMALL_INT_MAX`).
+fn small_int(n: i64) -> *mut Head {
+    SMALL_INTS.with(|table| {
+        let mut table = table.borrow_mut();
+        if table.is_empty() {
+            let long = data().long_type;
+            table.extend(
+                (SMALL_INT_MIN..=SMALL_INT_MAX)
+                    .map(|n| new_proxy(Value::int(n), long, 0, true) as usize),
+            );
+        }
+        table[(n - SMALL_INT_MIN) as usize] as *mut Head
+    })
 }
 
 /// A new reference to `value` as a `PyObject*`.
@@ -257,6 +289,7 @@ pub(super) fn to_c(value: &Value) -> *mut Head {
         ValueKind::Bool(true) => return d.true_,
         ValueKind::Bool(false) => return d.false_,
         ValueKind::NotImplemented => return d.not_implemented,
+        ValueKind::Int(n @ SMALL_INT_MIN..=SMALL_INT_MAX) => return small_int(n),
         ValueKind::Int(_) | ValueKind::BigInt(_) => (d.long_type, 0),
         ValueKind::Float(_) => (d.float_type, 0),
         ValueKind::Str(_) => (d.unicode_type, 0),
@@ -269,7 +302,16 @@ pub(super) fn to_c(value: &Value) -> *mut Head {
         },
         _ => (d.object_type, 0),
     };
-    new_proxy(value.clone(), ty, size, false)
+    let bits = value.raw_bits();
+    if let Some(op) = PROXIES.with(|m| m.borrow().get(&bits).copied()) {
+        let op = op as *mut Head;
+        // SAFETY: registered proxies are live: `dealloc` unregisters first.
+        unsafe { incref(op) };
+        return op;
+    }
+    let op = new_proxy(value.clone(), ty, size, false);
+    PROXIES.with(|m| m.borrow_mut().insert(bits, op as usize));
+    op
 }
 
 /// The value behind a `PyObject*` (`None` for NULL and for objects that are
@@ -296,6 +338,12 @@ pub(super) fn from_c(op: *mut Head) -> Option<Value> {
         with_prefix(op, |p| {
             if let Some(items) = p.prefix.building.take() {
                 *p.prefix.value = Value::tuple(items);
+                // From now on this proxy is the tuple's identity (unless an
+                // equal-bits value already has one).
+                let bits = p.prefix.value.raw_bits();
+                PROXIES.with(|m| {
+                    m.borrow_mut().entry(bits).or_insert(op as usize);
+                });
             }
             Value::clone(&p.prefix.value)
         })
@@ -333,6 +381,16 @@ pub(super) fn published_exception(class: &Value) -> Option<*mut Head> {
     })
 }
 
+/// # Safety
+/// `op` must be a live `PyObject*` of this bridge.
+unsafe fn incref(op: *mut Head) {
+    // SAFETY: caller contract.
+    let rc = unsafe { &(*op).ob_refcnt };
+    if (rc.get() as i32) >= 0 {
+        rc.set(rc.get() + 1);
+    }
+}
+
 /// Releases one owned reference (NULL is ignored), freeing the proxy at zero.
 ///
 /// # Safety
@@ -363,11 +421,20 @@ pub(super) unsafe fn dealloc(op: *mut Head) {
     // SAFETY: sole owner after the count reached zero; the `Box` was made in
     // `new_proxy`.
     let mut proxy = unsafe { Box::from_raw(proxy_of(op)) };
+    // Unregister before anything below runs: releasing children and the value
+    // re-enters `to_c`/`dealloc`, so no `PROXIES` borrow may be held across it.
+    let bits = proxy.prefix.value.raw_bits();
+    PROXIES.with(|m| {
+        let mut m = m.borrow_mut();
+        if m.get(&bits) == Some(&(op as usize)) {
+            m.remove(&bits);
+        }
+    });
     // Release in dependency order: anchored children first (they may free
     // further proxies), then the value (may run `__del__`).
     for child in std::mem::take(&mut proxy.prefix.anchors) {
         // SAFETY: anchors are owned references created by `to_c`.
-        unsafe { decref(child) };
+        unsafe { decref(child as *mut Head) };
     }
     // SAFETY: dropped exactly once; `proxy` is freed right after.
     unsafe { ManuallyDrop::drop(&mut proxy.prefix.value) };
