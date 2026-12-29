@@ -446,6 +446,22 @@ impl Drop for GilReleaseGuard<'_> {
     }
 }
 
+/// A GIL release that outlives one closure (C-API `PyEval_SaveThread`):
+/// dropping it re-acquires the GIL, like [`GilReleaseGuard`].
+#[cfg(feature = "capi")]
+pub(crate) struct SavedGil {
+    gil: Arc<GilState>,
+    yield_epoch: Option<u64>,
+}
+
+#[cfg(feature = "capi")]
+impl Drop for SavedGil {
+    fn drop(&mut self) {
+        // Same as `GilReleaseGuard::drop`: the enclosing scope owns the TLS lifetime.
+        std::mem::forget(self.gil.acquire_gil(self.yield_epoch));
+    }
+}
+
 /// Wrapper for transferring `!Send` interpreter initialization payloads across
 /// `std::thread::spawn` strictly under GIL serialization.
 struct GilSend<T>(T);
@@ -624,6 +640,18 @@ impl Interpreter {
         };
         self.sync_vm_hooks_flags();
         result
+    }
+
+    /// Releases the GIL until the returned token drops; `None` in
+    /// single-threaded mode, where no other thread could take it anyway.
+    #[cfg(feature = "capi")]
+    pub(crate) fn save_gil(&mut self) -> Option<SavedGil> {
+        if !self.cold.gil_state.is_multi_threaded() {
+            return None;
+        }
+        let gil = Arc::clone(&self.cold.gil_state);
+        let yield_epoch = gil.release_gil(false);
+        Some(SavedGil { gil, yield_epoch })
     }
 
     /// Cooperatively yield the GIL if another thread is waiting to run.

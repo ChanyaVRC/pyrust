@@ -25,6 +25,7 @@ use super::errors::{
     py_exception_get_cause, py_exception_get_traceback, py_exception_set_cause,
     py_exception_set_traceback, set_named, set_pyerror,
 };
+use super::gil;
 use super::lend::{entry, entry_interp};
 use super::module::{
     py_module_add_object_ref, py_module_create2, py_module_exec_def, py_module_from_def_and_spec2,
@@ -111,6 +112,12 @@ pub(super) static HOST_VTABLE: HostVTable = HostVTable {
     py_exception_set_cause,
     py_exception_get_traceback,
     py_exception_set_traceback,
+    py_eval_save_thread: gil::eval_save_thread,
+    py_eval_restore_thread: gil::eval_restore_thread,
+    py_gilstate_ensure: gil::gilstate_ensure,
+    py_gilstate_release: gil::gilstate_release,
+    py_interpreter_state_get: gil::interpreter_state_get,
+    py_interpreter_state_get_id: gil::interpreter_state_get_id,
     proxy_dealloc,
     type_get_flags,
 };
