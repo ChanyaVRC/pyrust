@@ -140,6 +140,10 @@ pub static PyBytes_Type: ExportCell<PyTypeObject> = type_object(c"bytes", 33, 1,
 pub static PyTuple_Type: ExportCell<PyTypeObject> = type_object(c"tuple", 24, 8, 71_849_250);
 #[unsafe(no_mangle)]
 pub static PyModule_Type: ExportCell<PyTypeObject> = type_object(c"module", 56, 0, 546_050);
+#[unsafe(no_mangle)]
+pub static PyList_Type: ExportCell<PyTypeObject> = type_object(c"list", 40, 0, 38_294_818);
+#[unsafe(no_mangle)]
+pub static PyDict_Type: ExportCell<PyTypeObject> = type_object(c"dict", 48, 0, 541_611_330);
 
 // Types that are never exported: only their identity matters.
 static NoneType: ExportCell<PyTypeObject> = type_object(c"NoneType", 16, 0, 528_642);
@@ -187,7 +191,7 @@ macro_rules! exc_globals {
 }
 
 /// Host-side order of the `PyExc_*` pointers in [`ShimData::exc`].
-pub const EXC_NAMES: [&str; 12] = [
+pub const EXC_NAMES: [&str; 17] = [
     "BaseException",
     "Exception",
     "TypeError",
@@ -200,6 +204,11 @@ pub const EXC_NAMES: [&str; 12] = [
     "AttributeError",
     "ImportError",
     "MemoryError",
+    "UserWarning",
+    "Warning",
+    "NotImplementedError",
+    "BufferError",
+    "UnicodeDecodeError",
 ];
 exc_globals!(
     PyExc_BaseException,
@@ -213,7 +222,12 @@ exc_globals!(
     PyExc_KeyError,
     PyExc_AttributeError,
     PyExc_ImportError,
-    PyExc_MemoryError
+    PyExc_MemoryError,
+    PyExc_UserWarning,
+    PyExc_Warning,
+    PyExc_NotImplementedError,
+    PyExc_BufferError,
+    PyExc_UnicodeDecodeError
 );
 
 /// Pointers to the exported data, handed to the host by [`pyrust_capi_init`].
@@ -237,6 +251,8 @@ pub struct ShimData {
     pub module_type: *mut PyTypeObject,
     /// `ob_type` of the value `PyModuleDef_Init` returns (multi-phase init).
     pub module_def_type: *mut PyTypeObject,
+    pub list_type: *mut PyTypeObject,
+    pub dict_type: *mut PyTypeObject,
     /// The `PyExc_*` pointer variables, in [`EXC_NAMES`] order.
     pub exc: [*mut *mut PyObject; EXC_NAMES.len()],
 }
@@ -244,7 +260,7 @@ pub struct ShimData {
 // SAFETY: immutable after construction; the pointees are covered by ExportCell.
 unsafe impl Sync for ShimData {}
 
-pub const SHIM_ABI_VERSION: u32 = 2;
+pub const SHIM_ABI_VERSION: u32 = 3;
 
 static SHIM_DATA: ShimData = ShimData {
     abi_version: SHIM_ABI_VERSION,
@@ -263,6 +279,8 @@ static SHIM_DATA: ShimData = ShimData {
     tuple_type: PyTuple_Type.get(),
     module_type: PyModule_Type.get(),
     module_def_type: PyModuleDef_Type.get(),
+    list_type: PyList_Type.get(),
+    dict_type: PyDict_Type.get(),
     exc: EXC_SLOTS,
 };
 
@@ -352,6 +370,54 @@ capi_table! {
     fn PyTuple_Size => py_tuple_size(op: Obj) -> isize, uninit: -1;
     fn PyTuple_GetItem => py_tuple_get_item(op: Obj, index: isize) -> Obj, uninit: ptr::null_mut();
     fn PyTuple_SetItem => py_tuple_set_item(op: Obj, index: isize, item: Obj) -> c_int, uninit: -1;
+
+    fn PyList_New => py_list_new(size: isize) -> Obj, uninit: ptr::null_mut();
+    fn PyList_Size => py_list_size(list: Obj) -> isize, uninit: -1;
+    fn PyList_GetItem => py_list_get_item(list: Obj, index: isize) -> Obj, uninit: ptr::null_mut();
+    fn PyList_SetItem => py_list_set_item(list: Obj, index: isize, item: Obj) -> c_int, uninit: -1;
+    fn PyList_Append => py_list_append(list: Obj, item: Obj) -> c_int, uninit: -1;
+
+    fn PyDict_New => py_dict_new() -> Obj, uninit: ptr::null_mut();
+    fn PyDict_Size => py_dict_size(dict: Obj) -> isize, uninit: -1;
+    fn PyDict_GetItemWithError => py_dict_get_item_with_error(dict: Obj, key: Obj) -> Obj,
+        uninit: ptr::null_mut();
+    fn PyDict_SetItem => py_dict_set_item(dict: Obj, key: Obj, value: Obj) -> c_int, uninit: -1;
+    fn PyDict_Next => py_dict_next(dict: Obj, pos: *mut isize, key: *mut Obj, value: *mut Obj) -> c_int,
+        uninit: 0;
+
+    fn PyObject_GetAttr => py_object_get_attr(o: Obj, name: Obj) -> Obj, uninit: ptr::null_mut();
+    fn PyObject_SetAttr => py_object_set_attr(o: Obj, name: Obj, value: Obj) -> c_int, uninit: -1;
+    fn PyObject_SetAttrString => py_object_set_attr_string(o: Obj, name: Str, value: Obj) -> c_int,
+        uninit: -1;
+    fn PyObject_Call => py_object_call(callable: Obj, args: Obj, kwargs: Obj) -> Obj,
+        uninit: ptr::null_mut();
+    fn PyObject_CallObject => py_object_call_object(callable: Obj, args: Obj) -> Obj,
+        uninit: ptr::null_mut();
+    fn PyObject_CallNoArgs => py_object_call_no_args(callable: Obj) -> Obj, uninit: ptr::null_mut();
+    fn PyObject_Str => py_object_str(o: Obj) -> Obj, uninit: ptr::null_mut();
+    fn PyObject_Repr => py_object_repr(o: Obj) -> Obj, uninit: ptr::null_mut();
+    fn PyObject_IsTrue => py_object_is_true(o: Obj) -> c_int, uninit: -1;
+    fn PyObject_Size => py_object_size(o: Obj) -> isize, uninit: -1;
+    fn PyObject_RichCompare => py_object_rich_compare(a: Obj, b: Obj, op: c_int) -> Obj,
+        uninit: ptr::null_mut();
+    fn PyObject_Hash => py_object_hash(o: Obj) -> isize, uninit: -1;
+    fn PyObject_GetItem => py_object_get_item(o: Obj, key: Obj) -> Obj, uninit: ptr::null_mut();
+    fn PyObject_SetItem => py_object_set_item(o: Obj, key: Obj, value: Obj) -> c_int, uninit: -1;
+    fn PyObject_DelItem => py_object_del_item(o: Obj, key: Obj) -> c_int, uninit: -1;
+    fn PyObject_IsInstance => py_object_is_instance(inst: Obj, cls: Obj) -> c_int, uninit: -1;
+    fn PyObject_IsSubclass => py_object_is_subclass(sub: Obj, cls: Obj) -> c_int, uninit: -1;
+    fn PyObject_GetIter => py_object_get_iter(o: Obj) -> Obj, uninit: ptr::null_mut();
+    fn PyIter_Next => py_iter_next(it: Obj) -> Obj, uninit: ptr::null_mut();
+
+    fn PyErr_NewExceptionWithDoc => py_err_new_exception_with_doc(name: Str, doc: Str, base: Obj, dict: Obj) -> Obj,
+        uninit: ptr::null_mut();
+    fn PyErr_WriteUnraisable => py_err_write_unraisable(obj: Obj) -> (), uninit: ();
+    fn PyErr_WarnEx => py_err_warn_ex(category: Obj, message: Str, stacklevel: isize) -> c_int, uninit: -1;
+    fn PyErr_PrintEx => py_err_print_ex(set_sys_last_vars: c_int) -> (), uninit: ();
+    fn PyException_GetCause => py_exception_get_cause(exc: Obj) -> Obj, uninit: ptr::null_mut();
+    fn PyException_SetCause => py_exception_set_cause(exc: Obj, cause: Obj) -> (), uninit: ();
+    fn PyException_GetTraceback => py_exception_get_traceback(exc: Obj) -> Obj, uninit: ptr::null_mut();
+    fn PyException_SetTraceback => py_exception_set_traceback(exc: Obj, tb: Obj) -> c_int, uninit: -1;
 
     // `tp_dealloc` of every type above; not a CPython symbol.
     fn pyrust_proxy_dealloc => proxy_dealloc(op: Obj) -> (), uninit: ();
@@ -520,6 +586,7 @@ mod tests {
         assert_eq!(offset_of!(PyTypeObject, tp_name), 24);
         assert_eq!(offset_of!(PyTypeObject, tp_basicsize), 32);
         assert_eq!(offset_of!(PyTypeObject, tp_dealloc), 48);
+        assert_eq!(offset_of!(PyTypeObject, tp_hash), 120);
         assert_eq!(offset_of!(PyTypeObject, tp_as_buffer), 160);
         assert_eq!(offset_of!(PyTypeObject, tp_flags), 168);
         assert_eq!(size_of::<PyTypeObject>(), 176 + 30 * 8);
@@ -595,7 +662,9 @@ mod tests {
         assert_eq!(data.vtable_len as usize, slots);
         assert_eq!(data.none, _Py_NoneStruct.get());
         assert_eq!(data.exc[0], PyExc_BaseException.get());
-        assert_eq!(EXC_NAMES.len(), 12);
+        assert_eq!(EXC_NAMES.len(), 17);
+        assert_eq!(data.list_type, PyList_Type.get());
+        assert_eq!(data.dict_type, PyDict_Type.get());
         assert_eq!(Py_IsInitialized(), 1);
         // SAFETY: `none` is `_Py_NoneStruct`.
         assert_eq!(unsafe { (*data.none).ob_refcnt.get() }, IMMORTAL_REFCNT);

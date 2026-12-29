@@ -213,7 +213,7 @@ mod shim {
     use crate::builtin_modules::capi_rt::bridge::{self, ShimData};
 
     /// Mirrors `pyrust_capi::SHIM_ABI_VERSION`.
-    const SHIM_ABI_VERSION: u32 = 2;
+    const SHIM_ABI_VERSION: u32 = 3;
 
     #[cfg(windows)]
     const SHIM_LIB: &str = "pyrust_capi.dll";
