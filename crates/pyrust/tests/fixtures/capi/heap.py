@@ -56,6 +56,14 @@ print("unbound", C.get(c), C.add(c, 2), C.fast(c, 9))
 show("unbound wrong self", C.get, 5)
 show("unbound no args", C.get)
 show("unbound wrong self getset", C.value.__get__, 5)
+show("bind wrong self", C.add.__get__, 5)
+
+
+class Mixin:
+    add = C.add
+
+
+show("borrowed method", lambda: Mixin().add(1))
 print("class attr", C.value is C.__dict__["value"], C.get is C.__dict__["get"])
 print("make_raw", m.make_raw(41), m.make_raw(41).add(1), m.peek(m.make_raw(7)), m.peek(c), m.peek(5))
 print("type_info", m.type_info(c), m.type_info(5), m.type_info(m.Plain()), m.type_info("s"))

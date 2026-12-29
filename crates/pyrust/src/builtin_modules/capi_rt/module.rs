@@ -229,20 +229,10 @@ impl CapiMethod {
                         format!("unbound method {}() needs an argument", self.qualified),
                     ));
                 };
-                if !heap::is_instance(first, self.owner) {
-                    return Err(PyError::named(
-                        "TypeError",
-                        format!(
-                            "descriptor '{}' for '{}' objects doesn't apply to a '{}' object",
-                            self.name,
-                            heap::type_name(self.owner),
-                            crate::interpreter::value_type_name_str(first)
-                        ),
-                    ));
-                }
                 (first.clone(), rest)
             }
         };
+        self.check_self(&slf)?;
         let mut owned = vec![to_c(&slf)];
         let result = self.invoke(interp, &slf, args, kwargs, &mut owned);
         for reference in owned {
@@ -250,6 +240,22 @@ impl CapiMethod {
             unsafe { decref(reference) };
         }
         result
+    }
+
+    /// The C method reads `self` as its own struct: refuse any other object.
+    fn check_self(&self, slf: &Value) -> Result<()> {
+        if self.owner == 0 || heap::is_instance(slf, self.owner) {
+            return Ok(());
+        }
+        Err(PyError::named(
+            "TypeError",
+            format!(
+                "descriptor '{}' for '{}' objects doesn't apply to a '{}' object",
+                self.name,
+                heap::type_name(self.owner),
+                crate::interpreter::value_type_name_str(slf)
+            ),
+        ))
     }
 
     /// `type.__new__(cls, *args, **kwargs)` through `tp_new`.
@@ -301,6 +307,7 @@ impl CapiMethod {
         if self.self_obj.is_some() || self.slot == Slot::New || instance.is_none() {
             return Ok(this.clone());
         }
+        self.check_self(instance)?;
         let doc = interp
             .get_attr(this, "__doc__")
             .ok()
