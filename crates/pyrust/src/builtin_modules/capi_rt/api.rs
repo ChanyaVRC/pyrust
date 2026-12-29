@@ -7,15 +7,19 @@
 //! anchoring the owned reference on the proxy it was read from.
 #![cfg(feature = "capi")]
 
-use std::ffi::{CStr, c_char, c_int, c_long, c_longlong, c_ulong, c_ulonglong};
+use std::cell::RefCell;
+use std::ffi::{CStr, c_char, c_int, c_long, c_longlong, c_ulong, c_ulonglong, c_void};
 use std::ptr::{null, null_mut};
+
+use num_traits::ToPrimitive;
+use rustc_hash::FxHashMap;
 
 use pyrust_core::PyErrorKind;
 
 use super::abi::HostVTable;
 use super::bridge::{
-    Head, anchor, building_bytes, builtin_value, decref, from_c, is_proxy, is_proxy_of_type,
-    new_building_bytes, new_building_tuple, to_c, tuple_type, with_prefix,
+    Head, anchor, building_bytes, builtin_value, decref, from_c, incref, is_proxy,
+    is_proxy_of_type, new_building_bytes, new_building_tuple, to_c, tuple_type, with_prefix,
 };
 use super::containers;
 use super::errors::{
@@ -23,14 +27,16 @@ use super::errors::{
     py_err_new_exception_with_doc, py_err_normalize_exception, py_err_occurred, py_err_print_ex,
     py_err_restore, py_err_set_object, py_err_set_string, py_err_warn_ex, py_err_write_unraisable,
     py_exception_get_cause, py_exception_get_traceback, py_exception_set_cause,
-    py_exception_set_traceback, set_named, set_pyerror,
+    py_exception_set_traceback, py_traceback_print, set_named, set_pyerror,
 };
 use super::gil;
 use super::lend::{entry, entry_interp};
 use super::module::{
-    py_module_add_object_ref, py_module_create2, py_module_exec_def, py_module_from_def_and_spec2,
-    py_module_get_dict, py_module_get_name_object,
+    py_import_import, py_import_import_module, py_module_add_object_ref, py_module_create2,
+    py_module_exec_def, py_module_from_def_and_spec2, py_module_get_dict,
+    py_module_get_name_object,
 };
+use crate::builtin_modules::asyncio_rt::call_method;
 use crate::builtin_modules::bz2::support::truthy;
 use crate::builtin_modules::email_parseaddr::support::call_builtin;
 use crate::error::{PyError, Result};
@@ -112,6 +118,15 @@ pub(super) static HOST_VTABLE: HostVTable = HostVTable {
     py_exception_set_cause,
     py_exception_get_traceback,
     py_exception_set_traceback,
+    py_long_from_unsigned_long: long_from_unsigned_long,
+    py_long_from_void_ptr: long_from_void_ptr,
+    py_long_as_unsigned_long_long: long_as_unsigned_long_long,
+    py_number_index: number_index,
+    py_unicode_as_encoded_string: unicode_as_encoded_string,
+    py_unicode_intern_in_place: unicode_intern_in_place,
+    py_import_import,
+    py_import_import_module,
+    py_traceback_print,
     py_eval_save_thread: gil::eval_save_thread,
     py_eval_restore_thread: gil::eval_restore_thread,
     py_gilstate_ensure: gil::gilstate_ensure,
@@ -204,15 +219,15 @@ fn bad_argument() {
     set_named("TypeError", "bad argument type for built-in operation");
 }
 
-/// `(int) op` as `i64` (through `__index__`, like `PyLong_AsLong`); sets the
-/// pending error and returns `-1` on failure.
-fn as_i64(interp: &mut Interpreter, op: Obj, c_type: &str) -> i64 {
+/// `op` as the `int` its `__index__` yields; sets the pending error and returns
+/// `None` on failure.
+fn index_of(interp: &mut Interpreter, op: Obj) -> Option<Value> {
     let Some(v) = from_c(op) else {
         bad_argument();
-        return -1;
+        return None;
     };
-    let index = match interp.try_value_to_index(&v) {
-        Ok(Some(index)) => index,
+    match interp.try_value_to_index(&v) {
+        Ok(Some(index)) => Some(index),
         Ok(None) => {
             set_named(
                 "TypeError",
@@ -221,12 +236,20 @@ fn as_i64(interp: &mut Interpreter, op: Obj, c_type: &str) -> i64 {
                     value_type_name_str(&v)
                 ),
             );
-            return -1;
+            None
         }
         Err(e) => {
             set_pyerror(interp, e);
-            return -1;
+            None
         }
+    }
+}
+
+/// `(int) op` as `i64` (through `__index__`, like `PyLong_AsLong`); sets the
+/// pending error and returns `-1` on failure.
+fn as_i64(interp: &mut Interpreter, op: Obj, c_type: &str) -> i64 {
+    let Some(index) = index_of(interp, op) else {
+        return -1;
     };
     match index.kind() {
         ValueKind::Int(n) => n,
@@ -241,6 +264,18 @@ fn as_i64(interp: &mut Interpreter, op: Obj, c_type: &str) -> i64 {
     }
 }
 
+extern "C" fn number_index(op: Obj) -> Obj {
+    entry_interp(null_mut(), |interp| {
+        // The result is an exact `int` (not a `bool` or an `int` subclass).
+        index_of(interp, op).map_or(null_mut(), |index| {
+            to_c(&match builtin_value(&index).kind() {
+                ValueKind::Bool(b) => Value::int(b.into()),
+                _ => builtin_value(&index),
+            })
+        })
+    })
+}
+
 fn as_c_long(interp: &mut Interpreter, op: Obj) -> c_long {
     let n = as_i64(interp, op, "long");
     if n == -1 {
@@ -252,12 +287,55 @@ fn as_c_long(interp: &mut Interpreter, op: Obj) -> c_long {
     })
 }
 
-extern "C" fn long_from_unsigned(v: c_ulonglong) -> Obj {
+fn from_u64(v: u64) -> Obj {
     entry(null_mut(), || {
         to_c(&match i64::try_from(v) {
             Ok(n) => Value::int(n),
             Err(_) => Value::bigint(v.into()),
         })
+    })
+}
+
+extern "C" fn long_from_unsigned(v: c_ulonglong) -> Obj {
+    from_u64(v)
+}
+
+extern "C" fn long_from_unsigned_long(v: c_ulong) -> Obj {
+    from_u64(v.into())
+}
+
+extern "C" fn long_from_void_ptr(p: *mut c_void) -> Obj {
+    from_u64(p as usize as u64)
+}
+
+/// Like CPython, only an `int` (no `__index__`) is accepted.
+extern "C" fn long_as_unsigned_long_long(op: Obj) -> c_ulonglong {
+    const FAIL: c_ulonglong = c_ulonglong::MAX;
+    entry(FAIL, || {
+        let Some(v) = from_c(op).map(|v| builtin_value(&v)) else {
+            bad_argument();
+            return FAIL;
+        };
+        let wide = match v.kind() {
+            ValueKind::Int(n) => i128::from(n),
+            ValueKind::Bool(b) => i128::from(b),
+            ValueKind::BigInt(b) => b.to_i128().unwrap_or(i128::MAX),
+            _ => {
+                set_named("TypeError", "an integer is required");
+                return FAIL;
+            }
+        };
+        match c_ulonglong::try_from(wide) {
+            Ok(n) => n,
+            Err(_) if wide < 0 => {
+                set_named("OverflowError", "can't convert negative int to unsigned");
+                FAIL
+            }
+            Err(_) => {
+                set_named("OverflowError", "int too big to convert");
+                FAIL
+            }
+        }
     })
 }
 
@@ -390,6 +468,78 @@ extern "C" fn unicode_as_utf8_string(op: Obj) -> Obj {
             None => {
                 bad_argument();
                 null_mut()
+            }
+        }
+    })
+}
+
+/// `str.encode(encoding, errors)`; a NULL `encoding` means UTF-8.
+extern "C" fn unicode_as_encoded_string(
+    op: Obj,
+    encoding: *const c_char,
+    errors: *const c_char,
+) -> Obj {
+    entry_interp(null_mut(), |interp| {
+        let Some(text) = from_c(op).filter(|v| builtin_value(v).is_str()) else {
+            bad_argument();
+            return null_mut();
+        };
+        // SAFETY: C passes NULL or NUL-terminated strings.
+        let arg = |p: *const c_char, default: &str| {
+            Value::string(if p.is_null() {
+                default.to_string()
+            } else {
+                unsafe { CStr::from_ptr(p) }.to_string_lossy().into_owned()
+            })
+        };
+        let args = [arg(encoding, "utf-8"), arg(errors, "strict")];
+        match call_method(interp, &text, "encode", &args) {
+            Ok(bytes) => to_c(&bytes),
+            Err(e) => {
+                set_pyerror(interp, e);
+                null_mut()
+            }
+        }
+    })
+}
+
+// Thread-local justification:
+// (a) Why `gil_local!`: the table keeps proxies of `str` values, which are
+//     `!Send` and live under the interpreter's GIL.
+// (b) Isolation: independent interpreters on separate OS threads intern into
+//     their own table.
+pyrust_core::gil_local! {
+    /// Interned text -> its canonical proxy (one owned reference, never released).
+    static INTERNED: RefCell<FxHashMap<String, usize>> = RefCell::new(FxHashMap::default());
+}
+
+/// Replaces `*p` with the canonical `str` equal to it, so equal interned
+/// strings are identical.
+///
+/// shortcut: interned strings are never freed (CPython frees them with their
+/// last user); upgrade if an extension interns unboundedly many distinct strings.
+extern "C" fn unicode_intern_in_place(p: *mut Obj) {
+    entry((), || {
+        // SAFETY: C passes a valid `PyObject **`.
+        let op = unsafe { *p };
+        let Some(text) = from_c(op).filter(Value::is_str) else {
+            return; // only exact `str` is interned
+        };
+        let key = text.as_str().unwrap_or_default().to_string();
+        let canonical = INTERNED.with(|t| {
+            let mut t = t.borrow_mut();
+            *t.entry(key).or_insert_with(|| {
+                // SAFETY: `op` is a live proxy; the table takes its own reference.
+                unsafe { incref(op) };
+                op as usize
+            })
+        }) as Obj;
+        if canonical != op {
+            // SAFETY: `*p` was an owned reference; the replacement gets its own.
+            unsafe {
+                incref(canonical);
+                *p = canonical;
+                decref(op);
             }
         }
     })

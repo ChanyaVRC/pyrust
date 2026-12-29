@@ -8,7 +8,7 @@
 // (`PyTypeObject *`), `Str` (`const char *`) and `Def` (`PyModuleDef *`).
 
 /// Bumped whenever the vtable, `ShimData` or the exported data changes.
-pub const SHIM_ABI_VERSION: u32 = 5;
+pub const SHIM_ABI_VERSION: u32 = 6;
 
 /// The `PyExc_*` variables, in the order of [`ShimData::exc`]; the host looks
 /// each up in `builtins` by the name after `PyExc_`.
@@ -213,6 +213,18 @@ macro_rules! capi_table_entries {
     fn PyGILState_Release => py_gilstate_release(state: c_int) -> (), uninit: ();
     fn PyInterpreterState_Get => py_interpreter_state_get() -> *mut c_void, uninit: ptr::null_mut();
     fn PyInterpreterState_GetID => py_interpreter_state_get_id(interp: *mut c_void) -> i64, uninit: -1;
+
+    fn PyLong_FromUnsignedLong => py_long_from_unsigned_long(v: c_ulong) -> Obj, uninit: ptr::null_mut();
+    fn PyLong_FromVoidPtr => py_long_from_void_ptr(p: *mut c_void) -> Obj, uninit: ptr::null_mut();
+    fn PyLong_AsUnsignedLongLong => py_long_as_unsigned_long_long(op: Obj) -> c_ulonglong,
+        uninit: c_ulonglong::MAX;
+    fn PyNumber_Index => py_number_index(o: Obj) -> Obj, uninit: ptr::null_mut();
+    fn PyUnicode_AsEncodedString => py_unicode_as_encoded_string(op: Obj, encoding: Str, errors: Str) -> Obj,
+        uninit: ptr::null_mut();
+    fn PyUnicode_InternInPlace => py_unicode_intern_in_place(p: *mut Obj) -> (), uninit: ();
+    fn PyImport_Import => py_import_import(name: Obj) -> Obj, uninit: ptr::null_mut();
+    fn PyImport_ImportModule => py_import_import_module(name: Str) -> Obj, uninit: ptr::null_mut();
+    fn PyTraceBack_Print => py_traceback_print(tb: Obj, file: Obj) -> c_int, uninit: -1;
 
     // Not CPython symbols: `tp_dealloc` of every type above, and the flags of
     // a class that is not one of the shim's static types.

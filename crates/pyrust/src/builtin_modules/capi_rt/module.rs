@@ -573,3 +573,40 @@ pub(super) extern "C" fn py_module_get_name_object(module: *mut Head) -> *mut He
         }
     })
 }
+
+// ── PyImport_* ───────────────────────────────────────────────────────────────
+
+/// `importlib.import_module(name)`: the submodule itself, as CPython's
+/// `PyImport_Import` / `PyImport_ImportModule` return.
+///
+/// shortcut: a replaced `builtins.__import__` is not consulted; upgrade when an
+/// extension relies on an import hook installed that way.
+fn import_module(op: *mut Head) -> *mut Head {
+    entry_interp(null_mut(), |interp| {
+        let name = from_c(op).and_then(|v| v.as_str().map(str::to_string));
+        let Some(name) = name else {
+            set_named("TypeError", "module name must be a string");
+            return null_mut();
+        };
+        match interp.load_module(&name) {
+            Ok(module) => to_c(&module),
+            Err(e) => {
+                set_pyerror(interp, e);
+                null_mut()
+            }
+        }
+    })
+}
+
+pub(super) extern "C" fn py_import_import(name: *mut Head) -> *mut Head {
+    import_module(name)
+}
+
+pub(super) extern "C" fn py_import_import_module(name: *const c_char) -> *mut Head {
+    // SAFETY: C passes a NUL-terminated name.
+    let name = to_c(&Value::string(unsafe { cstr(name) }));
+    let module = import_module(name);
+    // SAFETY: `to_c` returned an owned reference.
+    unsafe { decref(name) };
+    module
+}

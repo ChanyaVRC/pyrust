@@ -13,10 +13,11 @@ use std::ffi::{CStr, c_char, c_int};
 use super::bridge::{Head, decref, from_c, to_c};
 use super::containers::{arg, run, typed};
 use super::lend::{entry, entry_interp};
+use crate::builtin_modules::asyncio_rt::{call_method, call_method_kw};
 use crate::builtin_modules::bz2::support::call;
 use crate::builtin_modules::email_parseaddr::support::call_builtin;
 use crate::error::PyError;
-use crate::interpreter::{Interpreter, value_class};
+use crate::interpreter::{Interpreter, value_class, value_type_name_str};
 use crate::value::{PyDict, PyKey, Value, ValueKind};
 
 struct Pending {
@@ -388,6 +389,24 @@ pub(super) extern "C" fn py_err_print_ex(set_sys_last_vars: c_int) {
         let _ = call(interp, hook, &[class, exc, traceback]);
         Ok(())
     });
+}
+
+/// `PyTraceBack_Print`: the header and the entries of `tb`, written to `file`.
+pub(super) extern "C" fn py_traceback_print(tb: *mut Head, file: *mut Head) -> c_int {
+    run(-1, |interp| {
+        let (tb, file) = (arg(tb)?, arg(file)?);
+        if value_type_name_str(&tb) != "traceback" {
+            return Err(PyError::named(
+                "SystemError",
+                "bad argument to internal function",
+            ));
+        }
+        let header = Value::string("Traceback (most recent call last):\n");
+        call_method(interp, &file, "write", &[header])?;
+        let module = interp.load_module("traceback")?;
+        call_method_kw(interp, &module, "print_tb", &[tb], &[("file", file)])?;
+        Ok(0)
+    })
 }
 
 // ── PyException_* ────────────────────────────────────────────────────────────
