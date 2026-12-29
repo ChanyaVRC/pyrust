@@ -3,11 +3,8 @@
 //!
 //! link.exe only turns `/EXPORT:name=module.name` into a forwarder when
 //! `name` resolves to an import, so the shim's symbols are imported by name
-//! here (`raw-dylib` needs no `.lib`). Keep in sync with `build.rs`.
+//! here (`raw-dylib` needs no `.lib`); `build.rs` generates the imports from
+//! the same lists it exports.
 #![cfg(all(windows, target_env = "msvc"))]
 
-#[link(name = "pyrust_capi", kind = "raw-dylib")]
-unsafe extern "C" {
-    pub fn Py_GetVersion();
-    pub static _Py_NoneStruct: u8;
-}
+include!(concat!(env!("OUT_DIR"), "/imports.rs"));
