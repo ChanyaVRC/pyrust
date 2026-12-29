@@ -31,6 +31,16 @@ pub(crate) fn post_load_init(
     Ok(())
 }
 
+fn dynamic_unsupported(interp: &mut Interpreter, name: Value, path: Value) -> PyError {
+    let repr = match crate::builtin_modules::importlib_util::repr_of(interp, &name) {
+        Ok(repr) => repr,
+        Err(error) => return error,
+    };
+    let message = crate::builtin_modules::capi_rt::loader::refusal(&repr, path.as_str());
+    let path = (!path.is_none()).then_some(path);
+    crate::builtin_modules::importlib_machinery::import_error(interp, message, Some(name), path)
+}
+
 // Thread-local justification:
 // (a) Why `thread_local!`: PyRust interpreters run on a single thread; tracking
 //     re-entrant `_imp.acquire_lock()` / `_imp.release_lock()` depth per thread
@@ -147,6 +157,27 @@ pyrust_module! {
             return Err(PyError::named("TypeError", "expected a module object"));
         }
         Ok(Value::int(0))
+    }
+
+    /// Create an extension module from `spec` (PyRust: always `ImportError`,
+    /// see `capi_rt::loader`).
+    fn create_dynamic(
+        #[positional_only] spec: PyValueRef<'_>,
+        #[positional_only]
+        #[default(OptionalArg::Omitted)]
+        file: OptValueRef<'_>,
+    ) -> Result<Value> {
+        let _ = file;
+        let name = _interp.get_attr(spec.0, "name")?;
+        let path = _interp.get_attr(spec.0, "origin")?;
+        Err(dynamic_unsupported(_interp, name, path))
+    }
+
+    /// Execute an extension module created by `create_dynamic`.
+    fn exec_dynamic(#[positional_only] mod_val: PyValueRef<'_>) -> Result<Value> {
+        let name = _interp.get_attr(mod_val.0, "__name__")?;
+        let path = _interp.get_attr(mod_val.0, "__file__").unwrap_or_else(|_| Value::none());
+        Err(dynamic_unsupported(_interp, name, path))
     }
 
     fn extension_suffixes() -> Result<Value> {
