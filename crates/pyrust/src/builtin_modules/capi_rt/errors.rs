@@ -37,6 +37,28 @@ pyrust_core::gil_local! {
     static OCCURRED: Cell<usize> = const { Cell::new(0) };
 }
 
+/// One thread's "current exception", parked while it has no GIL.
+pub(super) struct SavedState {
+    pending: Option<Pending>,
+    occurred: usize,
+}
+
+/// Takes this thread's pending exception out of the shared cells (CPython keeps
+/// it per thread state) before `PyEval_SaveThread` lets another thread run.
+pub(super) fn take_saved_state() -> SavedState {
+    SavedState {
+        pending: PENDING.with(|p| p.borrow_mut().take()),
+        occurred: OCCURRED.with(|a| a.replace(0)),
+    }
+}
+
+/// Puts back what [`take_saved_state`] took, once the GIL is held again.
+pub(super) fn restore_saved_state(state: SavedState) {
+    clear(); // whatever another thread left behind is not ours
+    PENDING.with(|p| *p.borrow_mut() = state.pending);
+    OCCURRED.with(|a| a.set(state.occurred));
+}
+
 pub(super) fn set(ty: Value, value: Value) {
     clear();
     PENDING.with(|p| *p.borrow_mut() = Some(Pending { ty, value }));

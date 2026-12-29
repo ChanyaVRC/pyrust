@@ -49,6 +49,29 @@ static PyObject *set_flag(PyObject *self, PyObject *arg) {
     Py_RETURN_NONE;
 }
 
+static volatile int g_ready;
+
+/* Sets an exception, gives the GIL up until `set_flag`, then fails with that exception. */
+static PyObject *err_then_wait(PyObject *self, PyObject *unused) {
+    PyErr_SetString(PyExc_ValueError, "thread-a-err");
+    g_ready = 1;
+    PyThreadState *ts = PyEval_SaveThread();
+    for (int i = 0; i < 5000 && !g_flag; i++) SLEEP_1MS();
+    PyEval_RestoreThread(ts);
+    return NULL;
+}
+
+static PyObject *is_ready(PyObject *self, PyObject *unused) { return PyBool_FromLong(g_ready); }
+
+/* A call that succeeds; another thread's exception must not be visible to it. */
+static PyObject *add_checked(PyObject *self, PyObject *arg) {
+    if (PyErr_Occurred()) {
+        PyErr_SetString(PyExc_RuntimeError, "an exception of another thread is visible");
+        return NULL;
+    }
+    return PyLong_FromLong(PyLong_AsLong(PyTuple_GetItem(arg, 0)) + PyLong_AsLong(PyTuple_GetItem(arg, 1)));
+}
+
 /* PyGILState_Ensure while the GIL is held: LOCKED, and release is a no-op. */
 static PyObject *ensure_held(PyObject *self, PyObject *unused) {
     PyGILState_STATE st = PyGILState_Ensure();
@@ -77,7 +100,8 @@ static PyObject *interp_id(PyObject *self, PyObject *unused) {
 static PyMethodDef methods[] = {
     ENTRY(sum_unlocked, METH_O), ENTRY(wait_flag, METH_NOARGS), ENTRY(set_flag, METH_O),
     ENTRY(ensure_held, METH_NOARGS), ENTRY(ensure_after_save, METH_NOARGS),
-    ENTRY(interp_id, METH_NOARGS), {NULL, NULL, 0, NULL}};
+    ENTRY(interp_id, METH_NOARGS), ENTRY(err_then_wait, METH_NOARGS), ENTRY(is_ready, METH_NOARGS),
+    ENTRY(add_checked, METH_O), {NULL, NULL, 0, NULL}};
 
 static PyModuleDef_Slot slots[] = {
     {Py_mod_multiple_interpreters, Py_MOD_PER_INTERPRETER_GIL_SUPPORTED}, {0, NULL}};
