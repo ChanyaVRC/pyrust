@@ -4,7 +4,7 @@
 //!
 //! `None`/`True`/`False`/`NotImplemented` map to the shim's immortal singletons
 //! and the ints `-5..=256` to immortal cached proxies. Every other value has at
-//! most one live proxy (`PROXIES`, keyed by the value's NaN-box bits), so
+//! most one live proxy (`PROXIES`, keyed by `proxy_key`), so
 //! converting the same object twice yields the same `PyObject*`.
 #![cfg(feature = "capi")]
 
@@ -17,7 +17,8 @@ use rustc_hash::{FxHashMap, FxHashSet};
 
 use super::abi::{EXC_VARS, ShimData};
 use crate::interpreter::{
-    Interpreter, module_type_singleton, object_class_singleton, type_class_singleton, value_class,
+    Interpreter, builtin_data_backing, module_type_singleton, object_class_singleton,
+    type_class_singleton, value_class,
 };
 use crate::value::{PyDict, Value, ValueKind};
 
@@ -87,9 +88,9 @@ pyrust_core::gil_local! {
     static HEADS: RefCell<FxHashSet<usize>> = RefCell::new(FxHashSet::default());
     /// The shim's static types and the builtin classes they stand for.
     static STATIC_TYPES: RefCell<Vec<(Value, usize)>> = const { RefCell::new(Vec::new()) };
-    /// Identity map: `Value` bits -> the live proxy of that value. A proxy
-    /// holds its value, so the bits cannot be reused while it is registered.
-    static PROXIES: RefCell<FxHashMap<u64, usize>> = RefCell::new(FxHashMap::default());
+    /// Identity map: `proxy_key` -> the live proxy of that value. A proxy
+    /// holds its value, so the key cannot be reused while it is registered.
+    static PROXIES: RefCell<FxHashMap<(u64, bool), usize>> = RefCell::new(FxHashMap::default());
     /// Immortal proxies of the ints `SMALL_INT_MIN..=SMALL_INT_MAX`, built on first use.
     static SMALL_INTS: RefCell<Vec<usize>> = const { RefCell::new(Vec::new()) };
 }
@@ -140,8 +141,15 @@ unsafe fn proxy_of(op: *mut Head) -> *mut Proxy {
     unsafe { op.cast::<u8>().sub(offset_of!(Proxy, head)).cast::<Proxy>() }
 }
 
+/// The builtin value behind `v`: itself, or what an instance of a subclass of
+/// `int` / `str` / `bytes` / `tuple` / `list` / `dict` (`IntEnum`, `namedtuple`)
+/// is backed by.
+pub(super) fn builtin_value(v: &Value) -> Value {
+    builtin_data_backing(v).unwrap_or_else(|| v.clone())
+}
+
 /// Whether `op` is a proxy (not a singleton, a static type or a foreign object).
-fn is_proxy(op: *mut Head) -> bool {
+pub(super) fn is_proxy(op: *mut Head) -> bool {
     HEADS.with(|h| h.borrow().contains(&(op as usize)))
 }
 
@@ -268,12 +276,13 @@ impl PrefixView<'_> {
         self.prefix.bytes_building.then(|| (self.text(), len))
     }
 
-    /// Items of a tuple (finished or under construction).
-    pub(super) fn items(&self) -> Option<&[Value]> {
-        self.prefix
-            .building
-            .as_deref()
-            .or_else(|| self.prefix.value.as_tuple())
+    /// Runs `f` on the items of a tuple (finished, a subclass instance, or
+    /// under construction); `None` if this is not a tuple.
+    pub(super) fn with_tuple_items<R>(&self, f: impl FnOnce(&[Value]) -> R) -> Option<R> {
+        match self.prefix.building.as_deref() {
+            Some(items) => Some(f(items)),
+            None => builtin_value(&self.prefix.value).as_tuple().map(f),
+        }
     }
 
     /// Pointer to a NUL-terminated copy of the `str` (UTF-8) or `bytes`
@@ -281,7 +290,7 @@ impl PrefixView<'_> {
     pub(super) fn text(&mut self) -> *mut u8 {
         let prefix = &mut *self.prefix;
         let copy = prefix.text.get_or_insert_with(|| {
-            let v: &Value = &prefix.value;
+            let v = builtin_value(&prefix.value);
             let src = v
                 .as_str()
                 .map(str::as_bytes)
@@ -311,6 +320,15 @@ fn small_int(n: i64) -> *mut Head {
     })
 }
 
+/// The identity-map key of `value`: its NaN-box bits, except for classes, whose
+/// bits differ between slots wrapping the same `Rc` (the key is the allocation).
+fn proxy_key(value: &Value) -> (u64, bool) {
+    match value.kind() {
+        ValueKind::PyClass(class) => (std::rc::Rc::as_ptr(class) as usize as u64, true),
+        _ => (value.raw_bits(), false),
+    }
+}
+
 /// A new reference to `value` as a `PyObject*`.
 pub(super) fn to_c(value: &Value) -> *mut Head {
     let d = data();
@@ -335,8 +353,8 @@ pub(super) fn to_c(value: &Value) -> *mut Head {
         },
         _ => (d.object_type, 0),
     };
-    let bits = value.raw_bits();
-    if let Some(op) = PROXIES.with(|m| m.borrow().get(&bits).copied()) {
+    let key = proxy_key(value);
+    if let Some(op) = PROXIES.with(|m| m.borrow().get(&key).copied()) {
         let op = op as *mut Head;
         // SAFETY: registered proxies are live: `dealloc` unregisters first.
         unsafe { incref(op) };
@@ -347,8 +365,26 @@ pub(super) fn to_c(value: &Value) -> *mut Head {
     // `PyInit_*` / `Py_mod_exec` module pointers and `PyModule_GetDict`
     // borrows in statics; upgrade when extensions create unbounded modules.
     let immortal = ty == d.module_type;
-    let op = new_proxy(value.clone(), ty, size, immortal);
-    PROXIES.with(|m| m.borrow_mut().insert(bits, op as usize));
+    let op = if matches!(value.kind(), ValueKind::PyInstance(_)) {
+        // `Py_TYPE(instance)` is its class: `PyType_GetFlags(Py_TYPE(o))` backs
+        // `PyLong_Check` & co. for subclasses and `PyExceptionInstance_Check`,
+        // and `PyErr_SetObject(Py_TYPE(e), e)` must find the class again. The
+        // proxy keeps the class proxy alive, as an instance does its type.
+        let class = to_c(&value_class(value));
+        let backing = builtin_value(value);
+        let size = backing
+            .as_bytes()
+            .map(<[u8]>::len)
+            .or_else(|| backing.as_tuple().map(<[Value]>::len))
+            .unwrap_or(0);
+        let op = new_proxy(value.clone(), class.cast(), size, false);
+        // SAFETY: `op` is a fresh proxy.
+        unsafe { anchor(op, (u64::MAX, true), class) };
+        op
+    } else {
+        new_proxy(value.clone(), ty, size, immortal)
+    };
+    PROXIES.with(|m| m.borrow_mut().insert(key, op as usize));
     op
 }
 
@@ -389,9 +425,9 @@ pub(super) fn from_c(op: *mut Head) -> Option<Value> {
                 *p.prefix.value = value;
                 // From now on this proxy is the value's identity (unless an
                 // equal-bits value already has one).
-                let bits = p.prefix.value.raw_bits();
+                let key = proxy_key(&p.prefix.value);
                 PROXIES.with(|m| {
-                    m.borrow_mut().entry(bits).or_insert(op as usize);
+                    m.borrow_mut().entry(key).or_insert(op as usize);
                 });
             }
             Value::clone(&p.prefix.value)
@@ -494,12 +530,12 @@ pub(super) unsafe fn dealloc(op: *mut Head) {
     let mut proxy = unsafe { Box::from_raw(proxy_of(op)) };
     // Unregister before anything below runs: releasing children and the value
     // re-enters `to_c`/`dealloc`, so no `PROXIES` borrow may be held across it.
-    let bits = proxy.prefix.value.raw_bits();
+    let key = proxy_key(&proxy.prefix.value);
     HEADS.with(|h| h.borrow_mut().remove(&(op as usize)));
     PROXIES.with(|m| {
         let mut m = m.borrow_mut();
-        if m.get(&bits) == Some(&(op as usize)) {
-            m.remove(&bits);
+        if m.get(&key) == Some(&(op as usize)) {
+            m.remove(&key);
         }
     });
     // Release in dependency order: anchored children first (they may free

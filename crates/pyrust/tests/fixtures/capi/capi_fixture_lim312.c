@@ -627,6 +627,32 @@ FAST(cache_clear) {
     Py_RETURN_NONE;
 }
 
+/* Instances of builtin subclasses and exceptions keep their real type. */
+FAST(kinds_of) {
+    ARGS(1);
+    PyObject *o = args[0];
+    return pack(7, PyBool_FromLong(PyLong_Check(o)), PyBool_FromLong(PyUnicode_Check(o)),
+                PyBool_FromLong(PyTuple_Check(o)), PyBool_FromLong(PyList_Check(o)),
+                PyBool_FromLong(PyDict_Check(o)), PyBool_FromLong(PyBytes_Check(o)),
+                PyBool_FromLong(PyExceptionInstance_Check(o)));
+}
+FAST(as_long_of) { ARGS(1); return status(PyLong_AsLong(args[0])); }
+FAST(as_double_of) {
+    ARGS(1);
+    double v = PyFloat_AsDouble(args[0]);
+    if (v == -1.0 && PyErr_Occurred()) return NULL;
+    return PyFloat_FromDouble(v);
+}
+FAST(type_is) { ARGS(2); return PyBool_FromLong((PyObject *)Py_TYPE(args[0]) == args[1]); }
+FAST(sizes_of) { /* PyTuple_Size / PyList_Size / PyDict_Size / PyBytes_Size, -1 where it fails */
+    ARGS(1);
+    Py_ssize_t t = PyTuple_Size(args[0]), l = PyList_Size(args[0]), d = PyDict_Size(args[0]);
+    PyErr_Clear();
+    Py_ssize_t b = PyBytes_Size(args[0]);
+    PyErr_Clear();
+    return pack(4, PyLong_FromSsize_t(t), PyLong_FromSsize_t(l), PyLong_FromSsize_t(d), PyLong_FromSsize_t(b));
+}
+
 static PyMethodDef methods[] = {
     {"noargs", noargs, METH_NOARGS, "noargs doc"},
     {"identity", identity, METH_VARARGS, NULL},
@@ -641,7 +667,8 @@ static PyMethodDef methods[] = {
     ENTRY(exc_traceback), ENTRY(warn), ENTRY(unraisable), ENTRY(print_ex),
     ENTRY(raise_not_implemented), ENTRY(static_types), ENTRY(reraise),
     ENTRY(type_bits), ENTRY(exc_class_check), ENTRY(cache_set), ENTRY(cache_peek),
-    ENTRY(cache_clear),
+    ENTRY(cache_clear), ENTRY(kinds_of), ENTRY(as_long_of), ENTRY(as_double_of), ENTRY(type_is),
+    ENTRY(sizes_of),
     {"echo", echo, METH_O, NULL},
     {"add", add, METH_VARARGS, NULL},
     {"kw", (PyCFunction)(void (*)(void))kw, METH_VARARGS | METH_KEYWORDS, NULL},

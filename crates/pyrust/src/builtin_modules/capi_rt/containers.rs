@@ -7,7 +7,7 @@
 use std::ffi::{CStr, c_char, c_int};
 use std::ptr::null_mut;
 
-use super::bridge::{Head, Slot, anchor, decref, from_c, to_c};
+use super::bridge::{Head, Slot, anchor, builtin_value, decref, from_c, to_c};
 use super::errors::set_pyerror;
 use super::lend::{entry, entry_interp};
 use crate::ast::BinaryOp;
@@ -41,9 +41,14 @@ pub(super) fn arg(op: Obj) -> Result<Value> {
     from_c(op).ok_or_else(bad_internal_call)
 }
 
-/// [`arg`] restricted to values accepted by `is` (exact `list` / `dict`).
+/// [`arg`] restricted to values accepted by `is` (`list` / `dict`, subclass
+/// instances included, as the builtin value behind them).
 pub(super) fn typed(op: Obj, is: fn(&Value) -> bool) -> Result<Value> {
-    arg(op).ok().filter(is).ok_or_else(bad_internal_call)
+    arg(op)
+        .ok()
+        .map(|v| builtin_value(&v))
+        .filter(is)
+        .ok_or_else(bad_internal_call)
 }
 
 /// A *borrowed* pointer to `child`, kept alive by the proxy `parent` while it

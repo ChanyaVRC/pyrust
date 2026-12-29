@@ -337,10 +337,13 @@ pub unsafe extern "C" fn Py_NewRef(op: *mut PyObject) -> *mut PyObject {
 /// `op` must be an object whose count just reached zero.
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn _Py_Dealloc(op: *mut PyObject) {
-    // SAFETY: every live object has a type object; static types stay valid.
+    // SAFETY: every live object has a type object.
     let ty = unsafe { (*op).ob_type.get() };
-    if let Some(dealloc) = unsafe { (*ty).tp_dealloc } {
-        // SAFETY: `tp_dealloc` of `ty` accepts its instances.
+    if !is_static_type(ty) {
+        // An instance of a Python class: its type is a class proxy.
+        pyrust_proxy_dealloc(op);
+    } else if let Some(dealloc) = unsafe { (*ty).tp_dealloc } {
+        // SAFETY: `tp_dealloc` of the static type `ty` accepts its instances.
         unsafe { dealloc(op) };
     }
 }
@@ -350,14 +353,11 @@ pub extern "C" fn Py_IsInitialized() -> c_int {
     host().is_some() as c_int
 }
 
-/// The static types read their own `tp_flags`; every other type (a class
-/// proxy, which is not a full `PyTypeObject`) asks the host.
-///
-/// # Safety
-/// `ty` must point to a valid type object.
-#[unsafe(no_mangle)]
-pub unsafe extern "C" fn PyType_GetFlags(ty: *mut PyTypeObject) -> c_ulong {
-    let statics = [
+/// Whether `ty` is one of the shim's own static types. Any other `ob_type` is
+/// a class proxy (the type of an instance of a Python class), which is only the
+/// 24-byte head of a proxy and not a full `PyTypeObject`.
+fn is_static_type(ty: *mut PyTypeObject) -> bool {
+    [
         PyBaseObject_Type.get(),
         PyType_Type.get(),
         PyLong_Type.get(),
@@ -372,8 +372,17 @@ pub unsafe extern "C" fn PyType_GetFlags(ty: *mut PyTypeObject) -> c_ulong {
         NoneType.get(),
         NotImplementedType.get(),
         PyModuleDef_Type.get(),
-    ];
-    if statics.contains(&ty) {
+    ]
+    .contains(&ty)
+}
+
+/// The static types read their own `tp_flags`; a class proxy asks the host.
+///
+/// # Safety
+/// `ty` must point to a valid type object.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn PyType_GetFlags(ty: *mut PyTypeObject) -> c_ulong {
+    if is_static_type(ty) {
         // SAFETY: a static type is a full `PyTypeObject`.
         unsafe { (*ty).tp_flags }
     } else {
