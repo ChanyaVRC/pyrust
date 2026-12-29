@@ -18,10 +18,18 @@ use crate::interpreter::SavedGil;
 thread_local! {
     static ACTIVE_INTERP: Cell<*mut Interpreter> = const { Cell::new(std::ptr::null_mut()) };
     /// One entry per `PyEval_SaveThread` of this thread that was not restored
-    /// yet: the interpreter that was lent, and the released GIL.
+    /// yet: the interpreter that was lent, the released GIL and the pending
+    /// C-API exception (per thread in CPython, shared here while the GIL is held).
     #[cfg(feature = "capi")]
-    static SAVED: RefCell<Vec<(*mut Interpreter, Option<SavedGil>)>> = const { RefCell::new(Vec::new()) };
+    static SAVED: RefCell<Vec<SavedFrame>> = const { RefCell::new(Vec::new()) };
 }
+
+#[cfg(feature = "capi")]
+type SavedFrame = (
+    *mut Interpreter,
+    Option<SavedGil>,
+    super::errors::SavedState,
+);
 
 /// Restores the previously lent pointer on drop, so unwinding out of `f` in
 /// [`lend`] cannot leave a dangling pointer published.
@@ -72,11 +80,13 @@ pub(super) fn save_thread() -> bool {
     if ptr.is_null() {
         return false;
     }
+    // Before the GIL goes: the pending exception is this thread's, not the next one's.
+    let error = super::errors::take_saved_state();
     // SAFETY: as in `with_active_interp`: the `lend` frame owning the
     // `&mut Interpreter` is blocked in this C call on this thread.
     let saved = unsafe { (*ptr).save_gil() };
     ACTIVE_INTERP.with(|c| c.set(std::ptr::null_mut()));
-    SAVED.with(|s| s.borrow_mut().push((ptr, saved)));
+    SAVED.with(|s| s.borrow_mut().push((ptr, saved, error)));
     true
 }
 
@@ -84,12 +94,13 @@ pub(super) fn save_thread() -> bool {
 /// [`save_thread`] and lends its interpreter again. `false` if none is pending.
 #[cfg(feature = "capi")]
 pub(super) fn restore_thread() -> bool {
-    let Some((ptr, saved)) = SAVED.with(|s| s.borrow_mut().pop()) else {
+    let Some((ptr, saved, error)) = SAVED.with(|s| s.borrow_mut().pop()) else {
         return false;
     };
     let released = saved.is_some();
     drop(saved); // blocks until this thread owns the GIL again
     ACTIVE_INTERP.with(|c| c.set(ptr));
+    super::errors::restore_saved_state(error);
     if released {
         with_active_interp(Interpreter::sync_vm_hooks_flags);
     }

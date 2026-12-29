@@ -22,6 +22,28 @@ m.set_flag(True)
 waiter.join()
 print("wait_flag", result)
 
+# The exception a thread set before giving the GIL up stays its own: another
+# thread's successful C call must not see it, and the owner gets it back.
+m.set_flag(False)
+errors = []
+
+
+def raiser():
+    try:
+        m.err_then_wait()
+    except BaseException as e:
+        errors.append((type(e).__name__, str(e)))
+
+
+raiser_thread = threading.Thread(target=raiser)
+raiser_thread.start()
+while not m.is_ready():
+    time.sleep(0.001)
+print("other thread call", m.add_checked((2, 3)))
+m.set_flag(True)
+raiser_thread.join()
+print("owner error", errors)
+
 # Four threads in C at once, each with its own saved GIL.
 totals = {}
 
