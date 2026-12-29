@@ -130,6 +130,12 @@ jobs:
           echo "$names" | grep -qx pyrust_capi_init
           test "$(echo "$names" | grep -E '^_?Py' | sort)" = "$want"
 
+      # One targeted test binary: it builds only the `capi` flavour of the
+      # `pyrust` binary (no unit-test harness, so no second ~8.5 GB rustc) and
+      # finds the shim built above next to it in target/debug.
+      - name: Test C-API shim bootstrap (--features capi)
+        run: cargo test -p pyrust --features capi --test capi_loader_bootstrap --jobs 1 -- --test-threads=2
+
       # `cargo test` rebuilds the `pyrust` binary (dev-dependency feature
       # unification) next to its unit-test harness, and each of those two
       # rustc processes peaks at ~8.5 GB on Linux. Built in parallel they
