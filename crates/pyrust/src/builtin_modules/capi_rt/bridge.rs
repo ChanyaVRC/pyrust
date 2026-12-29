@@ -60,6 +60,9 @@ struct Prefix {
     text: Option<Box<[u8]>>,
     /// Items of a `PyTuple_New` tuple until its first conversion back.
     building: Option<Vec<Value>>,
+    /// `PyBytes_FromStringAndSize(NULL, n)`: `text` is the buffer C fills in
+    /// until the first conversion back turns it into the `bytes` value.
+    bytes_building: bool,
 }
 
 #[repr(C)]
@@ -110,6 +113,7 @@ fn new_proxy(value: Value, ty: *mut c_void, size: usize, immortal: bool) -> *mut
             anchors: FxHashSet::default(),
             text: None,
             building: None,
+            bytes_building: false,
         },
         head: Head {
             ob_refcnt: Cell::new(if immortal { IMMORTAL_REFCNT } else { 1 }),
@@ -234,6 +238,12 @@ impl PrefixView<'_> {
         self.prefix.building.as_mut()
     }
 
+    /// The writable buffer and length of a `bytes` still being filled by C.
+    pub(super) fn building_bytes(&mut self) -> Option<(*mut u8, usize)> {
+        let len = self.prefix.text.as_ref()?.len() - 1;
+        self.prefix.bytes_building.then(|| (self.text(), len))
+    }
+
     /// Items of a tuple (finished or under construction).
     pub(super) fn items(&self) -> Option<&[Value]> {
         self.prefix
@@ -352,9 +362,20 @@ pub(super) fn from_c(op: *mut Head) -> Option<Value> {
     // SAFETY: `is_proxy` just vouched for `op`.
     Some(unsafe {
         with_prefix(op, |p| {
-            if let Some(items) = p.prefix.building.take() {
-                *p.prefix.value = Value::tuple(items);
-                // From now on this proxy is the tuple's identity (unless an
+            let finished = match p.prefix.building.take() {
+                Some(items) => Some(Value::tuple(items)),
+                None if p.prefix.bytes_building => {
+                    p.prefix.bytes_building = false;
+                    p.prefix
+                        .text
+                        .as_ref()
+                        .map(|t| Value::bytes(t[..t.len() - 1].to_vec()))
+                }
+                None => None,
+            };
+            if let Some(value) = finished {
+                *p.prefix.value = value;
+                // From now on this proxy is the value's identity (unless an
                 // equal-bits value already has one).
                 let bits = p.prefix.value.raw_bits();
                 PROXIES.with(|m| {
@@ -364,6 +385,28 @@ pub(super) fn from_c(op: *mut Head) -> Option<Value> {
             Value::clone(&p.prefix.value)
         })
     })
+}
+
+/// A new `PyBytes_FromStringAndSize(NULL, len)` proxy: a zeroed buffer C writes
+/// through `PyBytes_AsString`, frozen into the `bytes` value on first use.
+pub(super) fn new_building_bytes(len: usize) -> *mut Head {
+    let op = new_proxy(Value::none(), data().bytes_type, len, false);
+    // SAFETY: `op` is a fresh proxy.
+    unsafe {
+        with_prefix(op, |p| {
+            p.prefix.text = Some(vec![0; len + 1].into_boxed_slice());
+            p.prefix.bytes_building = true;
+        })
+    };
+    op
+}
+
+/// The buffer and length of `op` while it is a `bytes` still being filled.
+pub(super) fn building_bytes(op: *mut Head) -> Option<(*mut u8, usize)> {
+    // SAFETY: `is_proxy` vouches for `op`.
+    is_proxy(op)
+        .then(|| unsafe { with_prefix(op, |p| p.building_bytes()) })
+        .flatten()
 }
 
 /// A new `PyTuple_New(size)` proxy whose items are filled by `PyTuple_SetItem`.

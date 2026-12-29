@@ -14,7 +14,8 @@ use pyrust_core::PyErrorKind;
 
 use super::abi::HostVTable;
 use super::bridge::{
-    Head, decref, from_c, is_proxy_of_type, new_building_tuple, to_c, tuple_type, with_prefix,
+    Head, building_bytes, decref, from_c, is_proxy_of_type, new_building_bytes, new_building_tuple,
+    to_c, tuple_type, with_prefix,
 };
 use super::containers;
 use super::errors::{
@@ -375,12 +376,11 @@ extern "C" fn bytes_from_string_and_size(s: *const c_char, size: isize) -> Obj {
             );
             return null_mut();
         };
-        let data = if s.is_null() {
-            vec![0; len]
-        } else {
-            // SAFETY: C guarantees `size` readable bytes at `s`.
-            unsafe { std::slice::from_raw_parts(s.cast::<u8>(), len) }.to_vec()
-        };
+        if s.is_null() {
+            return new_building_bytes(len);
+        }
+        // SAFETY: C guarantees `size` readable bytes at `s`.
+        let data = unsafe { std::slice::from_raw_parts(s.cast::<u8>(), len) }.to_vec();
         to_c(&Value::bytes(data))
     })
 }
@@ -402,6 +402,10 @@ fn expect_bytes(op: Obj) -> bool {
 
 extern "C" fn bytes_as_string(op: Obj) -> *mut c_char {
     entry(null_mut(), || {
+        // C fills a `PyBytes_FromStringAndSize(NULL, n)` buffer through this.
+        if let Some((text, _)) = building_bytes(op) {
+            return text.cast();
+        }
         if !expect_bytes(op) {
             return null_mut();
         }
@@ -412,6 +416,9 @@ extern "C" fn bytes_as_string(op: Obj) -> *mut c_char {
 
 extern "C" fn bytes_size(op: Obj) -> isize {
     entry(-1, || {
+        if let Some((_, len)) = building_bytes(op) {
+            return len as isize;
+        }
         if !expect_bytes(op) {
             return -1;
         }

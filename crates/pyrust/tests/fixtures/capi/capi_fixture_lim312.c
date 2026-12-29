@@ -574,6 +574,22 @@ static PyObject *late_module(PyObject *self, PyObject *unused) {
                 PyBool_FromLong(self == g_mod), PyBool_FromLong(PyModule_GetDict(g_mod) == g_mod_dict));
 }
 
+/* PyBytes_FromStringAndSize(NULL, n) is filled in place through PyBytes_AsString. */
+static PyObject *filled_bytes(PyObject *self, PyObject *arg) {
+    char *src = PyBytes_AsString(arg);
+    if (src == NULL) return NULL;
+    Py_ssize_t n = PyBytes_Size(arg);
+    PyObject *b = PyBytes_FromStringAndSize(NULL, n);
+    if (b == NULL) return NULL;
+    char *dst = PyBytes_AsString(b);
+    if (dst == NULL || PyBytes_Size(b) != n) {
+        Py_DECREF(b);
+        return NULL;
+    }
+    memcpy(dst, src, (size_t)n);
+    return b;
+}
+
 static PyMethodDef methods[] = {
     {"noargs", noargs, METH_NOARGS, "noargs doc"},
     {"identity", identity, METH_VARARGS, NULL},
@@ -607,6 +623,7 @@ static PyMethodDef methods[] = {
     {"version", version, METH_NOARGS, NULL},
     {"module_info", module_info, METH_NOARGS, NULL},
     {"late_module", late_module, METH_NOARGS, NULL},
+    {"filled_bytes", filled_bytes, METH_O, NULL},
     {NULL, NULL, 0, NULL}};
 
 static int exec_module(PyObject *m) {
