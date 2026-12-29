@@ -167,6 +167,28 @@ fn gil_release_and_interpreter_state_match_cpython() {
     });
 }
 
+/// Importing between `PyEval_SaveThread` and `PyEval_RestoreThread` is a broken
+/// extension; the host stops it with a fatal error instead of racing on its tables.
+#[cfg(feature = "capi")]
+#[test]
+fn import_without_the_gil_is_fatal() {
+    let dir = scratch("import_unlocked");
+    build_extension(&dir, "capi_fixture_gil", EXT_SUFFIX);
+    let out = Command::new(env!("CARGO_BIN_EXE_pyrust"))
+        .arg("-c")
+        .arg("import sys; sys.path.insert(0, sys.argv[1]); import capi_fixture_gil as m; m.import_unlocked('json')")
+        .arg(&dir)
+        .output()
+        .unwrap();
+    let _ = std::fs::remove_dir_all(&dir);
+    assert!(!out.status.success());
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    assert!(
+        stderr.contains("Fatal Python error: C-API function called without the GIL"),
+        "{stderr}"
+    );
+}
+
 #[cfg(feature = "capi")]
 #[test]
 fn import_number_encode_and_intern_match_cpython() {

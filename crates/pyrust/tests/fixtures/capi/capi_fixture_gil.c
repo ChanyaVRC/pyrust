@@ -72,6 +72,16 @@ static PyObject *add_checked(PyObject *self, PyObject *arg) {
     return PyLong_FromLong(PyLong_AsLong(PyTuple_GetItem(arg, 0)) + PyLong_AsLong(PyTuple_GetItem(arg, 1)));
 }
 
+/* A broken extension: imports without the GIL. Only the abort test calls this (CPython crashes). */
+static PyObject *import_unlocked(PyObject *self, PyObject *name) {
+    const char *s = PyUnicode_AsUTF8AndSize(name, NULL);
+    if (s == NULL) return NULL;
+    PyThreadState *ts = PyEval_SaveThread();
+    PyObject *mod = PyImport_ImportModule(s);
+    PyEval_RestoreThread(ts);
+    return mod;
+}
+
 /* PyGILState_Ensure while the GIL is held: LOCKED, and release is a no-op. */
 static PyObject *ensure_held(PyObject *self, PyObject *unused) {
     PyGILState_STATE st = PyGILState_Ensure();
@@ -101,7 +111,7 @@ static PyMethodDef methods[] = {
     ENTRY(sum_unlocked, METH_O), ENTRY(wait_flag, METH_NOARGS), ENTRY(set_flag, METH_O),
     ENTRY(ensure_held, METH_NOARGS), ENTRY(ensure_after_save, METH_NOARGS),
     ENTRY(interp_id, METH_NOARGS), ENTRY(err_then_wait, METH_NOARGS), ENTRY(is_ready, METH_NOARGS),
-    ENTRY(add_checked, METH_O), {NULL, NULL, 0, NULL}};
+    ENTRY(add_checked, METH_O), ENTRY(import_unlocked, METH_O), {NULL, NULL, 0, NULL}};
 
 static PyModuleDef_Slot slots[] = {
     {Py_mod_multiple_interpreters, Py_MOD_PER_INTERPRETER_GIL_SUPPORTED}, {0, NULL}};
