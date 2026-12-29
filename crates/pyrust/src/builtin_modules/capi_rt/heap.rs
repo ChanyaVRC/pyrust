@@ -257,6 +257,16 @@ pub(super) fn type_of_class(class: &Value) -> Option<*mut Head> {
     })
 }
 
+/// Whether `class` is a type of `PyType_FromSpec`: its instances are C structs
+/// that only its `tp_new` can make, so no `object` allocation may stand for one.
+pub(crate) fn is_heap_class(class: &Rc<RefCell<crate::value::PyClass>>) -> bool {
+    HEAP_TYPES.with(|h| {
+        h.borrow()
+            .iter()
+            .any(|t| matches!(t.class.kind(), ValueKind::PyClass(c) if Rc::ptr_eq(c, class)))
+    })
+}
+
 /// `tp_name` of the heap type `owner` (`"module.Name"`).
 pub(super) fn type_name(owner: usize) -> String {
     // SAFETY: `owner` is a type object made by `from_spec`, whose name is leaked.
@@ -479,6 +489,8 @@ fn leak_cstring(text: &str) -> *const c_char {
 /// # Safety
 /// `spec` must be a valid `PyType_Spec`.
 unsafe fn from_spec(interp: &mut Interpreter, spec: *const TypeSpec) -> Result<*mut Head> {
+    // A class made here must never become the `__class__` of a plain instance.
+    let _ = crate::interpreter::FOREIGN_LAYOUT_ANCHOR.set(is_heap_class);
     // SAFETY: caller contract for every dereference below.
     let spec = unsafe { &*spec };
     let full_name = unsafe { cstr(spec.name) };

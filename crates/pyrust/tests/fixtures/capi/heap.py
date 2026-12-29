@@ -64,6 +64,29 @@ class Mixin:
 
 
 show("borrowed method", lambda: Mixin().add(1))
+
+
+def kind(label, f):  # the message names the type differently, so print the class only
+    try:
+        f()
+    except BaseException as e:
+        print(label, "raises", type(e).__name__)
+    else:
+        print(label, "no error")
+
+
+kind("object.__new__", lambda: object.__new__(C))
+
+
+class Empty:
+    __slots__ = ()
+
+
+def forge():
+    Empty().__class__ = C
+
+
+kind("__class__ forgery", forge)
 print("class attr", C.value is C.__dict__["value"], C.get is C.__dict__["get"])
 print("make_raw", m.make_raw(41), m.make_raw(41).add(1), m.peek(m.make_raw(7)), m.peek(c), m.peek(5))
 print("type_info", m.type_info(c), m.type_info(5), m.type_info(m.Plain()), m.type_info("s"))

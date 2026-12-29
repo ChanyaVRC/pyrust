@@ -20,6 +20,10 @@ fn class_has_object_incompatible_layout(class_rc: &Rc<RefCell<PyClass>>) -> bool
     if Rc::ptr_eq(class_rc, &type_class_singleton()) {
         return true;
     }
+    #[cfg(feature = "capi")]
+    if crate::builtin_modules::capi_rt::heap::is_heap_class(class_rc) {
+        return true;
+    }
     let borrowed = class_rc.borrow();
     if matches!(
         borrowed.canonical_tag,

@@ -154,6 +154,13 @@ fn instance_layout_additions(class: &Rc<RefCell<PyClass>>) -> InstanceLayoutAddi
 }
 
 fn is_native_layout_anchor(class: &Rc<RefCell<PyClass>>) -> bool {
+    #[cfg(feature = "capi")]
+    if crate::interpreter::FOREIGN_LAYOUT_ANCHOR
+        .get()
+        .is_some_and(|is_foreign| is_foreign(class))
+    {
+        return true;
+    }
     let borrowed = class.borrow();
     borrowed.canonical_tag.is_some() || borrowed.builtin_exception_name.is_some()
 }
