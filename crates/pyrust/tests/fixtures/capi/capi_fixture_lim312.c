@@ -129,6 +129,31 @@ static PyObject *fetch_restore(PyObject *self, PyObject *unused) {
     return NULL;
 }
 
+/* PyErr_Fetch hands back a normalized instance, as CPython 3.12 does. */
+static PyObject *fetch_unnormalized(PyObject *self, PyObject *unused) {
+    PyObject *t, *v, *tb;
+    PyErr_SetString(PyExc_ValueError, "boom");
+    PyErr_Fetch(&t, &v, &tb);
+    PyObject *name = PyUnicode_FromString("args");
+    PyObject *args = v && name ? PyObject_GetAttr(v, name) : NULL;
+    Py_XDECREF(name);
+    PyObject *res = NULL;
+    if (args) {
+        res = PyTuple_New(3);
+        if (res) {
+            PyTuple_SetItem(res, 0, args); /* steals */
+            args = NULL;
+            PyTuple_SetItem(res, 1, PyBool_FromLong(t == PyExc_ValueError));
+            PyTuple_SetItem(res, 2, PyBool_FromLong(tb == NULL));
+        }
+    }
+    Py_XDECREF(args);
+    Py_XDECREF(t);
+    Py_XDECREF(v);
+    Py_XDECREF(tb);
+    return res;
+}
+
 static PyObject *kind(PyObject *self, PyObject *arg) {
     const char *k = "other";
     if (PyBool_Check(arg)) k = "bool";
@@ -680,6 +705,7 @@ static PyMethodDef methods[] = {
     {"raise_value_error", raise_value_error, METH_O, NULL},
     {"catch_type_error", catch_type_error, METH_O, NULL},
     {"fetch_restore", fetch_restore, METH_NOARGS, NULL},
+    {"fetch_unnormalized", fetch_unnormalized, METH_NOARGS, NULL},
     {"kind", kind, METH_O, NULL},
     {"bigs", bigs, METH_NOARGS, NULL},
     {"as_long_overflow", as_long_overflow, METH_O, NULL},

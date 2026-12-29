@@ -1,8 +1,10 @@
 //! The C-API's "current exception" (`PyErr_*`) and its mapping to [`PyError`].
 //!
-//! State is the unnormalized `(type, value)` pair CPython keeps: an exception
-//! class and whatever the extension passed as its value. It is turned into an
-//! exception instance only when the error leaves C (`take_pyerror`).
+//! State is the unnormalized `(type, value)` pair set by `PyErr_SetString` &
+//! co: an exception class and whatever the extension passed as its value. It
+//! is turned into an exception instance when the error leaves C
+//! (`take_pyerror`) or is fetched (`PyErr_Fetch`, which like CPython 3.12
+//! always returns a normalized instance).
 #![cfg(feature = "capi")]
 
 use std::cell::{Cell, RefCell};
@@ -183,16 +185,35 @@ pub(super) extern "C" fn py_err_fetch(
     value: *mut *mut Head,
     tb: *mut *mut Head,
 ) {
-    entry((), || {
+    entry_interp((), |interp| {
         let taken = PENDING.with(|p| p.borrow_mut().take());
         clear();
-        let (t, v) = match taken {
-            Some(Pending { ty, value }) => (to_c(&ty), to_c(&value)),
-            None => (std::ptr::null_mut(), std::ptr::null_mut()),
+        let (t, v, trace) = match taken {
+            Some(Pending { ty, value }) => match instantiate(interp, ty.clone(), value.clone()) {
+                Ok(exc) => {
+                    let trace = interp
+                        .get_attr(&exc, "__traceback__")
+                        .ok()
+                        .filter(|t| !matches!(t.kind(), ValueKind::None));
+                    (
+                        to_c(&value_class(&exc)),
+                        to_c(&exc),
+                        trace.map_or(std::ptr::null_mut(), |t| to_c(&t)),
+                    )
+                }
+                // The class cannot be instantiated from this value: hand back the
+                // pair as set, as `PyErr_NormalizeException` would leave it.
+                Err(_) => (to_c(&ty), to_c(&value), std::ptr::null_mut()),
+            },
+            None => (
+                std::ptr::null_mut(),
+                std::ptr::null_mut(),
+                std::ptr::null_mut(),
+            ),
         };
         // SAFETY: out-pointers are valid when non-null (C contract).
         unsafe {
-            for (slot, ptr) in [(ty, t), (value, v), (tb, std::ptr::null_mut())] {
+            for (slot, ptr) in [(ty, t), (value, v), (tb, trace)] {
                 if !slot.is_null() {
                     *slot = ptr;
                 }

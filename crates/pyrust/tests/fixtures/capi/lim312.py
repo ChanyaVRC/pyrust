@@ -68,6 +68,7 @@ except ValueError as e:
 show("catch_type_error float", m.catch_type_error, 1.5)
 show("catch_type_error int", m.catch_type_error, 3)
 show("fetch_restore", m.fetch_restore)
+show("fetch_unnormalized", m.fetch_unnormalized)
 for v in (True, 1, 1.5, "s", b"b", (1,), m, None, [1], {}):
     print("kind", repr(v)[:12], m.kind(v))
 show("bigs", m.bigs)
@@ -436,6 +437,7 @@ for i in range(1000):
         m.fetch_restore()
     except KeyError:
         pass
+    m.fetch_unnormalized()
     # Phase 1B: containers, protocol calls, re-entrancy and exceptions. Every
     # object is fresh and every int is outside the small-int cache, so a leaked
     # reference keeps a proxy alive and shows up in `live()`.
