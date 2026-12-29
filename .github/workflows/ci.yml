@@ -135,6 +135,11 @@ jobs:
       - name: Test C-API shim bootstrap (--features capi)
         run: cargo test -p pyrust --features capi --test capi_loader_bootstrap --jobs 1 -- --test-threads=2
 
+      # Real compiled abi3 extensions (needs the shim built above, a C compiler
+      # and the CPython 3.12 headers of the Python set up above).
+      - name: Test compiled C abi3 extensions (--features capi)
+        run: cargo test -p pyrust --features capi --test capi_abi3_e2e --jobs 1 -- --test-threads=2
+
       # `cargo test` rebuilds the `pyrust` binary (dev-dependency feature
       # unification) next to its unit-test harness, and each of those two
       # rustc processes peaks at ~8.5 GB on Linux. Built in parallel they
