@@ -590,6 +590,43 @@ static PyObject *filled_bytes(PyObject *self, PyObject *arg) {
     return b;
 }
 
+/* A container kept in a static (a cache or registry) that Python keeps
+ * mutating while C reads its items as borrowed references. */
+static PyObject *g_cache;
+
+FAST(cache_set) {
+    ARGS(1);
+    PyObject *old = g_cache;
+    g_cache = Py_NewRef(args[0]);
+    Py_XDECREF(old);
+    Py_RETURN_NONE;
+}
+FAST(cache_peek) { /* dict key or list index */
+    ARGS(1);
+    PyObject *item;
+    if (g_cache == NULL) {
+        PyErr_SetString(PyExc_RuntimeError, "no cache");
+        return NULL;
+    }
+    if (PyDict_Check(g_cache)) {
+        item = PyDict_GetItemWithError(g_cache, args[0]);
+    } else {
+        long i = PyLong_AsLong(args[0]);
+        if (i == -1 && PyErr_Occurred()) return NULL;
+        item = PyList_GetItem(g_cache, i);
+    }
+    if (item == NULL) {
+        if (PyErr_Occurred()) return NULL;
+        Py_RETURN_NONE;
+    }
+    return Py_NewRef(item);
+}
+FAST(cache_clear) {
+    ARGS(0);
+    Py_CLEAR(g_cache);
+    Py_RETURN_NONE;
+}
+
 static PyMethodDef methods[] = {
     {"noargs", noargs, METH_NOARGS, "noargs doc"},
     {"identity", identity, METH_VARARGS, NULL},
@@ -603,7 +640,8 @@ static PyMethodDef methods[] = {
     ENTRY(obj_call_noargs), ENTRY(recurse), ENTRY(new_exc), ENTRY(exc_cause),
     ENTRY(exc_traceback), ENTRY(warn), ENTRY(unraisable), ENTRY(print_ex),
     ENTRY(raise_not_implemented), ENTRY(static_types), ENTRY(reraise),
-    ENTRY(type_bits), ENTRY(exc_class_check),
+    ENTRY(type_bits), ENTRY(exc_class_check), ENTRY(cache_set), ENTRY(cache_peek),
+    ENTRY(cache_clear),
     {"echo", echo, METH_O, NULL},
     {"add", add, METH_VARARGS, NULL},
     {"kw", (PyCFunction)(void (*)(void))kw, METH_VARARGS | METH_KEYWORDS, NULL},

@@ -296,6 +296,24 @@ show("filled_bytes empty", m.filled_bytes, b"")
 show("filled_bytes nul", m.filled_bytes, b"a\0b\xff")
 show("filled_bytes str", m.filled_bytes, "s")
 print("filled_bytes use", m.filled_bytes(b"xyz") + b"!", len(m.filled_bytes(b"x" * 300)))
+# Borrowed items of a long-lived container whose slots Python keeps replacing
+# must not pile up: 200 replacements may not leave 200 proxies behind.
+cache_before = live()
+cache_d = {"k": [0]}
+m.cache_set(cache_d)
+for i in range(200):
+    cache_d["k"] = [i, "x"]
+    m.cache_peek("k")
+print("dict cache", m.cache_peek("k"), live() - cache_before < 20)
+cache_l = [[0], [1]]
+m.cache_set(cache_l)
+for i in range(200):
+    cache_l[1] = [i]
+    m.cache_peek(1)
+print("list cache", m.cache_peek(1), live() - cache_before < 20)
+show("cache_peek bad index", m.cache_peek, 9)
+m.cache_clear()
+show("cache_peek cleared", m.cache_peek, 0)
 err = ValueError("again")
 try:
     m.reraise(err)

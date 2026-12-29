@@ -13,7 +13,7 @@ use std::rc::Rc;
 
 use indexmap::IndexMap;
 
-use super::bridge::{Head, decref, from_c, init_exceptions, is_module_def, to_c, with_prefix};
+use super::bridge::{Head, anchor, decref, from_c, init_exceptions, is_module_def, to_c};
 use super::errors::{self, set_named, set_pyerror, take_pyerror};
 use super::lend::{entry_interp, lend};
 use super::loader;
@@ -530,7 +530,7 @@ pub(super) extern "C" fn py_module_get_dict(module: *mut Head) -> *mut Head {
         };
         let child = to_c(&namespace);
         // SAFETY: `module_arg` validated `module` as a module proxy.
-        unsafe { with_prefix(module, |p| p.anchor(child)) }
+        unsafe { anchor(module, (0, false), child) }
     })
 }
 

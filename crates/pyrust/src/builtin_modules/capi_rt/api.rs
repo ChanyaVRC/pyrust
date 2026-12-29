@@ -14,8 +14,8 @@ use pyrust_core::PyErrorKind;
 
 use super::abi::HostVTable;
 use super::bridge::{
-    Head, building_bytes, decref, from_c, is_proxy_of_type, new_building_bytes, new_building_tuple,
-    to_c, tuple_type, with_prefix,
+    Head, anchor, building_bytes, decref, from_c, is_proxy_of_type, new_building_bytes,
+    new_building_tuple, to_c, tuple_type, with_prefix,
 };
 use super::containers;
 use super::errors::{
@@ -472,7 +472,7 @@ extern "C" fn tuple_get_item(op: Obj, index: isize) -> Obj {
         };
         let child = to_c(&item);
         // SAFETY: `with_items` validated `op`.
-        unsafe { with_prefix(op, |p| p.anchor(child)) }
+        unsafe { anchor(op, (index as u64, false), child) }
     })
 }
 

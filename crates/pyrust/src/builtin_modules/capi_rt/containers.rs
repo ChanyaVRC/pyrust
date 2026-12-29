@@ -7,7 +7,7 @@
 use std::ffi::{CStr, c_char, c_int};
 use std::ptr::null_mut;
 
-use super::bridge::{Head, decref, from_c, to_c, with_prefix};
+use super::bridge::{Head, Slot, anchor, decref, from_c, to_c};
 use super::errors::set_pyerror;
 use super::lend::{entry, entry_interp};
 use crate::ast::BinaryOp;
@@ -46,15 +46,15 @@ pub(super) fn typed(op: Obj, is: fn(&Value) -> bool) -> Result<Value> {
     arg(op).ok().filter(is).ok_or_else(bad_internal_call)
 }
 
-/// A *borrowed* pointer to `child`, kept alive by the proxy `parent`.
+/// A *borrowed* pointer to `child`, kept alive by the proxy `parent` while it
+/// sits in `slot`.
 ///
 /// # Safety
 /// `parent` must be a proxy, i.e. the result of [`typed`] / [`arg`] on a
 /// non-singleton.
-unsafe fn borrowed(parent: Obj, child: &Value) -> Obj {
-    let child = to_c(child);
+unsafe fn borrowed(parent: Obj, slot: Slot, child: &Value) -> Obj {
     // SAFETY: caller contract.
-    unsafe { with_prefix(parent, |p| p.anchor(child)) }
+    unsafe { anchor(parent, slot, to_c(child)) }
 }
 
 // ── list ─────────────────────────────────────────────────────────────────────
@@ -82,7 +82,7 @@ pub(super) extern "C" fn list_get_item(op: Obj, index: isize) -> Obj {
             .and_then(|i| list.list_with(|items| items.get(i).cloned()).flatten())
             .ok_or_else(|| PyError::named("IndexError", "list index out of range"))?;
         // SAFETY: `typed` validated `op` as a proxy.
-        Ok(unsafe { borrowed(op, &item) })
+        Ok(unsafe { borrowed(op, (index as u64, false), &item) })
     })
 }
 
@@ -139,7 +139,7 @@ pub(super) extern "C" fn dict_get_item_with_error(op: Obj, key: Obj) -> Obj {
         let (dict, key) = (typed(op, Value::is_dict)?, arg(key)?);
         Ok(match dict_get(interp, &dict, &key)? {
             // SAFETY: `typed` validated `op` as a proxy.
-            Some(value) => unsafe { borrowed(op, &value) },
+            Some(value) => unsafe { borrowed(op, (key.raw_bits(), false), &value) },
             None => null_mut(),
         })
     })
@@ -182,10 +182,10 @@ pub(super) extern "C" fn dict_next(
         unsafe {
             *pos = at as isize + 1;
             if !key.is_null() {
-                *key = borrowed(op, &k);
+                *key = borrowed(op, (k.raw_bits(), true), &k);
             }
             if !value.is_null() {
-                *value = borrowed(op, &v);
+                *value = borrowed(op, (k.raw_bits(), false), &v);
             }
         }
         Ok(1)
