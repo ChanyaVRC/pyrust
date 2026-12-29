@@ -506,6 +506,8 @@ extern "C" fn tuple_set_item(op: Obj, index: isize, item: Obj) -> c_int {
     entry(-1, || {
         if !is_proxy_of_type(op, tuple_type()) {
             set_named("SystemError", "bad argument to internal function");
+            // SAFETY: the reference is stolen on failure too.
+            unsafe { decref(item) };
             return -1;
         }
         let Some(value) = from_c(item) else {
