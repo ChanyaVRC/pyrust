@@ -186,6 +186,10 @@ static PyType_Slot Plain_slots[] = {{Py_tp_doc, (void *)"Plain doc"}, {0, NULL}}
 static PyType_Spec Plain_spec = {"capi_fixture_heap.Plain", sizeof(PyObject), 0,
                                  Py_TPFLAGS_DEFAULT, Plain_slots};
 
+/* basicsize 0 means "the base's size" (sizeof(PyObject) for object): no state, no slots. */
+static PyType_Slot Marker_slots[] = {{0, NULL}};
+static PyType_Spec Marker_spec = {"capi_fixture_heap.Marker", 0, 0, Py_TPFLAGS_DEFAULT, Marker_slots};
+
 static PyType_Slot Bad_slots[] = {{9999, NULL}, {0, NULL}};
 static PyType_Spec Bad_spec = {"capi_fixture_heap.Bad", sizeof(PyObject), 0, Py_TPFLAGS_DEFAULT,
                                Bad_slots};
@@ -302,6 +306,11 @@ static int exec_module(PyObject *m) {
     if (plain == NULL) return -1;
     int rc = PyModule_AddObjectRef(m, "Plain", plain);
     Py_DECREF(plain);
+    if (rc < 0) return -1;
+    PyObject *marker = PyType_FromSpec(&Marker_spec);
+    if (marker == NULL) return -1;
+    rc = PyModule_AddObjectRef(m, "Marker", marker);
+    Py_DECREF(marker);
     if (rc < 0) return -1;
     /* An unknown slot id must fail the spec, not be ignored. */
     PyObject *bad = PyType_FromSpec(&Bad_spec);
