@@ -6,7 +6,8 @@ files with the standard library only and reports, per binary, the Python
 runtime libraries it links, an ABI tier hint, and the Py*/_Py* symbols it needs.
 
 shortcut: PE delay-load imports and Mach-O/ELF32/big-endian are not parsed
-(reported as errors), upgrade when a target wheel needs them.
+(delay-load imports are silently ignored; the other formats are reported as
+errors), upgrade when a target wheel needs them.
 """
 
 import argparse

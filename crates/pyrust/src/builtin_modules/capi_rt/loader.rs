@@ -64,13 +64,7 @@ fn inspect_pe(b: &[u8]) -> Option<ExtensionAbiInfo> {
         0x20B => opt + 112,
         _ => return None,
     };
-    if u32_at(b, dirs - 4)? < 2 {
-        return Some(ExtensionAbiInfo::Abi3OrUnbound);
-    }
-    let import_rva = u32_at(b, dirs + 8)?;
-    if import_rva == 0 {
-        return Some(ExtensionAbiInfo::Abi3OrUnbound);
-    }
+    let n_dirs = u32_at(b, dirs - 4)?;
     let rva_to_off = |rva: usize| -> Option<usize> {
         (0..n_sections).find_map(|i| {
             let s = opt + opt_size + i * 40;
@@ -82,16 +76,29 @@ fn inspect_pe(b: &[u8]) -> Option<ExtensionAbiInfo> {
         })
     };
     let mut info = ExtensionAbiInfo::Abi3OrUnbound;
-    let mut desc = rva_to_off(import_rva)?;
-    // The table ends with an all-zero descriptor; a missing one reads past the file.
-    while u32_at(b, desc + 12)? != 0 || u32_at(b, desc)? != 0 {
-        let name = cstr_at(b, rva_to_off(u32_at(b, desc + 12)?)?)?;
-        match python_dll(&name) {
-            Some(false) => return Some(ExtensionAbiInfo::IncompatiblePythonRuntime(name)),
-            Some(true) => info = ExtensionAbiInfo::Abi3,
-            None => {}
+    // (data directory, descriptor size, offset of the DLL-name RVA): the import
+    // table and the delay-load import table, which load `python312.dll` just as
+    // surely but only at first call.
+    for (dir, stride, name_at) in [(1, 20, 12), (13, 32, 4)] {
+        let rva = if n_dirs > dir {
+            u32_at(b, dirs + dir * 8)?
+        } else {
+            0
+        };
+        if rva == 0 {
+            continue;
         }
-        desc += 20;
+        let mut desc = rva_to_off(rva)?;
+        // Each table ends with an all-zero descriptor; a missing one reads past the file.
+        while u32_at(b, desc + name_at)? != 0 || u32_at(b, desc)? != 0 {
+            let name = cstr_at(b, rva_to_off(u32_at(b, desc + name_at)?)?)?;
+            match python_dll(&name) {
+                Some(false) => return Some(ExtensionAbiInfo::IncompatiblePythonRuntime(name)),
+                Some(true) => info = ExtensionAbiInfo::Abi3,
+                None => {}
+            }
+            desc += stride;
+        }
     }
     Some(info)
 }
@@ -145,6 +152,20 @@ fn inspect_elf(b: &[u8]) -> Option<ExtensionAbiInfo> {
     Some(info)
 }
 
+/// The `cpython-3XY` / `cp3XY` tag in a file name such as
+/// `m.cpython-312-x86_64-linux-gnu.so` or `m.cp312-win_amd64.pyd`: such a build
+/// targets the full CPython ABI, whatever its dependency list says.
+fn version_tag(path: &Path) -> Option<String> {
+    let name = path.file_name()?.to_str()?.to_ascii_lowercase();
+    name.split('.').skip(1).find_map(|part| {
+        let rest = part
+            .strip_prefix("cpython-3")
+            .or_else(|| part.strip_prefix("cp3"))?;
+        rest.starts_with(|c: char| c.is_ascii_digit())
+            .then(|| part.to_string())
+    })
+}
+
 /// Classify an extension binary from its bytes; never panics on bad input.
 pub(crate) fn inspect_extension_bytes(b: &[u8]) -> Result<ExtensionAbiInfo, String> {
     let (kind, parsed) = match b.get(..4) {
@@ -155,7 +176,12 @@ pub(crate) fn inspect_extension_bytes(b: &[u8]) -> Result<ExtensionAbiInfo, Stri
             | [0xFE, 0xED, 0xFA, 0xCF]
             | [0xCA, 0xFE, 0xBA, 0xBE]
             | [0xBE, 0xBA, 0xFE, 0xCA],
-        ) => ("Mach-O", Some(ExtensionAbiInfo::MachO)),
+        ) => {
+            // shortcut: `LC_LOAD_DYLIB` is not parsed, so a Mach-O linked against
+            // a versioned `libpython3.X.dylib` is not rejected here; upgrade
+            // when a macOS wheel with such a dependency turns up.
+            ("Mach-O", Some(ExtensionAbiInfo::MachO))
+        }
         _ => return Err("not a PE, ELF or Mach-O file".to_string()),
     };
     parsed.ok_or_else(|| format!("malformed or truncated {kind} file"))
@@ -182,6 +208,14 @@ pub(crate) fn load_init(
     short: &str,
 ) -> Result<unsafe extern "C" fn() -> *mut std::ffi::c_void, String> {
     let prefix = format!("cannot load extension module '{full_name}' from {path}");
+    // A version-tagged build (`.cpython-312-*.so`, `.cp312-*.pyd`) is not abi3
+    // even when it links no libpython (manylinux, macOS), and would read
+    // PyObject internals directly.
+    if let Some(tag) = version_tag(Path::new(path)) {
+        return Err(format!(
+            "{prefix}: the file name is tagged '{tag}', a build for one CPython version that PyRust cannot provide; rebuild it for the stable ABI (abi3)"
+        ));
+    }
     match inspect_extension_file(Path::new(path)) {
         Err(e) => return Err(format!("{prefix}: {e}")),
         Ok(ExtensionAbiInfo::IncompatiblePythonRuntime(rt)) => {
@@ -370,6 +404,56 @@ mod tests {
                 "{dll}"
             );
         }
+    }
+
+    #[test]
+    fn pe_delay_load_python_dll_is_classified() {
+        assert_eq!(
+            inspect(&pe64_delay(&["KERNEL32.dll"], &["python312.dll"])),
+            Ok(IncompatiblePythonRuntime("python312.dll".to_string()))
+        );
+        assert_eq!(
+            inspect(&pe64_delay(&["KERNEL32.dll"], &["python3.dll"])),
+            Ok(Abi3)
+        );
+        assert_eq!(
+            inspect(&pe64_delay(&["python3.dll"], &["USER32.dll"])),
+            Ok(Abi3)
+        );
+        let full = pe64_delay(&["KERNEL32.dll"], &["python312.dll"]);
+        for len in 0..full.len() {
+            assert!(inspect(&full[..len]).is_err(), "{len}");
+        }
+    }
+
+    #[test]
+    fn version_tagged_file_names_are_found() {
+        for name in [
+            "m.cpython-312-x86_64-linux-gnu.so",
+            "m.cpython-39-darwin.so",
+            "dir/m.CP312-win_amd64.pyd",
+            "m.cp39-win32.pyd",
+        ] {
+            assert!(version_tag(Path::new(name)).is_some(), "{name}");
+        }
+        for name in [
+            "m.abi3.so",
+            "m.pyd",
+            "m.so",
+            "cp312.pyd",
+            "cpython-312/m.so",
+            "m.cpx.so",
+        ] {
+            assert_eq!(version_tag(Path::new(name)), None, "{name}");
+        }
+    }
+
+    #[cfg(feature = "capi")]
+    #[test]
+    fn version_tagged_extension_is_refused_before_it_is_read() {
+        let err = load_init("m", "missing/m.cpython-312-x86_64-linux-gnu.so", "m").unwrap_err();
+        assert!(err.contains("rebuild it for the stable ABI"), "{err}");
+        assert!(err.contains("cpython-312-x86_64-linux-gnu"), "{err}");
     }
 
     #[test]

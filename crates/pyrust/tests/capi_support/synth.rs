@@ -8,10 +8,18 @@ fn put(buf: &mut [u8], off: usize, bytes: &[u8]) {
 
 /// PE32+ whose import table names exactly `dlls`.
 pub fn pe64(dlls: &[&str]) -> Vec<u8> {
+    pe64_delay(dlls, &[])
+}
+
+/// PE32+ whose import table names `dlls` and whose delay-load import table
+/// (data directory 13) names `delayed`.
+pub fn pe64_delay(dlls: &[&str], delayed: &[&str]) -> Vec<u8> {
     const SECTION_VA: u32 = 0x1000;
     const RAW: usize = 0x200;
     let table_len = (dlls.len() + 1) * 20;
-    let raw_len = table_len + dlls.iter().map(|d| d.len() + 1).sum::<usize>();
+    let delay_len = (delayed.len() + 1) * 32;
+    let names_len: usize = dlls.iter().chain(delayed).map(|d| d.len() + 1).sum();
+    let raw_len = table_len + delay_len + names_len;
     let mut b = vec![0u8; RAW + raw_len];
     put(&mut b, 0, b"MZ");
     put(&mut b, 0x3C, &0x40u32.to_le_bytes());
@@ -24,18 +32,28 @@ pub fn pe64(dlls: &[&str]) -> Vec<u8> {
     put(&mut b, opt + 108, &16u32.to_le_bytes()); // data directory count
     put(&mut b, opt + 120, &SECTION_VA.to_le_bytes()); // import directory RVA
     put(&mut b, opt + 124, &(table_len as u32).to_le_bytes());
+    if !delayed.is_empty() {
+        let delay_rva = SECTION_VA + table_len as u32;
+        put(&mut b, opt + 216, &delay_rva.to_le_bytes()); // delay-load directory RVA
+        put(&mut b, opt + 220, &(delay_len as u32).to_le_bytes());
+    }
     let sec = opt + 240;
     put(&mut b, sec, b".idata");
     put(&mut b, sec + 8, &(raw_len as u32).to_le_bytes());
     put(&mut b, sec + 12, &SECTION_VA.to_le_bytes());
     put(&mut b, sec + 16, &(raw_len as u32).to_le_bytes());
     put(&mut b, sec + 20, &(RAW as u32).to_le_bytes());
-    let mut name_off = table_len;
-    for (i, dll) in dlls.iter().enumerate() {
-        let name_rva = SECTION_VA + name_off as u32;
-        put(&mut b, RAW + i * 20 + 12, &name_rva.to_le_bytes());
-        put(&mut b, RAW + name_off, dll.as_bytes());
-        name_off += dll.len() + 1;
+    let mut name_off = table_len + delay_len;
+    // (table offset, descriptor size, offset of the name RVA, DLL names)
+    for (table, stride, name_at, names) in [(0, 20, 12, dlls), (table_len, 32, 4, delayed)] {
+        for (i, dll) in names.iter().enumerate() {
+            let name_rva = SECTION_VA + name_off as u32;
+            let desc = RAW + table + i * stride;
+            put(&mut b, desc, &1u32.to_le_bytes()); // non-zero first field
+            put(&mut b, desc + name_at, &name_rva.to_le_bytes());
+            put(&mut b, RAW + name_off, dll.as_bytes());
+            name_off += dll.len() + 1;
+        }
     }
     b
 }
