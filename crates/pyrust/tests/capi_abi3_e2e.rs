@@ -175,6 +175,14 @@ fn import_number_encode_and_intern_match_cpython() {
     });
 }
 
+#[cfg(feature = "capi")]
+#[test]
+fn heap_type_and_cmethod_match_cpython() {
+    assert_matches_cpython("capi_fixture_heap", EXT_SUFFIX, "heap.py", |ext| {
+        ext.parent().unwrap().to_path_buf()
+    });
+}
+
 /// The layouts the shim reproduces (`PyObject`, `PyTypeObject`, `PyModuleDef`,
 /// `PyMethodDef`) are `CHECK`ed at compile time against the real 3.12 headers:
 /// compiling the probe is the assertion.

@@ -8,7 +8,7 @@
 // (`PyTypeObject *`), `Str` (`const char *`) and `Def` (`PyModuleDef *`).
 
 /// Bumped whenever the vtable, `ShimData` or the exported data changes.
-pub const SHIM_ABI_VERSION: u32 = 6;
+pub const SHIM_ABI_VERSION: u32 = 7;
 
 /// The `PyExc_*` variables, in the order of [`ShimData::exc`]; the host looks
 /// each up in `builtins` by the name after `PyExc_`.
@@ -225,6 +225,19 @@ macro_rules! capi_table_entries {
     fn PyImport_Import => py_import_import(name: Obj) -> Obj, uninit: ptr::null_mut();
     fn PyImport_ImportModule => py_import_import_module(name: Str) -> Obj, uninit: ptr::null_mut();
     fn PyTraceBack_Print => py_traceback_print(tb: Obj, file: Obj) -> c_int, uninit: -1;
+
+    fn PyType_FromSpec => py_type_from_spec(spec: *mut c_void) -> Obj, uninit: ptr::null_mut();
+    fn PyType_GetSlot => py_type_get_slot(ty: Obj, slot: c_int) -> *mut c_void, uninit: ptr::null_mut();
+    fn PyType_GetName => py_type_get_name(ty: Obj) -> Obj, uninit: ptr::null_mut();
+    fn PyType_GetQualName => py_type_get_qual_name(ty: Obj) -> Obj, uninit: ptr::null_mut();
+    fn PyType_IsSubtype => py_type_is_subtype(a: Obj, b: Obj) -> c_int, uninit: 0;
+    fn PyType_GenericAlloc => py_type_generic_alloc(ty: Obj, nitems: isize) -> Obj, uninit: ptr::null_mut();
+    fn PyType_GenericNew => py_type_generic_new(ty: Obj, args: Obj, kwargs: Obj) -> Obj,
+        uninit: ptr::null_mut();
+    fn PyCMethod_New => py_cmethod_new(ml: *mut c_void, slf: Obj, module: Obj, cls: Obj) -> Obj,
+        uninit: ptr::null_mut();
+    fn PyObject_Malloc => py_object_malloc(size: usize) -> *mut c_void, uninit: ptr::null_mut();
+    fn PyObject_Free => py_object_free(p: *mut c_void) -> (), uninit: ();
 
     // Not CPython symbols: `tp_dealloc` of every type above, and the flags of
     // a class that is not one of the shim's static types.

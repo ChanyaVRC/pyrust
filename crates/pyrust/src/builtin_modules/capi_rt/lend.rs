@@ -7,7 +7,9 @@
 //!     interpreter it is itself running; a callback that releases the GIL
 //!     cannot observe another thread's pointer.
 
-use std::cell::{Cell, RefCell};
+use std::cell::Cell;
+#[cfg(feature = "capi")]
+use std::cell::RefCell;
 
 use crate::interpreter::Interpreter;
 #[cfg(feature = "capi")]
@@ -39,7 +41,13 @@ impl Drop for Restore {
 pub(crate) fn lend<R>(interp: &mut Interpreter, f: impl FnOnce() -> R) -> R {
     let prev = ACTIVE_INTERP.with(|c| c.replace(interp as *mut Interpreter));
     let _restore = Restore(prev);
-    f()
+    // C objects whose Rust wrapper died are released here, where C may run.
+    #[cfg(feature = "capi")]
+    super::heap::flush_pending();
+    let result = f();
+    #[cfg(feature = "capi")]
+    super::heap::flush_pending();
+    result
 }
 
 /// Whether this thread is between `PyEval_SaveThread` and `PyEval_RestoreThread`.

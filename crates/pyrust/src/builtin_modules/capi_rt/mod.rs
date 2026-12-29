@@ -12,6 +12,8 @@ mod containers;
 mod errors;
 #[cfg(feature = "capi")]
 mod gil;
+#[cfg(feature = "capi")]
+pub(crate) mod heap;
 pub(crate) mod lend;
 pub(crate) mod loader;
 #[cfg(feature = "capi")]
