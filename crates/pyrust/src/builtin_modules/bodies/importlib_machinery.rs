@@ -465,7 +465,7 @@ fn exc_class(name: &str) -> Result<Value> {
 }
 
 /// `raise <class_name>(*args, name=..., path=...)` for an `ImportError`.
-fn import_error(
+pub(crate) fn import_error(
     interp: &mut Interpreter,
     message: impl Into<String>,
     name: Option<Value>,

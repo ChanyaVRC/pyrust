@@ -813,7 +813,7 @@ pub(super) fn sourceless_get_code(
 
 // ── `ExtensionFileLoader` ────────────────────────────────────────────────────
 
-/// PyRust cannot load CPython extension modules.
+/// `ImportError` for an extension module PyRust cannot load (see `capi_rt::loader`).
 pub(super) fn extension_unsupported(
     interp: &mut Interpreter,
     this: &Value,
@@ -824,12 +824,11 @@ pub(super) fn extension_unsupported(
         Err(error) => return error,
     };
     let path = get_attr_opt(interp, this, "path").ok().flatten();
-    import_error(
-        interp,
-        format!("extension module loading is not supported for {repr}"),
-        Some(name),
-        path,
-    )
+    let message = crate::builtin_modules::capi_rt::loader::refusal(
+        &repr,
+        path.as_ref().and_then(Value::as_str),
+    );
+    import_error(interp, message, Some(name), path)
 }
 
 pub(super) fn extension_is_package(interp: &mut Interpreter, this: &Value) -> Result<Value> {

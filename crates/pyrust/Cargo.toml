@@ -7,6 +7,10 @@ edition = "2024"
 name = "pyrust"
 path = "src/main.rs"
 
+[features]
+# C-API shim bootstrap for `ExtensionFileLoader` (Phase 0C); off by default.
+capi = []
+
 [dependencies]
 bzip2 = "0.6.1"
 getrandom = "0.2"
