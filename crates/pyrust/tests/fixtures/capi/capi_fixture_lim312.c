@@ -555,6 +555,25 @@ FAST(type_bits) { /* HEAPTYPE, then the *_SUBCLASS bits */
 }
 FAST(exc_class_check) { ARGS(1); return PyBool_FromLong(PyExceptionClass_Check(args[0])); }
 
+/* Module pointers kept in statics past `Py_mod_exec`, as extensions do. */
+static PyObject *g_mod, *g_mod_dict;
+
+/* Uses the module and dict pointers saved by `exec_module`, long after init. */
+static PyObject *late_module(PyObject *self, PyObject *unused) {
+    PyObject *value = PyLong_FromLong(1234567), *extra = PyLong_FromLong(7654321);
+    PyObject *answer_key = PyUnicode_FromString("ANSWER"), *dict_key = PyUnicode_FromString("VIA_DICT");
+    if (value == NULL || extra == NULL || answer_key == NULL || dict_key == NULL) return NULL;
+    int rc = PyModule_AddObjectRef(g_mod, "LATE", value);
+    int rc2 = PyDict_SetItem(g_mod_dict, dict_key, extra);
+    PyObject *answer = Py_XNewRef(PyDict_GetItemWithError(g_mod_dict, answer_key)); /* borrowed */
+    Py_DECREF(value);
+    Py_DECREF(extra);
+    Py_DECREF(answer_key);
+    Py_DECREF(dict_key);
+    return pack(5, PyLong_FromLong(rc), PyLong_FromLong(rc2), answer,
+                PyBool_FromLong(self == g_mod), PyBool_FromLong(PyModule_GetDict(g_mod) == g_mod_dict));
+}
+
 static PyMethodDef methods[] = {
     {"noargs", noargs, METH_NOARGS, "noargs doc"},
     {"identity", identity, METH_VARARGS, NULL},
@@ -587,9 +606,12 @@ static PyMethodDef methods[] = {
     {"make_submodule", make_submodule, METH_O, NULL},
     {"version", version, METH_NOARGS, NULL},
     {"module_info", module_info, METH_NOARGS, NULL},
+    {"late_module", late_module, METH_NOARGS, NULL},
     {NULL, NULL, 0, NULL}};
 
 static int exec_module(PyObject *m) {
+    g_mod = m;
+    g_mod_dict = PyModule_GetDict(m); /* borrowed */
     PyObject *answer = PyLong_FromLong(42);
     if (answer == NULL) return -1;
     int rc = PyModule_AddObjectRef(m, "ANSWER", answer);

@@ -320,7 +320,12 @@ pub(super) fn to_c(value: &Value) -> *mut Head {
         unsafe { incref(op) };
         return op;
     }
-    let op = new_proxy(value.clone(), ty, size, false);
+    // shortcut: a module stays alive once handed to C (CPython keeps extension
+    // modules in `sys.modules` for the process), because extensions keep
+    // `PyInit_*` / `Py_mod_exec` module pointers and `PyModule_GetDict`
+    // borrows in statics; upgrade when extensions create unbounded modules.
+    let immortal = ty == d.module_type;
+    let op = new_proxy(value.clone(), ty, size, immortal);
     PROXIES.with(|m| m.borrow_mut().insert(bits, op as usize));
     op
 }

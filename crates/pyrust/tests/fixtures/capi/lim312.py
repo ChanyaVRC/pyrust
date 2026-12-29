@@ -288,6 +288,9 @@ import builtins
 print("type attrs", m.DictType is dict, m.IntType is int)
 show("static_types", m.static_types, 1.5, builtins)
 show("static_types int", m.static_types, 7, builtins)
+show("late_module", m.late_module)
+show("late_module again", m.late_module)
+print("late attrs", m.LATE, m.VIA_DICT)
 err = ValueError("again")
 try:
     m.reraise(err)
@@ -369,6 +372,7 @@ for i in range(1000):
     m.exc_traceback(ValueError(base), fresh_tb(base))
     m.exc_vars()
     m.static_types(1.5, builtins)
+    m.late_module()
     m.type_bits(MyErr)
     m.new_exc("pkg.Loop" + str(i), "doc", None, {"n": base})
     for bad in (lambda: m.recurse(cb_raise, 16), lambda: m.obj_getitem({base: 1}, "gone"),

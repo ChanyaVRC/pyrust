@@ -28,6 +28,9 @@ for v in (5, True, 2**70, "x", None, 1.5):
 for v in (None, [1, 2], 10**30, object()):
     print("refcount_delta", repr(v)[:12], m.refcount_delta(v))
 show("singleton_refcounts_stable", m.singleton_refcounts_stable)
+show("late", m.late)
+show("late again", m.late)
+print("late attr", m.LATE)
 show("churn", m.churn, 1000)
 show("ones", m.ones, 5)
 show("ones 0", m.ones, 0)
@@ -70,6 +73,7 @@ print("counter sees a deliberate leak", live() - before == (1 if hasattr(_imp, "
 before = live()
 for i in range(1000):
     m.churn(3)
+    m.late()
     m.ones(i % 10)
     m.tuple_errors()
     m.type_is_long(i + 10**12)
