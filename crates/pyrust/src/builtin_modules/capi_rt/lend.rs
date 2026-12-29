@@ -7,12 +7,18 @@
 //!     interpreter it is itself running; a callback that releases the GIL
 //!     cannot observe another thread's pointer.
 
-use std::cell::Cell;
+use std::cell::{Cell, RefCell};
 
 use crate::interpreter::Interpreter;
+#[cfg(feature = "capi")]
+use crate::interpreter::SavedGil;
 
 thread_local! {
     static ACTIVE_INTERP: Cell<*mut Interpreter> = const { Cell::new(std::ptr::null_mut()) };
+    /// One entry per `PyEval_SaveThread` of this thread that was not restored
+    /// yet: the interpreter that was lent, and the released GIL.
+    #[cfg(feature = "capi")]
+    static SAVED: RefCell<Vec<(*mut Interpreter, Option<SavedGil>)>> = const { RefCell::new(Vec::new()) };
 }
 
 /// Restores the previously lent pointer on drop, so unwinding out of `f` in
@@ -36,10 +42,69 @@ pub(crate) fn lend<R>(interp: &mut Interpreter, f: impl FnOnce() -> R) -> R {
     f()
 }
 
+/// Whether this thread is between `PyEval_SaveThread` and `PyEval_RestoreThread`.
+#[cfg(feature = "capi")]
+fn gil_released() -> bool {
+    SAVED.with(|s| !s.borrow().is_empty())
+}
+
+/// Prints a fatal diagnostic and aborts (CPython's `Py_FatalError`): the
+/// caller broke a C-API contract that cannot be reported as an exception.
+#[cfg(feature = "capi")]
+pub(super) fn fatal(message: &str) -> ! {
+    eprintln!("Fatal Python error: {message}");
+    std::process::abort()
+}
+
+/// `PyEval_SaveThread`: releases the GIL and hides the interpreter from the
+/// C-API until [`restore_thread`]. `false` outside a PyRust call.
+#[cfg(feature = "capi")]
+pub(super) fn save_thread() -> bool {
+    let ptr = ACTIVE_INTERP.with(Cell::get);
+    if ptr.is_null() {
+        return false;
+    }
+    // SAFETY: as in `with_active_interp`: the `lend` frame owning the
+    // `&mut Interpreter` is blocked in this C call on this thread.
+    let saved = unsafe { (*ptr).save_gil() };
+    ACTIVE_INTERP.with(|c| c.set(std::ptr::null_mut()));
+    SAVED.with(|s| s.borrow_mut().push((ptr, saved)));
+    true
+}
+
+/// `PyEval_RestoreThread`: re-acquires the GIL released by the latest
+/// [`save_thread`] and lends its interpreter again. `false` if none is pending.
+#[cfg(feature = "capi")]
+pub(super) fn restore_thread() -> bool {
+    let Some((ptr, saved)) = SAVED.with(|s| s.borrow_mut().pop()) else {
+        return false;
+    };
+    let released = saved.is_some();
+    drop(saved); // blocks until this thread owns the GIL again
+    ACTIVE_INTERP.with(|c| c.set(ptr));
+    if released {
+        with_active_interp(Interpreter::sync_vm_hooks_flags);
+    }
+    true
+}
+
+/// Whether the GIL is held by this thread inside a PyRust call.
+#[cfg(feature = "capi")]
+pub(super) fn is_active() -> bool {
+    !ACTIVE_INTERP.with(Cell::get).is_null()
+}
+
 /// Panic-safe body of every `extern "C"` host vtable entry: a panic becomes a
 /// pending `SystemError` and `fail` (the entry's error sentinel) is returned.
+/// Calling one without the GIL (after `PyEval_SaveThread`) is fatal: it would
+/// race on the interpreter's reference counts.
 #[cfg(feature = "capi")]
 pub(crate) fn entry<R>(fail: R, f: impl FnOnce() -> R) -> R {
+    if gil_released() {
+        fatal(
+            "C-API function called without the GIL (between PyEval_SaveThread and PyEval_RestoreThread)",
+        );
+    }
     std::panic::catch_unwind(std::panic::AssertUnwindSafe(f)).unwrap_or_else(|_| {
         super::errors::set_named("SystemError", "internal error in the PyRust C-API");
         fail
@@ -118,6 +183,24 @@ mod tests {
             "SystemError"
         );
         assert!(!errors::is_set());
+    }
+
+    /// Between save and restore the interpreter is invisible to the C-API.
+    #[cfg(feature = "capi")]
+    #[test]
+    fn save_thread_hides_the_interpreter_until_restore() {
+        assert!(!save_thread(), "nothing is lent outside `lend`");
+        assert!(!restore_thread());
+        let mut interp = Interpreter::default();
+        let ptr = &mut interp as *mut Interpreter;
+        lend(&mut interp, || {
+            assert!(save_thread());
+            assert!(gil_released() && active().is_null());
+            assert!(with_active_interp(|_| ()).is_none());
+            assert!(restore_thread());
+            assert!(!gil_released() && active() == ptr);
+            assert!(!restore_thread());
+        });
     }
 
     #[test]

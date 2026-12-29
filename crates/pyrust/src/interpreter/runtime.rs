@@ -107,6 +107,8 @@ fn enter_int_max_str_digits_guard(
 
 #[path = "runtime/threading_rt.rs"]
 pub(crate) mod threading_rt;
+#[cfg(feature = "capi")]
+pub(crate) use threading_rt::SavedGil;
 pub(crate) use threading_rt::{
     GilState, NativeLock, current_os_native_id, current_os_thread_ident,
     current_thread_is_daemon_worker,

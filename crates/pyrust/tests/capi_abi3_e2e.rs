@@ -159,6 +159,14 @@ fn multi_phase_lim312_module_matches_cpython() {
     });
 }
 
+#[cfg(feature = "capi")]
+#[test]
+fn gil_release_and_interpreter_state_match_cpython() {
+    assert_matches_cpython("capi_fixture_gil", EXT_SUFFIX, "gil.py", |ext| {
+        ext.parent().unwrap().to_path_buf()
+    });
+}
+
 /// The layouts the shim reproduces (`PyObject`, `PyTypeObject`, `PyModuleDef`,
 /// `PyMethodDef`) are `CHECK`ed at compile time against the real 3.12 headers:
 /// compiling the probe is the assertion.

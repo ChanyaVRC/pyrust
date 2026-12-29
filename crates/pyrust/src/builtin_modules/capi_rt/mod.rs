@@ -10,6 +10,8 @@ pub(crate) mod bridge;
 mod containers;
 #[cfg(feature = "capi")]
 mod errors;
+#[cfg(feature = "capi")]
+mod gil;
 pub(crate) mod lend;
 pub(crate) mod loader;
 #[cfg(feature = "capi")]

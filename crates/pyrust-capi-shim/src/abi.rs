@@ -8,7 +8,7 @@
 // (`PyTypeObject *`), `Str` (`const char *`) and `Def` (`PyModuleDef *`).
 
 /// Bumped whenever the vtable, `ShimData` or the exported data changes.
-pub const SHIM_ABI_VERSION: u32 = 4;
+pub const SHIM_ABI_VERSION: u32 = 5;
 
 /// The `PyExc_*` variables, in the order of [`ShimData::exc`]; the host looks
 /// each up in `builtins` by the name after `PyExc_`.
@@ -206,6 +206,13 @@ macro_rules! capi_table_entries {
     fn PyException_SetCause => py_exception_set_cause(exc: Obj, cause: Obj) -> (), uninit: ();
     fn PyException_GetTraceback => py_exception_get_traceback(exc: Obj) -> Obj, uninit: ptr::null_mut();
     fn PyException_SetTraceback => py_exception_set_traceback(exc: Obj, tb: Obj) -> c_int, uninit: -1;
+
+    fn PyEval_SaveThread => py_eval_save_thread() -> *mut c_void, uninit: ptr::null_mut();
+    fn PyEval_RestoreThread => py_eval_restore_thread(state: *mut c_void) -> (), uninit: ();
+    fn PyGILState_Ensure => py_gilstate_ensure() -> c_int, uninit: 0;
+    fn PyGILState_Release => py_gilstate_release(state: c_int) -> (), uninit: ();
+    fn PyInterpreterState_Get => py_interpreter_state_get() -> *mut c_void, uninit: ptr::null_mut();
+    fn PyInterpreterState_GetID => py_interpreter_state_get_id(interp: *mut c_void) -> i64, uninit: -1;
 
     // Not CPython symbols: `tp_dealloc` of every type above, and the flags of
     // a class that is not one of the shim's static types.
