@@ -506,6 +506,42 @@ static PyObject *exc_vars(PyObject *self, PyObject *unused) {
 
 FAST(raise_not_implemented) { ARGS(1); PyErr_SetObject(PyExc_NotImplementedError, args[0]); return NULL; }
 
+/* ---- Milestone 1 audit (#4363) ---- */
+
+/* The shim's static `Py*_Type` objects are valid API arguments, and the
+ * builtin classes convert back to those very pointers. */
+static int builtin_is(PyObject *builtins, const char *name, PyTypeObject *expected) {
+    PyObject *key = PyUnicode_FromString(name);
+    PyObject *got = key == NULL ? NULL : PyObject_GetAttr(builtins, key);
+    Py_XDECREF(key);
+    int same = got == (PyObject *)expected;
+    Py_XDECREF(got);
+    return same;
+}
+
+FAST(static_types) { /* o, builtins */
+    ARGS(2);
+    PyObject *big = PyLong_FromLong(1000000);
+    int int_big = PyObject_IsInstance(big, (PyObject *)&PyLong_Type);
+    int float_o = PyObject_IsInstance(args[0], (PyObject *)&PyFloat_Type);
+    int object_o = PyObject_IsInstance(args[0], (PyObject *)&PyBaseObject_Type);
+    Py_XDECREF(big);
+    return pack(9, PyLong_FromLong(int_big), PyLong_FromLong(float_o), PyLong_FromLong(object_o),
+                PyBool_FromLong(builtin_is(args[1], "int", &PyLong_Type)),
+                PyBool_FromLong(builtin_is(args[1], "float", &PyFloat_Type)),
+                PyBool_FromLong(builtin_is(args[1], "dict", &PyDict_Type)),
+                PyBool_FromLong(builtin_is(args[1], "str", &PyUnicode_Type)),
+                PyBool_FromLong(builtin_is(args[1], "object", &PyBaseObject_Type)),
+                PyBool_FromLong(builtin_is(args[1], "type", &PyType_Type)));
+}
+
+/* The common re-raise idiom: the type is read back from the instance. */
+FAST(reraise) {
+    ARGS(1);
+    PyErr_SetObject((PyObject *)Py_TYPE(args[0]), args[0]);
+    return NULL;
+}
+
 static PyMethodDef methods[] = {
     {"noargs", noargs, METH_NOARGS, "noargs doc"},
     {"identity", identity, METH_VARARGS, NULL},
@@ -518,7 +554,7 @@ static PyMethodDef methods[] = {
     ENTRY(obj_issubclass), ENTRY(obj_iterate), ENTRY(obj_call), ENTRY(obj_call_object),
     ENTRY(obj_call_noargs), ENTRY(recurse), ENTRY(new_exc), ENTRY(exc_cause),
     ENTRY(exc_traceback), ENTRY(warn), ENTRY(unraisable), ENTRY(print_ex),
-    ENTRY(raise_not_implemented),
+    ENTRY(raise_not_implemented), ENTRY(static_types), ENTRY(reraise),
     {"echo", echo, METH_O, NULL},
     {"add", add, METH_VARARGS, NULL},
     {"kw", (PyCFunction)(void (*)(void))kw, METH_VARARGS | METH_KEYWORDS, NULL},
@@ -544,6 +580,9 @@ static int exec_module(PyObject *m) {
     if (answer == NULL) return -1;
     int rc = PyModule_AddObjectRef(m, "ANSWER", answer);
     Py_DECREF(answer);
+    /* The static types as module attributes: `m.DictType is dict`. */
+    if (rc == 0) rc = PyModule_AddObjectRef(m, "DictType", (PyObject *)&PyDict_Type);
+    if (rc == 0) rc = PyModule_AddObjectRef(m, "IntType", (PyObject *)&PyLong_Type);
     return rc;
 }
 
