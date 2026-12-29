@@ -490,7 +490,7 @@ pub(super) fn published_exception(class: &Value) -> Option<*mut Head> {
 
 /// # Safety
 /// `op` must be a live `PyObject*` of this bridge.
-unsafe fn incref(op: *mut Head) {
+pub(super) unsafe fn incref(op: *mut Head) {
     // SAFETY: caller contract.
     let rc = unsafe { &(*op).ob_refcnt };
     if (rc.get() as i32) >= 0 {
