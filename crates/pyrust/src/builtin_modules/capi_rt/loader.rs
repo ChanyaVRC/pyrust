@@ -3,8 +3,8 @@
 //! bootstrap and entry-point lookup of the dynamically loaded `pyrust_capi` shim.
 //!
 //! The shim is never linked into this binary (two copies of its `#[no_mangle]`
-//! symbols would split the process); the `#[repr(C)]` mirrors below must stay
-//! in sync with `crates/pyrust-capi-shim`, guarded by `SHIM_ABI_VERSION`.
+//! symbols would split the process); the ABI definitions are shared with it by
+//! `include!`-ing `crates/pyrust-capi-shim/src/abi.rs` (see `capi_rt/abi.rs`).
 #![cfg_attr(not(feature = "capi"), allow(dead_code))]
 
 use std::path::Path;
@@ -209,11 +209,11 @@ mod shim {
     use std::path::{Path, PathBuf};
     use std::sync::OnceLock;
 
-    use crate::builtin_modules::capi_rt::api::{HOST_VTABLE, HostVTable, VTABLE_LEN};
-    use crate::builtin_modules::capi_rt::bridge::{self, ShimData};
-
-    /// Mirrors `pyrust_capi::SHIM_ABI_VERSION`.
-    const SHIM_ABI_VERSION: u32 = 3;
+    use crate::builtin_modules::capi_rt::abi::{
+        HostVTable, SHIM_ABI_VERSION, ShimData, VTABLE_LEN,
+    };
+    use crate::builtin_modules::capi_rt::api::HOST_VTABLE;
+    use crate::builtin_modules::capi_rt::bridge;
 
     #[cfg(windows)]
     const SHIM_LIB: &str = "pyrust_capi.dll";

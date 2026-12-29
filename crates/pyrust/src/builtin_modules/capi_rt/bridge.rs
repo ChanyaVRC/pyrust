@@ -15,6 +15,7 @@ use std::sync::OnceLock;
 
 use rustc_hash::{FxHashMap, FxHashSet};
 
+use super::abi::{EXC_VARS, ShimData};
 use crate::interpreter::Interpreter;
 use crate::value::{Value, ValueKind};
 
@@ -28,51 +29,6 @@ pub(super) struct Head {
 
 /// Same low-32-bit sign test as CPython 3.12's inline `_Py_IsImmortal`.
 const IMMORTAL_REFCNT: isize = 0xFFFF_FFFF;
-
-/// Host-side names of the `PyExc_*` variables, in the order of `ShimData::exc`.
-pub(super) const EXC_NAMES: [&str; 17] = [
-    "BaseException",
-    "Exception",
-    "TypeError",
-    "ValueError",
-    "RuntimeError",
-    "SystemError",
-    "OverflowError",
-    "IndexError",
-    "KeyError",
-    "AttributeError",
-    "ImportError",
-    "MemoryError",
-    "UserWarning",
-    "Warning",
-    "NotImplementedError",
-    "BufferError",
-    "UnicodeDecodeError",
-];
-
-/// Mirrors `pyrust_capi::ShimData`.
-#[repr(C)]
-pub(super) struct ShimData {
-    pub abi_version: u32,
-    pub vtable_len: u32,
-    pub none: *mut Head,
-    pub true_: *mut Head,
-    pub false_: *mut Head,
-    pub not_implemented: *mut Head,
-    pub object_type: *mut c_void,
-    pub type_type: *mut c_void,
-    pub long_type: *mut c_void,
-    pub bool_type: *mut c_void,
-    pub float_type: *mut c_void,
-    pub unicode_type: *mut c_void,
-    pub bytes_type: *mut c_void,
-    pub tuple_type: *mut c_void,
-    pub module_type: *mut c_void,
-    pub module_def_type: *mut c_void,
-    pub list_type: *mut c_void,
-    pub dict_type: *mut c_void,
-    pub exc: [*mut *mut Head; EXC_NAMES.len()],
-}
 
 struct Shared(&'static ShimData);
 // SAFETY: the pointees are the shim's process-wide statics; the pointers are
@@ -458,8 +414,8 @@ pub(super) fn init_exceptions(interp: &mut Interpreter) -> crate::error::Result<
         return Ok(());
     }
     let builtins = interp.load_module("builtins")?;
-    for (index, name) in EXC_NAMES.iter().enumerate() {
-        let class = interp.get_attr(&builtins, name)?;
+    for (index, var) in EXC_VARS.iter().enumerate() {
+        let class = interp.get_attr(&builtins, var.strip_prefix("PyExc_").unwrap_or(var))?;
         publish_exception(index, class);
     }
     Ok(())
