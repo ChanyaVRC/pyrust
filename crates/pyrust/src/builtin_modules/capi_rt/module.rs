@@ -15,6 +15,7 @@ use indexmap::IndexMap;
 
 use super::bridge::{Head, anchor, decref, from_c, init_exceptions, is_module_def, to_c};
 use super::errors::{self, set_named, set_pyerror, take_pyerror};
+use super::heap;
 use super::lend::{entry_interp, lend};
 use super::loader;
 use crate::builtin_modules::importlib_machinery::import_error;
@@ -38,10 +39,10 @@ pub(super) struct ModuleDef {
 
 #[repr(C)]
 pub(super) struct MethodDef {
-    ml_name: *const c_char,
-    ml_meth: *const c_void,
-    ml_flags: c_int,
-    ml_doc: *const c_char,
+    pub(super) ml_name: *const c_char,
+    pub(super) ml_meth: *const c_void,
+    pub(super) ml_flags: c_int,
+    pub(super) ml_doc: *const c_char,
 }
 
 #[repr(C)]
@@ -54,7 +55,10 @@ const METH_VARARGS: c_int = 0x1;
 const METH_KEYWORDS: c_int = 0x2;
 const METH_NOARGS: c_int = 0x4;
 const METH_O: c_int = 0x8;
+const METH_CLASS: c_int = 0x10;
+const METH_STATIC: c_int = 0x20;
 const METH_FASTCALL: c_int = 0x80;
+const METH_METHOD: c_int = 0x200;
 const PY_MOD_CREATE: c_int = 1;
 const PY_MOD_EXEC: c_int = 2;
 const PY_MOD_MULTIPLE_INTERPRETERS: c_int = 3;
@@ -70,7 +74,7 @@ pyrust_core::gil_local! {
 
 /// # Safety
 /// `p` must be null or NUL-terminated.
-unsafe fn cstr(p: *const c_char) -> String {
+pub(super) unsafe fn cstr(p: *const c_char) -> String {
     if p.is_null() {
         return String::new();
     }
@@ -91,7 +95,7 @@ fn system_error(message: String) -> PyError {
 
 /// `_Py_CheckFunctionResult`: turns the C return value plus the pending
 /// exception into a `Result`, and releases the owned result reference.
-fn finish(interp: &mut Interpreter, result: *mut Head, what: &str) -> Result<Value> {
+pub(super) fn finish(interp: &mut Interpreter, result: *mut Head, what: &str) -> Result<Value> {
     let pending = errors::is_set();
     if result.is_null() {
         return Err(if pending {
@@ -117,20 +121,93 @@ fn finish(interp: &mut Interpreter, result: *mut Head, what: &str) -> Result<Val
 
 // ── PyMethodDef dispatch ────────────────────────────────────────────────────
 
-/// Native state of an `_imp._CapiMethod`: a C function bound to its module.
+/// How a [`CapiMethod`]'s function is called.
+#[derive(Clone, Copy, PartialEq)]
+pub(crate) enum Slot {
+    /// A `PyMethodDef` function, called as its `ml_flags` say.
+    Function,
+    /// `tp_new(type, args, kwargs)`.
+    New,
+    /// `tp_init(self, args, kwargs)`, returning a status.
+    Init,
+    /// `tp_hash(self)`.
+    Hash,
+    /// `tp_richcompare(self, other, op)` with this `Py_LT..=Py_GE`.
+    Compare(c_int),
+}
+
+/// Native state of an `_imp._CapiMethod`: a C function and what it is bound to.
 #[derive(Clone)]
 pub(crate) struct CapiMethod {
-    meth: usize,
-    flags: c_int,
-    self_obj: Value,
-    name: Rc<str>,
+    pub(super) meth: usize,
+    pub(super) flags: c_int,
+    pub(super) slot: Slot,
+    /// `None` for what a heap type declares: `self` is the first argument
+    /// until `__get__` binds an instance.
+    pub(super) self_obj: Option<Value>,
+    pub(super) name: Rc<str>,
     /// `<module>.<name>`, which CPython uses in argument-count errors.
-    qualified: Rc<str>,
+    pub(super) qualified: Rc<str>,
+    /// The class handed to `METH_METHOD` functions (default: the class of `self`).
+    pub(super) cls: Option<Value>,
+    /// The heap type (`PyTypeObject *`) whose instances `self` must be; 0: any.
+    pub(super) owner: usize,
 }
 
 type Meth2 = unsafe extern "C" fn(*mut Head, *mut Head) -> *mut Head;
 type Meth3 = unsafe extern "C" fn(*mut Head, *mut Head, *mut Head) -> *mut Head;
+type MethInit = unsafe extern "C" fn(*mut Head, *mut Head, *mut Head) -> c_int;
+type MethHash = unsafe extern "C" fn(*mut Head) -> isize;
+type MethCompare = unsafe extern "C" fn(*mut Head, *mut Head, c_int) -> *mut Head;
 type MethFast = unsafe extern "C" fn(*mut Head, *const *mut Head, isize) -> *mut Head;
+type MethFastKw = unsafe extern "C" fn(*mut Head, *const *mut Head, isize, *mut Head) -> *mut Head;
+type MethMethod =
+    unsafe extern "C" fn(*mut Head, *mut Head, *const *mut Head, usize, *mut Head) -> *mut Head;
+
+/// A new instance of the `_imp` class `class` holding `state`.
+pub(super) fn native_instance<T: 'static>(
+    interp: &mut Interpreter,
+    class: &str,
+    state: T,
+) -> Result<Value> {
+    let imp = interp.load_module("_imp")?;
+    let class = interp.get_attr(&imp, class)?;
+    let value = interp.call_function_expanded(class, &[])?;
+    crate::builtin_modules::macros::native_state::set_native_state(&value, state)?;
+    Ok(value)
+}
+
+/// The Python callable for `method`, named `method.name` and documented by `doc`.
+pub(super) fn new_method(
+    interp: &mut Interpreter,
+    method: CapiMethod,
+    doc: Option<Value>,
+) -> Result<Value> {
+    let name = Value::string(&*method.name);
+    let function = native_instance(interp, "_CapiMethod", method)?;
+    interp.assign_attr(function.clone(), "__name__", name)?;
+    if let Some(doc) = doc {
+        interp.assign_attr(function.clone(), "__doc__", doc)?;
+    }
+    Ok(function)
+}
+
+/// The `PyMethodDef` flags `CapiMethod` can call.
+pub(super) fn supported_flags(flags: c_int) -> bool {
+    let kind =
+        flags & (METH_VARARGS | METH_KEYWORDS | METH_NOARGS | METH_O | METH_FASTCALL | METH_METHOD);
+    [
+        METH_NOARGS,
+        METH_O,
+        METH_VARARGS,
+        METH_VARARGS | METH_KEYWORDS,
+        METH_FASTCALL,
+        METH_FASTCALL | METH_KEYWORDS,
+        METH_METHOD | METH_FASTCALL | METH_KEYWORDS,
+    ]
+    .contains(&kind)
+        && flags & (METH_CLASS | METH_STATIC) == 0
+}
 
 impl CapiMethod {
     /// `meth(self, *args, **kwargs)` per the method's `ml_flags`.
@@ -140,29 +217,123 @@ impl CapiMethod {
         args: &[Value],
         kwargs: IndexMap<String, Value>,
     ) -> Result<Value> {
-        let mut owned = vec![to_c(&self.self_obj)];
-        let result = self.invoke(interp, args, kwargs, &mut owned);
+        if self.slot == Slot::New {
+            return self.call_new(interp, args, kwargs);
+        }
+        let (slf, args) = match &self.self_obj {
+            Some(slf) => (slf.clone(), args),
+            None => {
+                let Some((first, rest)) = args.split_first() else {
+                    return Err(PyError::named(
+                        "TypeError",
+                        format!("unbound method {}() needs an argument", self.qualified),
+                    ));
+                };
+                if !heap::is_instance(first, self.owner) {
+                    return Err(PyError::named(
+                        "TypeError",
+                        format!(
+                            "descriptor '{}' for '{}' objects doesn't apply to a '{}' object",
+                            self.name,
+                            heap::type_name(self.owner),
+                            crate::interpreter::value_type_name_str(first)
+                        ),
+                    ));
+                }
+                (first.clone(), rest)
+            }
+        };
+        let mut owned = vec![to_c(&slf)];
+        let result = self.invoke(interp, &slf, args, kwargs, &mut owned);
         for reference in owned {
             // SAFETY: each entry is a reference created by `to_c` above.
             unsafe { decref(reference) };
         }
-        finish(interp, result?, &format!("{}()", self.name))
+        result
+    }
+
+    /// `type.__new__(cls, *args, **kwargs)` through `tp_new`.
+    fn call_new(
+        &self,
+        interp: &mut Interpreter,
+        args: &[Value],
+        kwargs: IndexMap<String, Value>,
+    ) -> Result<Value> {
+        let ty = args
+            .first()
+            .and_then(heap::type_of_class)
+            .filter(|&ty| ty as usize == self.owner)
+            .ok_or_else(|| {
+                PyError::named(
+                    "TypeError",
+                    format!(
+                        "{}.__new__(X): X is not this C type or a subclass of it",
+                        self.name
+                    ),
+                )
+            })?;
+        let mut owned = vec![to_c(&Value::tuple(args[1..].to_vec()))];
+        let kw = if kwargs.is_empty() {
+            null_mut()
+        } else {
+            owned.push(to_c(&Value::dict(kwargs_dict(kwargs))));
+            owned[1]
+        };
+        // SAFETY: `meth` is the `tp_new` of the heap type `ty`.
+        let f: Meth3 = unsafe { std::mem::transmute(self.meth) };
+        let a = owned[0];
+        let result = lend(interp, || unsafe { f(ty, a, kw) });
+        for reference in owned {
+            // SAFETY: each entry is a reference created by `to_c` above.
+            unsafe { decref(reference) };
+        }
+        finish(interp, result, "tp_new")
+    }
+
+    /// This method bound to `instance` (`instance.method`); what is already
+    /// bound, `__new__` and access through the class stay as they are.
+    pub(crate) fn bind(
+        &self,
+        interp: &mut Interpreter,
+        this: &Value,
+        instance: &Value,
+    ) -> Result<Value> {
+        if self.self_obj.is_some() || self.slot == Slot::New || instance.is_none() {
+            return Ok(this.clone());
+        }
+        let doc = interp
+            .get_attr(this, "__doc__")
+            .ok()
+            .filter(|d| !d.is_none());
+        let bound = CapiMethod {
+            self_obj: Some(instance.clone()),
+            ..self.clone()
+        };
+        new_method(interp, bound, doc)
     }
 
     fn invoke(
         &self,
         interp: &mut Interpreter,
+        slf_value: &Value,
         args: &[Value],
         kwargs: IndexMap<String, Value>,
         owned: &mut Vec<*mut Head>,
-    ) -> Result<*mut Head> {
+    ) -> Result<Value> {
         let (name, qual) = (&*self.name, &*self.qualified);
         let (slf, meth) = (owned[0], self.meth);
-        let kind =
-            self.flags & (METH_VARARGS | METH_KEYWORDS | METH_NOARGS | METH_O | METH_FASTCALL);
-        if kind != METH_VARARGS | METH_KEYWORDS && !kwargs.is_empty() {
+        let what = format!("{name}()");
+        let takes_keywords = self.slot == Slot::Init
+            || (self.slot == Slot::Function
+                && self.flags & METH_KEYWORDS != 0
+                && self.flags & (METH_VARARGS | METH_FASTCALL) != 0);
+        if !takes_keywords && !kwargs.is_empty() {
             // CPython words it differently for the plain `METH_VARARGS` path.
-            let who = if kind == METH_VARARGS { name } else { qual };
+            let who = if self.slot == Slot::Function && self.flags & METH_VARARGS != 0 {
+                name
+            } else {
+                qual
+            };
             return Err(PyError::named(
                 "TypeError",
                 format!("{who}() takes no keyword arguments"),
@@ -173,61 +344,157 @@ impl CapiMethod {
             owned.push(p);
             p
         };
-        // SAFETY (all transmutes and calls below): `meth` is the `ml_meth` of a
-        // `PyMethodDef` whose flags select exactly this signature; the argument
-        // pointers stay alive in `owned` until the call returned.
-        Ok(match kind {
-            METH_NOARGS if args.is_empty() => {
-                let f: Meth2 = unsafe { std::mem::transmute(meth) };
-                lend(interp, || unsafe { f(slf, null_mut()) })
-            }
-            METH_NOARGS => {
-                return Err(PyError::named(
-                    "TypeError",
-                    format!("{qual}() takes no arguments ({} given)", args.len()),
-                ));
-            }
-            METH_O if args.len() == 1 => {
-                let f: Meth2 = unsafe { std::mem::transmute(meth) };
-                let a = arg(&args[0]);
-                lend(interp, || unsafe { f(slf, a) })
-            }
-            METH_O => {
-                return Err(PyError::named(
-                    "TypeError",
-                    format!("{qual}() takes exactly one argument ({} given)", args.len()),
-                ));
-            }
-            METH_VARARGS => {
-                let f: Meth2 = unsafe { std::mem::transmute(meth) };
+        // SAFETY (all transmutes and calls below): `meth` is the function of a
+        // `PyMethodDef` / type slot whose kind selects exactly this signature;
+        // the argument pointers stay alive in `owned` until the call returned.
+        match self.slot {
+            Slot::New => unreachable!("handled by `call_new`"),
+            Slot::Init => {
+                let f: MethInit = unsafe { std::mem::transmute(meth) };
                 let a = arg(&Value::tuple(args.to_vec()));
-                lend(interp, || unsafe { f(slf, a) })
+                let kw = if kwargs.is_empty() {
+                    null_mut()
+                } else {
+                    arg(&Value::dict(kwargs_dict(kwargs)))
+                };
+                let status = lend(interp, || unsafe { f(slf, a, kw) });
+                finish_status(interp, status.into(), &what)?;
+                Ok(Value::none())
             }
-            k if k == METH_VARARGS | METH_KEYWORDS => {
-                let f: Meth3 = unsafe { std::mem::transmute(meth) };
-                let a = arg(&Value::tuple(args.to_vec()));
-                // CPython passes an (empty) dict even without keywords.
-                let mut dict = PyDict::default();
-                for (key, value) in kwargs {
-                    dict.insert(PyKey::str_from(&key), value);
+            Slot::Hash => {
+                let f: MethHash = unsafe { std::mem::transmute(meth) };
+                let hash = lend(interp, || unsafe { f(slf) });
+                // `-1` is only an error with an exception set.
+                if hash == -1 && errors::is_set() {
+                    return Err(take_pyerror(interp));
                 }
-                let kw = arg(&Value::dict(dict));
-                lend(interp, || unsafe { f(slf, a, kw) })
+                Ok(Value::int(hash as i64))
             }
-            METH_FASTCALL => {
-                let f: MethFast = unsafe { std::mem::transmute(meth) };
-                let argv: Vec<*mut Head> = args.iter().map(&mut arg).collect();
-                lend(interp, || unsafe {
-                    f(slf, argv.as_ptr(), argv.len() as isize)
-                })
+            Slot::Compare(op) => {
+                let f: MethCompare = unsafe { std::mem::transmute(meth) };
+                let other = arg(&args[0]);
+                let result = lend(interp, || unsafe { f(slf, other, op) });
+                finish(interp, result, &what)
             }
-            _ => {
-                return Err(system_error(format!(
-                    "{name}() has unsupported call flags {:#x}",
-                    self.flags
-                )));
+            Slot::Function => {
+                let kind = self.flags
+                    & (METH_VARARGS
+                        | METH_KEYWORDS
+                        | METH_NOARGS
+                        | METH_O
+                        | METH_FASTCALL
+                        | METH_METHOD);
+                let result = match kind {
+                    METH_NOARGS if args.is_empty() => {
+                        let f: Meth2 = unsafe { std::mem::transmute(meth) };
+                        lend(interp, || unsafe { f(slf, null_mut()) })
+                    }
+                    METH_NOARGS => {
+                        return Err(PyError::named(
+                            "TypeError",
+                            format!("{qual}() takes no arguments ({} given)", args.len()),
+                        ));
+                    }
+                    METH_O if args.len() == 1 => {
+                        let f: Meth2 = unsafe { std::mem::transmute(meth) };
+                        let a = arg(&args[0]);
+                        lend(interp, || unsafe { f(slf, a) })
+                    }
+                    METH_O => {
+                        return Err(PyError::named(
+                            "TypeError",
+                            format!("{qual}() takes exactly one argument ({} given)", args.len()),
+                        ));
+                    }
+                    METH_VARARGS => {
+                        let f: Meth2 = unsafe { std::mem::transmute(meth) };
+                        let a = arg(&Value::tuple(args.to_vec()));
+                        lend(interp, || unsafe { f(slf, a) })
+                    }
+                    k if k == METH_VARARGS | METH_KEYWORDS => {
+                        let f: Meth3 = unsafe { std::mem::transmute(meth) };
+                        let a = arg(&Value::tuple(args.to_vec()));
+                        // CPython passes an (empty) dict even without keywords.
+                        let kw = arg(&Value::dict(kwargs_dict(kwargs)));
+                        lend(interp, || unsafe { f(slf, a, kw) })
+                    }
+                    METH_FASTCALL => {
+                        let f: MethFast = unsafe { std::mem::transmute(meth) };
+                        let argv: Vec<*mut Head> = args.iter().map(&mut arg).collect();
+                        lend(interp, || unsafe {
+                            f(slf, argv.as_ptr(), argv.len() as isize)
+                        })
+                    }
+                    k if k == METH_FASTCALL | METH_KEYWORDS
+                        || k == METH_METHOD | METH_FASTCALL | METH_KEYWORDS =>
+                    {
+                        // Positional arguments, then the keyword values; the
+                        // names travel in a tuple (NULL without keywords).
+                        let mut argv: Vec<*mut Head> = args.iter().map(&mut arg).collect();
+                        let mut names = Vec::new();
+                        for (key, value) in kwargs {
+                            names.push(Value::string(key));
+                            argv.push(arg(&value));
+                        }
+                        let kwnames = if names.is_empty() {
+                            null_mut()
+                        } else {
+                            arg(&Value::tuple(names))
+                        };
+                        let nargs = args.len();
+                        if k & METH_METHOD != 0 {
+                            let f: MethMethod = unsafe { std::mem::transmute(meth) };
+                            let cls = arg(&self
+                                .cls
+                                .clone()
+                                .unwrap_or_else(|| crate::interpreter::value_class(slf_value)));
+                            lend(interp, || unsafe {
+                                f(slf, cls, argv.as_ptr(), nargs, kwnames)
+                            })
+                        } else {
+                            let f: MethFastKw = unsafe { std::mem::transmute(meth) };
+                            lend(interp, || unsafe {
+                                f(slf, argv.as_ptr(), nargs as isize, kwnames)
+                            })
+                        }
+                    }
+                    _ => {
+                        return Err(system_error(format!(
+                            "{name}() has unsupported call flags {:#x}",
+                            self.flags
+                        )));
+                    }
+                };
+                finish(interp, result, &what)
             }
-        })
+        }
+    }
+}
+
+/// `kwargs` as the `dict` C functions receive.
+fn kwargs_dict(kwargs: IndexMap<String, Value>) -> PyDict {
+    let mut dict = PyDict::default();
+    for (key, value) in kwargs {
+        dict.insert(PyKey::str_from(&key), value);
+    }
+    dict
+}
+
+/// Turns the `int` status of a C function (`-1` or another non-zero value means
+/// failure) plus the pending exception into a `Result`.
+pub(super) fn finish_status(interp: &mut Interpreter, status: i64, what: &str) -> Result<()> {
+    match (status, errors::is_set()) {
+        (0, false) => Ok(()),
+        (0, true) => {
+            let _ = take_pyerror(interp);
+            Err(system_error(format!(
+                "{what} returned a result with an exception set"
+            )))
+        }
+        (_, true) => Err(take_pyerror(interp)),
+        (_, false) => Err(system_error(format!(
+            "{what} returned an error without setting an exception"
+        ))),
     }
 }
 
@@ -243,8 +510,6 @@ unsafe fn add_methods(
     if methods.is_null() {
         return Ok(());
     }
-    let imp = interp.load_module("_imp")?;
-    let class = interp.get_attr(&imp, "_CapiMethod")?;
     // SAFETY: caller contract for every dereference below.
     unsafe {
         while !(*methods).ml_name.is_null() {
@@ -254,21 +519,18 @@ unsafe fn add_methods(
                 Ok(module_name) => format!("{}.{name}", module_name.as_str().unwrap_or("")),
                 Err(_) => name.clone(),
             };
-            let function = interp.call_function_expanded(class.clone(), &[])?;
-            crate::builtin_modules::macros::native_state::set_native_state(
-                &function,
-                CapiMethod {
-                    meth: def.ml_meth as usize,
-                    flags: def.ml_flags,
-                    self_obj: module.clone(),
-                    name: name.as_str().into(),
-                    qualified: qualified.into(),
-                },
-            )?;
-            interp.assign_attr(function.clone(), "__name__", Value::string(&name))?;
-            if !def.ml_doc.is_null() {
-                interp.assign_attr(function.clone(), "__doc__", Value::string(cstr(def.ml_doc)))?;
-            }
+            let method = CapiMethod {
+                meth: def.ml_meth as usize,
+                flags: def.ml_flags,
+                slot: Slot::Function,
+                self_obj: Some(module.clone()),
+                name: name.as_str().into(),
+                qualified: qualified.into(),
+                cls: None,
+                owner: 0,
+            };
+            let doc = (!def.ml_doc.is_null()).then(|| Value::string(cstr(def.ml_doc)));
+            let function = new_method(interp, method, doc)?;
             interp.assign_attr(module.clone(), &name, function)?;
             methods = methods.add(1);
         }
@@ -609,4 +871,87 @@ pub(super) extern "C" fn py_import_import_module(name: *const c_char) -> *mut He
     // SAFETY: `to_c` returned an owned reference.
     unsafe { decref(name) };
     module
+}
+
+// ── PyCMethod_New ────────────────────────────────────────────────────────────
+
+/// A callable for the `PyMethodDef` `ml`, bound to `slf` (may be NULL) and
+/// named `<module>.<name>` when `module` (a name or a module) is given; `cls`
+/// is what `METH_METHOD` functions receive as their defining class.
+pub(super) extern "C" fn py_cmethod_new(
+    ml: *mut c_void,
+    slf: *mut Head,
+    module: *mut Head,
+    cls: *mut Head,
+) -> *mut Head {
+    entry_interp(null_mut(), |interp| {
+        // SAFETY: C passes a valid `PyMethodDef`.
+        let def = unsafe { &*ml.cast::<MethodDef>() };
+        let name = unsafe { cstr(def.ml_name) };
+        if !supported_flags(def.ml_flags) {
+            set_named("SystemError", "Bad call flags in PyCFunction_NewEx");
+            return null_mut();
+        }
+        if def.ml_flags & METH_METHOD != 0 && cls.is_null() {
+            set_named(
+                "SystemError",
+                "attempting to create PyCMethod with a METH_METHOD flag but no class",
+            );
+            return null_mut();
+        }
+        let module_name = from_c(module).and_then(|m| {
+            m.as_str().map(str::to_string).or_else(|| {
+                interp
+                    .get_attr(&m, "__name__")
+                    .ok()?
+                    .as_str()
+                    .map(str::to_string)
+            })
+        });
+        // CPython's `__qualname__`: `<type of self>.<name>` unless `self` is a
+        // module (or NULL), with `__module__` in front.
+        let self_value = from_c(slf);
+        let base = match self_value
+            .as_ref()
+            .filter(|v| !matches!(v.kind(), ValueKind::PyModule(_)))
+        {
+            Some(v) => {
+                let class = crate::interpreter::value_class(v);
+                let qualname = interp.get_attr(&class, "__qualname__").ok();
+                let qualname = qualname
+                    .as_ref()
+                    .and_then(Value::as_str)
+                    .unwrap_or_default();
+                format!("{qualname}.{name}")
+            }
+            None => name.clone(),
+        };
+        let qualified = module_name
+            .as_ref()
+            .map_or(base.clone(), |m| format!("{m}.{base}"));
+        let method = CapiMethod {
+            meth: def.ml_meth as usize,
+            flags: def.ml_flags,
+            slot: Slot::Function,
+            self_obj: Some(self_value.unwrap_or_else(Value::none)),
+            name: name.as_str().into(),
+            qualified: qualified.into(),
+            cls: from_c(cls),
+            owner: 0,
+        };
+        let doc = (!def.ml_doc.is_null()).then(|| Value::string(unsafe { cstr(def.ml_doc) }));
+        let function = new_method(interp, method, doc).and_then(|function| {
+            if let Some(module) = module_name {
+                interp.assign_attr(function.clone(), "__module__", Value::string(module))?;
+            }
+            Ok(function)
+        });
+        match function {
+            Ok(function) => to_c(&function),
+            Err(e) => {
+                set_pyerror(interp, e);
+                null_mut()
+            }
+        }
+    })
 }

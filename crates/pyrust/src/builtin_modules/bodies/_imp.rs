@@ -219,6 +219,53 @@ pyrust_module! {
             let method = with_state(self_val.0, |st| Ok(st.clone()))?;
             method.call(_interp, args, kwargs)
         }
+
+        /// What a heap type declares binds the instance it is read from.
+        fn __get__(
+            #[positional_only] self_val: PyValueRef<'_>,
+            #[positional_only] instance: PyValueRef<'_>,
+            #[positional_only]
+            #[default(OptionalArg::Omitted)]
+            owner: OptValueRef<'_>,
+        ) -> Result<Value> {
+            let _ = owner;
+            let method = with_state(self_val.0, |st| Ok(st.clone()))?;
+            method.bind(_interp, self_val.0, instance.0)
+        }
+    }
+
+    /// A `PyGetSetDef` of a `PyType_FromSpec` type; see `capi_rt::heap`.
+    #[cfg(feature = "capi")]
+    #[native_state(crate::builtin_modules::capi_rt::heap::CapiGetSet)]
+    class _CapiGetSet {
+        fn __get__(
+            #[positional_only] self_val: PyValueRef<'_>,
+            #[positional_only] instance: PyValueRef<'_>,
+            #[positional_only]
+            #[default(OptionalArg::Omitted)]
+            owner: OptValueRef<'_>,
+        ) -> Result<Value> {
+            let _ = owner;
+            let getset = with_state(self_val.0, |st| Ok(st.clone()))?;
+            getset.get(_interp, self_val.0, instance.0)
+        }
+
+        fn __set__(
+            #[positional_only] self_val: PyValueRef<'_>,
+            #[positional_only] instance: PyValueRef<'_>,
+            #[positional_only] value: PyValueRef<'_>,
+        ) -> Result<Value> {
+            let getset = with_state(self_val.0, |st| Ok(st.clone()))?;
+            getset.set(_interp, instance.0, Some(value.0))
+        }
+
+        fn __delete__(
+            #[positional_only] self_val: PyValueRef<'_>,
+            #[positional_only] instance: PyValueRef<'_>,
+        ) -> Result<Value> {
+            let getset = with_state(self_val.0, |st| Ok(st.clone()))?;
+            getset.set(_interp, instance.0, None)
+        }
     }
 
     fn extension_suffixes() -> Result<Value> {

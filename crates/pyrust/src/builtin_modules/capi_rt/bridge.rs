@@ -16,6 +16,7 @@ use std::sync::OnceLock;
 use rustc_hash::{FxHashMap, FxHashSet};
 
 use super::abi::{EXC_VARS, ShimData};
+use super::heap;
 use crate::interpreter::{
     Interpreter, builtin_data_backing, module_type_singleton, object_class_singleton,
     type_class_singleton, value_class,
@@ -25,9 +26,9 @@ use crate::value::{PyDict, Value, ValueKind};
 /// Layout of CPython 3.12 `PyVarObject` (the shim's `PyVarHead`).
 #[repr(C)]
 pub(super) struct Head {
-    ob_refcnt: Cell<isize>,
-    ob_type: Cell<*mut c_void>,
-    ob_size: Cell<isize>,
+    pub(super) ob_refcnt: Cell<isize>,
+    pub(super) ob_type: Cell<*mut c_void>,
+    pub(super) ob_size: Cell<isize>,
 }
 
 /// Same low-32-bit sign test as CPython 3.12's inline `_Py_IsImmortal`.
@@ -238,6 +239,14 @@ pub(super) fn tuple_type() -> *mut c_void {
     data().tuple_type
 }
 
+pub(super) fn type_type() -> *mut c_void {
+    data().type_type
+}
+
+pub(super) fn object_type() -> *mut c_void {
+    data().object_type
+}
+
 /// Whether `op` is what `PyModuleDef_Init` returned (a multi-phase module def).
 pub(super) fn is_module_def(op: *mut Head) -> bool {
     // SAFETY: `op` is non-null here and was returned by an extension's `PyInit_*`.
@@ -346,13 +355,18 @@ pub(super) fn to_c(value: &Value) -> *mut Head {
         ValueKind::PyModule(_) => (d.module_type, 0),
         ValueKind::List(_) => (d.list_type, 0),
         ValueKind::Dict(_) => (d.dict_type, 0),
-        ValueKind::PyClass(_) => match published_exception(value).or_else(|| static_type_of(value))
+        ValueKind::PyClass(_) => match published_exception(value)
+            .or_else(|| static_type_of(value))
+            .or_else(|| heap::type_of_class(value))
         {
             Some(published) => return published,
             None => (d.type_type, 0),
         },
         _ => (d.object_type, 0),
     };
+    if let Some(op) = heap::new_reference(value) {
+        return op; // a wrapper of a C object stands for that object
+    }
     let key = proxy_key(value);
     if let Some(op) = PROXIES.with(|m| m.borrow().get(&key).copied()) {
         let op = op as *mut Head;
@@ -405,7 +419,7 @@ pub(super) fn from_c(op: *mut Head) -> Option<Value> {
         return Some(Value::not_implemented());
     }
     if !is_proxy(op) {
-        return static_class(op.cast());
+        return static_class(op.cast()).or_else(|| heap::value_of(op));
     }
     // SAFETY: `is_proxy` just vouched for `op`.
     Some(unsafe {
@@ -525,6 +539,10 @@ pub(super) unsafe fn decref(op: *mut Head) {
 /// # Safety
 /// `op` must be a proxy whose reference count just reached zero.
 pub(super) unsafe fn dealloc(op: *mut Head) {
+    if !is_proxy(op) {
+        // SAFETY: not a proxy, so a C object of a heap type.
+        return unsafe { heap::dealloc(op) };
+    }
     // SAFETY: sole owner after the count reached zero; the `Box` was made in
     // `new_proxy`.
     let mut proxy = unsafe { Box::from_raw(proxy_of(op)) };

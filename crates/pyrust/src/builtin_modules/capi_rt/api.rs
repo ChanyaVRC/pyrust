@@ -30,10 +30,11 @@ use super::errors::{
     py_exception_set_traceback, py_traceback_print, set_named, set_pyerror,
 };
 use super::gil;
+use super::heap;
 use super::lend::{entry, entry_interp};
 use super::module::{
-    py_import_import, py_import_import_module, py_module_add_object_ref, py_module_create2,
-    py_module_exec_def, py_module_from_def_and_spec2, py_module_get_dict,
+    py_cmethod_new, py_import_import, py_import_import_module, py_module_add_object_ref,
+    py_module_create2, py_module_exec_def, py_module_from_def_and_spec2, py_module_get_dict,
     py_module_get_name_object,
 };
 use crate::builtin_modules::asyncio_rt::call_method;
@@ -127,6 +128,16 @@ pub(super) static HOST_VTABLE: HostVTable = HostVTable {
     py_import_import,
     py_import_import_module,
     py_traceback_print,
+    py_type_from_spec: heap::type_from_spec,
+    py_type_get_slot: heap::type_get_slot,
+    py_type_get_name: heap::type_get_name,
+    py_type_get_qual_name: heap::type_get_qual_name,
+    py_type_is_subtype: heap::type_is_subtype,
+    py_type_generic_alloc: heap::type_generic_alloc,
+    py_type_generic_new: heap::type_generic_new,
+    py_cmethod_new,
+    py_object_malloc: heap::object_malloc,
+    py_object_free: heap::object_free,
     py_eval_save_thread: gil::eval_save_thread,
     py_eval_restore_thread: gil::eval_restore_thread,
     py_gilstate_ensure: gil::gilstate_ensure,
@@ -148,7 +159,11 @@ extern "C" fn proxy_dealloc(op: Obj) {
 /// `PyType_GetFlags` of a class proxy (not a full `PyTypeObject`): the bits an
 /// extension can test through the limited API, not CPython's whole flag word.
 extern "C" fn type_get_flags(ty: Obj) -> c_ulong {
-    entry_interp(0, |interp| class_flags(interp, ty).unwrap_or(0))
+    entry_interp(0, |interp| {
+        // A heap type of `PyType_FromSpec` has real flags; any other class is
+        // only a proxy, so its flags are derived.
+        heap::type_flags(ty).unwrap_or_else(|| class_flags(interp, ty).unwrap_or(0))
+    })
 }
 
 fn class_flags(interp: &mut Interpreter, ty: Obj) -> Result<c_ulong> {
