@@ -5,7 +5,7 @@
 #![cfg(feature = "capi")]
 #![allow(dead_code)]
 
-use std::ffi::{c_char, c_int, c_long, c_longlong, c_ulonglong, c_void};
+use std::ffi::{c_char, c_int, c_long, c_longlong, c_ulong, c_ulonglong, c_void};
 
 use super::bridge::Head;
 

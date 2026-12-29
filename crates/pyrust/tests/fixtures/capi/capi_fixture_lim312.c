@@ -542,6 +542,19 @@ FAST(reraise) {
     return NULL;
 }
 
+/* PyType_GetFlags of a class that is a proxy, not a full PyTypeObject. */
+#define BIT(flags, f) PyBool_FromLong(((flags) & (f)) != 0)
+FAST(type_bits) { /* HEAPTYPE, then the *_SUBCLASS bits */
+    ARGS(1);
+    unsigned long f = PyType_GetFlags((PyTypeObject *)args[0]);
+    return pack(9, BIT(f, Py_TPFLAGS_HEAPTYPE), BIT(f, Py_TPFLAGS_TYPE_SUBCLASS),
+                BIT(f, Py_TPFLAGS_BASE_EXC_SUBCLASS), BIT(f, Py_TPFLAGS_LONG_SUBCLASS),
+                BIT(f, Py_TPFLAGS_LIST_SUBCLASS), BIT(f, Py_TPFLAGS_TUPLE_SUBCLASS),
+                BIT(f, Py_TPFLAGS_BYTES_SUBCLASS), BIT(f, Py_TPFLAGS_UNICODE_SUBCLASS),
+                BIT(f, Py_TPFLAGS_DICT_SUBCLASS));
+}
+FAST(exc_class_check) { ARGS(1); return PyBool_FromLong(PyExceptionClass_Check(args[0])); }
+
 static PyMethodDef methods[] = {
     {"noargs", noargs, METH_NOARGS, "noargs doc"},
     {"identity", identity, METH_VARARGS, NULL},
@@ -555,6 +568,7 @@ static PyMethodDef methods[] = {
     ENTRY(obj_call_noargs), ENTRY(recurse), ENTRY(new_exc), ENTRY(exc_cause),
     ENTRY(exc_traceback), ENTRY(warn), ENTRY(unraisable), ENTRY(print_ex),
     ENTRY(raise_not_implemented), ENTRY(static_types), ENTRY(reraise),
+    ENTRY(type_bits), ENTRY(exc_class_check),
     {"echo", echo, METH_O, NULL},
     {"add", add, METH_VARARGS, NULL},
     {"kw", (PyCFunction)(void (*)(void))kw, METH_VARARGS | METH_KEYWORDS, NULL},

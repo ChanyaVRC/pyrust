@@ -8,7 +8,7 @@
 // (`PyTypeObject *`), `Str` (`const char *`) and `Def` (`PyModuleDef *`).
 
 /// Bumped whenever the vtable, `ShimData` or the exported data changes.
-pub const SHIM_ABI_VERSION: u32 = 3;
+pub const SHIM_ABI_VERSION: u32 = 4;
 
 /// The `PyExc_*` variables, in the order of [`ShimData::exc`]; the host looks
 /// each up in `builtins` by the name after `PyExc_`.
@@ -207,8 +207,10 @@ macro_rules! capi_table_entries {
     fn PyException_GetTraceback => py_exception_get_traceback(exc: Obj) -> Obj, uninit: ptr::null_mut();
     fn PyException_SetTraceback => py_exception_set_traceback(exc: Obj, tb: Obj) -> c_int, uninit: -1;
 
-    // `tp_dealloc` of every type above; not a CPython symbol.
+    // Not CPython symbols: `tp_dealloc` of every type above, and the flags of
+    // a class that is not one of the shim's static types.
     fn pyrust_proxy_dealloc => proxy_dealloc(op: Obj) -> (), uninit: ();
+    fn pyrust_type_get_flags => type_get_flags(ty: Obj) -> c_ulong, uninit: 0;
         }
     };
 }
