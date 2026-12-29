@@ -53,8 +53,8 @@ fn data() -> &'static ShimData {
 struct Prefix {
     value: ManuallyDrop<Value>,
     /// Owned references behind pointers returned as *borrowed* (released with
-    /// this proxy), one per distinct child.
-    anchors: FxHashSet<usize>,
+    /// this proxy), one per slot of the container (see [`anchor`]).
+    anchors: FxHashMap<Slot, usize>,
     /// NUL-terminated copy of the `str` (UTF-8) / `bytes` payload for
     /// `PyUnicode_AsUTF8AndSize` / `PyBytes_AsString`.
     text: Option<Box<[u8]>>,
@@ -110,7 +110,7 @@ fn new_proxy(value: Value, ty: *mut c_void, size: usize, immortal: bool) -> *mut
     let proxy = Box::into_raw(Box::new(Proxy {
         prefix: Prefix {
             value: ManuallyDrop::new(value),
-            anchors: FxHashSet::default(),
+            anchors: FxHashMap::default(),
             text: None,
             building: None,
             bytes_building: false,
@@ -196,6 +196,30 @@ fn with_static_types<R>(f: impl FnOnce(&[(Value, usize)]) -> R) -> R {
     })
 }
 
+/// Where a borrowed child sits in its container: the list/tuple index, or the
+/// dict key's bits plus whether the child is that key (not its value).
+pub(super) type Slot = (u64, bool);
+
+/// Keeps the owned reference `child` alive as the borrowed item of `parent` at
+/// `slot` and returns it. Reading a slot again releases what it held before
+/// (the item was replaced) or the extra reference just made (same child), so
+/// the anchors of a long-lived container stay bounded by its size.
+///
+/// shortcut: two containers borrowing each other's items keep each other alive
+/// (a reference cycle no GC sees), and fresh equal dict keys each take a slot;
+/// upgrade when an extension relies on either.
+///
+/// # Safety
+/// `parent` must be a proxy.
+pub(super) unsafe fn anchor(parent: *mut Head, slot: Slot, child: *mut Head) -> *mut Head {
+    // SAFETY: caller contract.
+    let old = unsafe { with_prefix(parent, |p| p.prefix.anchors.insert(slot, child as usize)) };
+    // Released after the prefix borrow ended: freeing the old child may free `parent`.
+    // SAFETY: anchors are owned references created by `to_c`.
+    unsafe { decref(old.unwrap_or(0) as *mut Head) };
+    child
+}
+
 /// `true` if `op` is a proxy whose `ob_type` is `ty`.
 pub(super) fn is_proxy_of_type(op: *mut Head, ty: *mut c_void) -> bool {
     // SAFETY: `is_proxy` vouches for the read.
@@ -269,18 +293,6 @@ impl PrefixView<'_> {
             copy.into_boxed_slice()
         });
         copy.as_mut_ptr()
-    }
-
-    /// Keeps the owned reference `child` alive for as long as this proxy lives.
-    pub(super) fn anchor(&mut self, child: *mut Head) -> *mut Head {
-        // The identity map hands out the same pointer for a repeated borrowed
-        // read, so a second anchor on `child` only needs to give its extra
-        // reference back (the first anchor keeps the count above zero).
-        if !self.prefix.anchors.insert(child as usize) {
-            // SAFETY: `child` is the extra owned reference the caller just made.
-            unsafe { decref(child) };
-        }
-        child
     }
 }
 
@@ -492,7 +504,7 @@ pub(super) unsafe fn dealloc(op: *mut Head) {
     });
     // Release in dependency order: anchored children first (they may free
     // further proxies), then the value (may run `__del__`).
-    for child in std::mem::take(&mut proxy.prefix.anchors) {
+    for (_, child) in std::mem::take(&mut proxy.prefix.anchors) {
         // SAFETY: anchors are owned references created by `to_c`.
         unsafe { decref(child as *mut Head) };
     }
