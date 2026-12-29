@@ -36,6 +36,27 @@ pub(crate) fn lend<R>(interp: &mut Interpreter, f: impl FnOnce() -> R) -> R {
     f()
 }
 
+/// Panic-safe body of every `extern "C"` host vtable entry: a panic becomes a
+/// pending `SystemError` and `fail` (the entry's error sentinel) is returned.
+#[cfg(feature = "capi")]
+pub(crate) fn entry<R>(fail: R, f: impl FnOnce() -> R) -> R {
+    std::panic::catch_unwind(std::panic::AssertUnwindSafe(f)).unwrap_or_else(|_| {
+        super::errors::set_named("SystemError", "internal error in the PyRust C-API");
+        fail
+    })
+}
+
+/// [`entry`] for functions that need the interpreter lent to the running C call.
+#[cfg(feature = "capi")]
+pub(crate) fn entry_interp<R: Copy>(fail: R, f: impl FnOnce(&mut Interpreter) -> R) -> R {
+    entry(fail, || {
+        with_active_interp(f).unwrap_or_else(|| {
+            super::errors::set_named("SystemError", "C-API call outside of a PyRust call");
+            fail
+        })
+    })
+}
+
 /// Run `f` with the interpreter of the innermost enclosing [`lend`] scope on
 /// this thread, or return `None` outside one.
 pub(crate) fn with_active_interp<R>(f: impl FnOnce(&mut Interpreter) -> R) -> Option<R> {
