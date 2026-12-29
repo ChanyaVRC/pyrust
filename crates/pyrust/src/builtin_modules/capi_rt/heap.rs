@@ -127,6 +127,8 @@ unsafe extern "C" {
 }
 
 const IMMORTAL_REFCNT: isize = 0xFFFF_FFFF;
+/// `sizeof(PyObject)`: `ob_refcnt` + `ob_type`, what `object` itself occupies.
+const OBJECT_SIZE: c_int = 16;
 const TPFLAGS_DISALLOW_INSTANTIATION: c_ulong = 1 << 7;
 const TPFLAGS_HEAPTYPE: c_ulong = 1 << 9;
 const TPFLAGS_READY: c_ulong = 1 << 12;
@@ -494,12 +496,26 @@ unsafe fn from_spec(interp: &mut Interpreter, spec: *const TypeSpec) -> Result<*
         ));
     }
 
+    // 0 inherits `object`'s size; `PyType_GenericAlloc` always writes the 16-byte head.
+    // shortcut: negative (base-relative) sizes are refused, upgrade when a spec needs a base other than `object`.
+    let basicsize = match spec.basicsize {
+        0 => OBJECT_SIZE,
+        n if n < OBJECT_SIZE => {
+            return Err(PyError::named(
+                "RuntimeError",
+                format!(
+                    "{full_name}: PyType_Spec.basicsize {n} is not supported (need 0 or >= {OBJECT_SIZE})"
+                ),
+            ));
+        }
+        n => n,
+    };
     // SAFETY: `RawType` holds only integers and pointers, for which zero is valid.
     let mut zeroed: RawType = unsafe { std::mem::zeroed() };
     zeroed.ob_refcnt = IMMORTAL_REFCNT;
     zeroed.ob_type = type_type();
     zeroed.tp_name = leak_cstring(&full_name);
-    zeroed.tp_basicsize = spec.basicsize as isize;
+    zeroed.tp_basicsize = basicsize as isize;
     zeroed.tp_itemsize = spec.itemsize as isize;
     zeroed.tp_flags = flags | TPFLAGS_HEAPTYPE | TPFLAGS_READY;
     zeroed.tp_base = object_type();
@@ -761,6 +777,28 @@ mod tests {
         assert_eq!(offset_of!(RawType, tp_free), 320);
         assert_eq!(offset_of!(RawType, tp_version_tag), 384);
         assert_eq!(size_of::<RawType>(), 416);
+    }
+
+    /// A size below the 16-byte head would make `PyType_GenericAlloc` overrun the block.
+    /// (CPython takes a negative one as base-relative, so the E2E fixture cannot cover it.)
+    #[test]
+    fn from_spec_refuses_basicsize_below_the_object_head() {
+        let mut interp = Interpreter::default();
+        for basicsize in [-8, 1, 15] {
+            let spec = TypeSpec {
+                name: c"m.Tiny".as_ptr(),
+                basicsize,
+                itemsize: 0,
+                flags: 0,
+                slots: std::ptr::null(),
+            };
+            // SAFETY: `spec` is a valid `PyType_Spec` with no slots.
+            let err = unsafe { from_spec(&mut interp, &spec) }.unwrap_err();
+            assert!(
+                format!("{err:?}").contains("basicsize"),
+                "{basicsize}: {err:?}"
+            );
+        }
     }
 
     static DEALLOCS: AtomicUsize = AtomicUsize::new(0);

@@ -65,6 +65,11 @@ print("is_subtype", m.is_subtype(C, C), m.is_subtype(C, object), m.is_subtype(bo
 print("malloc_free", m.malloc_free(100), m.malloc_free(0), m.malloc_free(1))
 p = m.Plain()
 print("plain", type(p).__name__, type(p) is m.Plain, p is not m.Plain())
+# basicsize 0: instances are sizeof(PyObject), made and freed repeatedly without overrun.
+marks = [m.Marker() for _ in range(100)]
+print("marker", type(marks[0]).__name__, type(marks[0]) is m.Marker, len({id(x) for x in marks}),
+      repr(marks[0])[:20], m.type_info(marks[0]))
+del marks
 
 # PyCMethod_New
 f = m.make_cfunc("o", "bound-self", None, None)
