@@ -373,6 +373,15 @@ pub(super) extern "C" fn object_free(p: *mut c_void) {
     entry((), || unsafe { free(p) });
 }
 
+/// Bytes of one `PyType_GenericAlloc` block: `basicsize + itemsize * (nitems + 1)`
+/// (the extra item is CPython's sentinel), rounded up to 8 like `_PyObject_VAR_SIZE`.
+/// `None` on overflow.
+fn alloc_size(basicsize: usize, itemsize: usize, nitems: isize) -> Option<usize> {
+    let count = usize::try_from(nitems.max(0)).ok()?;
+    let extra = itemsize.checked_mul(count.checked_add(1)?)?;
+    Some(basicsize.checked_add(extra)?.checked_add(7)? & !7)
+}
+
 /// `PyType_GenericAlloc`: a zeroed object of heap type `ty`, count 1.
 pub(super) extern "C" fn type_generic_alloc(ty: *mut Head, nitems: isize) -> *mut Head {
     entry(null_mut(), || {
@@ -385,14 +394,19 @@ pub(super) extern "C" fn type_generic_alloc(ty: *mut Head, nitems: isize) -> *mu
         };
         // SAFETY: `raw_of` only returns the leaked type objects made here.
         let (basicsize, itemsize) = unsafe { ((*raw).tp_basicsize, (*raw).tp_itemsize) };
-        let size = basicsize + itemsize * (nitems.max(0) + 1);
+        // `basicsize >= 16` (checked in `from_spec`); a negative `itemsize` wraps and overflows.
+        let Some(size) = alloc_size(basicsize as usize, itemsize as usize, nitems) else {
+            set_named("MemoryError", "");
+            return null_mut();
+        };
         // SAFETY: plain C allocation of `size` zeroed bytes.
-        let op = unsafe { calloc(1, size.max(1) as usize) }.cast::<Head>();
+        let op = unsafe { calloc(1, size) }.cast::<Head>();
         if op.is_null() {
             set_named("MemoryError", "");
             return null_mut();
         }
-        // SAFETY: `op` is a fresh block of at least `basicsize >= 16` bytes.
+        // SAFETY: `op` is a fresh block of `size >= basicsize >= 16` bytes, and when
+        // `itemsize != 0` it is `>= 24` (`16 + 1`, rounded to 8), which covers `ob_size` at 16..24.
         unsafe {
             (*op).ob_refcnt.set(1);
             (*op).ob_type.set(ty.cast());
@@ -802,6 +816,16 @@ mod tests {
         assert_eq!(offset_of!(RawType, tp_free), 320);
         assert_eq!(offset_of!(RawType, tp_version_tag), 384);
         assert_eq!(size_of::<RawType>(), 416);
+    }
+
+    /// `ob_size` sits at 16..24, so a var-sized block must reach 24 bytes (CPython rounds to 8).
+    #[test]
+    fn alloc_size_rounds_up_to_eight_and_checks_overflow() {
+        assert_eq!(alloc_size(16, 0, 0), Some(16));
+        assert_eq!(alloc_size(16, 1, 0), Some(24));
+        assert_eq!(alloc_size(16, 1, 8), Some(32));
+        assert_eq!(alloc_size(24, 4, 3), Some(40));
+        assert_eq!(alloc_size(usize::MAX, 1, 0), None);
     }
 
     /// A size below the 16-byte head would make `PyType_GenericAlloc` overrun the block.
