@@ -105,6 +105,16 @@ fn enter_int_max_str_digits_guard(
     IntMaxStrDigitsExecutionGuard::enter(interpreter)
 }
 
+/// Tells whether a class is a layout of the C-API layer (a `PyType_FromSpec`
+/// type): such a class is never layout-compatible with a Python one. The C-API
+/// layer registers it (the runtime may not depend on `builtin_modules`).
+#[cfg(feature = "capi")]
+pub(crate) static FOREIGN_LAYOUT_ANCHOR: std::sync::OnceLock<ClassPredicate> =
+    std::sync::OnceLock::new();
+
+#[cfg(feature = "capi")]
+type ClassPredicate = fn(&Rc<RefCell<PyClass>>) -> bool;
+
 #[path = "runtime/threading_rt.rs"]
 pub(crate) mod threading_rt;
 #[cfg(feature = "capi")]
