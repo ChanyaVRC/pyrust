@@ -92,7 +92,92 @@ static PyObject *leak_one(PyObject *self, PyObject *unused) {
     Py_RETURN_NONE;
 }
 
+/* Phase 1B at the 3.9 limited API level: list, dict, the object protocol,
+ * iteration and a C -> Python -> C re-entrant call. */
+
+/* (list, dict, 10 * len(dict) + len(list)): PyList_SetItem steals, the two
+ * borrowed items are read back through PyList_GetItem. */
+static PyObject *containers(PyObject *self, PyObject *unused) {
+    PyObject *l = PyList_New(2);
+    PyObject *d = PyDict_New();
+    PyObject *r = PyTuple_New(3);
+    if (l == NULL || d == NULL || r == NULL) return NULL;
+    PyList_SetItem(l, 0, PyLong_FromLong(1));
+    PyList_SetItem(l, 1, PyUnicode_FromString("two"));
+    PyDict_SetItem(d, PyList_GetItem(l, 1), PyList_GetItem(l, 0));
+    PyTuple_SetItem(r, 2, PyLong_FromSsize_t(PyDict_Size(d) * 10 + PyList_Size(l)));
+    PyTuple_SetItem(r, 0, l);
+    PyTuple_SetItem(r, 1, d);
+    return r;
+}
+
+/* (str(o), len(o), bool(o), o + o) with o compared against itself. */
+static PyObject *protocols(PyObject *self, PyObject *o) {
+    PyObject *s = PyObject_Str(o), *eq = PyObject_RichCompare(o, o, Py_EQ);
+    Py_ssize_t n = PyObject_Size(o);
+    int truth = PyObject_IsTrue(o);
+    PyObject *r = PyTuple_New(4);
+    if (s == NULL || eq == NULL || r == NULL || (n == -1 && PyErr_Occurred()) || truth == -1) {
+        Py_XDECREF(s);
+        Py_XDECREF(eq);
+        Py_XDECREF(r);
+        return NULL;
+    }
+    PyTuple_SetItem(r, 0, s);
+    PyTuple_SetItem(r, 1, PyLong_FromSsize_t(n));
+    PyTuple_SetItem(r, 2, PyBool_FromLong(truth));
+    PyTuple_SetItem(r, 3, eq);
+    return r;
+}
+
+/* callable(*args) through PyObject_CallObject, or callable() through
+ * PyObject_CallNoArgs when `args` is None. */
+static PyObject *call_with(PyObject *self, PyObject *args) {
+    PyObject *callable = PyTuple_GetItem(args, 0), *call_args = PyTuple_GetItem(args, 1);
+    if (callable == NULL || call_args == NULL) return NULL;
+    if (call_args == Py_None) return PyObject_CallNoArgs(callable);
+    return PyObject_CallObject(callable, call_args);
+}
+
+/* recurse(cb, n): 0 for n == 0, else cb(n - 1) + 1 (cb calls recurse again). */
+static PyObject *recurse(PyObject *self, PyObject *args) {
+    PyObject *cb = PyTuple_GetItem(args, 0);
+    long n = PyLong_AsLong(PyTuple_GetItem(args, 1));
+    if (cb == NULL || (n == -1 && PyErr_Occurred())) return NULL;
+    if (n == 0) return PyLong_FromLong(0);
+    PyObject *call_args = PyTuple_New(1);
+    PyTuple_SetItem(call_args, 0, PyLong_FromLong(n - 1));
+    PyObject *r = PyObject_Call(cb, call_args, NULL);
+    Py_DECREF(call_args);
+    if (r == NULL) return NULL;
+    long v = PyLong_AsLong(r);
+    Py_DECREF(r);
+    if (v == -1 && PyErr_Occurred()) return NULL;
+    return PyLong_FromLong(v + 1);
+}
+
+/* Sum of an iterable of ints through PyObject_GetIter / PyIter_Next. */
+static PyObject *total(PyObject *self, PyObject *iterable) {
+    PyObject *it = PyObject_GetIter(iterable), *item;
+    if (it == NULL) return NULL;
+    long sum = 0;
+    while ((item = PyIter_Next(it)) != NULL) {
+        long v = PyLong_AsLong(item);
+        Py_DECREF(item);
+        if (v == -1 && PyErr_Occurred()) break;
+        sum += v;
+    }
+    Py_DECREF(it);
+    if (PyErr_Occurred()) return NULL;
+    return PyLong_FromLong(sum);
+}
+
 static PyMethodDef methods[] = {
+    {"containers", containers, METH_NOARGS, NULL},
+    {"protocols", protocols, METH_O, NULL},
+    {"call_with", call_with, METH_VARARGS, NULL},
+    {"recurse", recurse, METH_VARARGS, NULL},
+    {"total", total, METH_O, NULL},
     {"leak_one", leak_one, METH_NOARGS, NULL},
     {"type_is_long", type_is_long, METH_O, NULL},
     {"type_is_str", type_is_str, METH_O, NULL},

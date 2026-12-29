@@ -140,6 +140,11 @@ jobs:
       - name: Test compiled C abi3 extensions (--features capi)
         run: cargo test -p pyrust --features capi --test capi_abi3_e2e --jobs 1 -- --test-threads=2
 
+      # Unit tests of the `capi` host runtime that no extension can reach, e.g.
+      # a Rust panic inside an `extern "C"` entry becoming a pending SystemError.
+      - name: Unit-test the C-API host runtime (--features capi)
+        run: cargo test -p pyrust --features capi --bin pyrust capi_rt --jobs 1 -- --test-threads=2
+
       # `cargo test` rebuilds the `pyrust` binary (dev-dependency feature
       # unification) next to its unit-test harness, and each of those two
       # rustc processes peaks at ~8.5 GB on Linux. Built in parallel they

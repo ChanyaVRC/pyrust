@@ -159,6 +159,16 @@ fn multi_phase_lim312_module_matches_cpython() {
     });
 }
 
+/// The layouts the shim reproduces (`PyObject`, `PyTypeObject`, `PyModuleDef`,
+/// `PyMethodDef`) are `CHECK`ed at compile time against the real 3.12 headers:
+/// compiling the probe is the assertion.
+#[test]
+fn shim_object_layouts_match_cpython_headers() {
+    let dir = scratch("layout");
+    build_extension(&dir, "capi_layout_check", EXT_SUFFIX);
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
 /// `FileFinder` must pick `<name>.abi3.so` up from `sys.path` (a suffix of
 /// `_imp.extension_suffixes()` on Unix and macOS, not on Windows).
 #[cfg(all(feature = "capi", unix))]
