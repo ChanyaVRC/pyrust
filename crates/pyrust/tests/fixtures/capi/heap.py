@@ -75,6 +75,11 @@ def kind(label, f):  # the message names the type differently, so print the clas
         print(label, "no error")
 
 
+show("eq no args", c.__eq__)
+show("eq two args", c.__eq__, c, c)
+show("lt unbound no other", C.__lt__, c)
+show("hash arg", c.__hash__, 1)
+print("slot wrappers", c.__eq__(c), c.__hash__(), C.__ge__(c, c))
 kind("object.__new__", lambda: object.__new__(C))
 
 

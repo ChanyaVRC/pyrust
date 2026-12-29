@@ -136,6 +136,15 @@ pub(crate) enum Slot {
     Compare(c_int),
 }
 
+/// CPython's `check_num_args` wording for a slot wrapper such as `__eq__`.
+fn slot_arity_error(want: usize, got: usize) -> PyError {
+    let s = if want == 1 { "" } else { "s" };
+    PyError::named(
+        "TypeError",
+        format!("expected {want} argument{s}, got {got}"),
+    )
+}
+
 /// Native state of an `_imp._CapiMethod`: a C function and what it is bound to.
 #[derive(Clone)]
 pub(crate) struct CapiMethod {
@@ -369,6 +378,9 @@ impl CapiMethod {
                 Ok(Value::none())
             }
             Slot::Hash => {
+                if !args.is_empty() {
+                    return Err(slot_arity_error(0, args.len()));
+                }
                 let f: MethHash = unsafe { std::mem::transmute(meth) };
                 let hash = lend(interp, || unsafe { f(slf) });
                 // `-1` is only an error with an exception set.
@@ -379,7 +391,10 @@ impl CapiMethod {
             }
             Slot::Compare(op) => {
                 let f: MethCompare = unsafe { std::mem::transmute(meth) };
-                let other = arg(&args[0]);
+                let [other] = args else {
+                    return Err(slot_arity_error(1, args.len()));
+                };
+                let other = arg(other);
                 let result = lend(interp, || unsafe { f(slf, other, op) });
                 finish(interp, result, &what)
             }
