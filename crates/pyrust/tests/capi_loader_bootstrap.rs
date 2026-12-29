@@ -1,5 +1,5 @@
 //! Phase 0C (#4357): extension-module import guard and `pyrust_capi` shim
-//! bootstrap, driven through the `pyrust` binary.
+//! bootstrap, driven through the `pyrust` binary (real extensions: `capi_abi3_e2e`).
 //!
 //! The always-on test pins the default build (feature `capi` off). The rest run
 //! with `--features capi` and need `pyrust_capi` (and, on Windows,
@@ -133,22 +133,24 @@ mod capi {
     }
 
     #[test]
-    fn abi3_candidates_bootstrap_the_shim_then_report_phase_1() {
-        // Reaching the Phase 1 message requires the real shim to have loaded and
-        // accepted the host vtable; the version in it comes through that vtable.
-        let mut needles = vec![
-            "not yet implemented (Phase 1)",
-            "pyrust_capi: 3.12.3 (PyRust)",
-        ];
-        if cfg!(windows) {
-            // `python3.dll`'s forwarder resolved to the already-loaded shim.
-            needles.push("python3.dll: 3.12.3 (PyRust)");
-        }
+    fn abi3_candidates_bootstrap_the_shim_then_fail_in_the_os_loader() {
+        // These images are not loadable binaries: the error must come from the
+        // OS loader on the extension itself, which only happens once the real
+        // shim has loaded and accepted the host vtable (its own failures name
+        // the shim library).
         for (test, image) in [
             ("pe_abi3", synth::pe64(&["python3.dll"])),
             ("elf_abi3", synth::elf64(&[])),
         ] {
-            assert_all(&run(test, ext_name(), &image, None), &needles);
+            let out = run(test, ext_name(), &image, None);
+            assert_all(
+                &out,
+                &["cannot load extension module 'ext_mod'", ext_name()],
+            );
+            assert!(
+                !out.contains("pyrust_capi.") && !out.contains("libpyrust_capi"),
+                "{out}"
+            );
         }
     }
 
@@ -165,6 +167,5 @@ mod capi {
             &out,
             &["cannot load extension module 'ext_mod'", "cannot load"],
         );
-        assert!(!out.contains("Phase 1"), "{out}");
     }
 }

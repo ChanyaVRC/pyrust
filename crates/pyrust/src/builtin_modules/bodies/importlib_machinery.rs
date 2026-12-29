@@ -1317,19 +1317,17 @@ pyrust_module! {
         /// Create an uninitialized extension module
         fn create_module(args) -> Result<Value> {
             let mut b = args::bind(&SIG_EXT_CREATE_MODULE, args)?;
-            let this = b.take_or_none(0);
+            let _this = b.take_or_none(0);
             let spec = b.take_or_none(1);
-            let name = get(_interp, &spec, "name")?;
-            Err(loaders::extension_unsupported(_interp, &this, name))
+            loaders::extension_call(_interp, "create_dynamic", spec)
         }
 
         /// Initialize an extension module
         fn exec_module(args) -> Result<Value> {
             let mut b = args::bind(&SIG_EXT_EXEC_MODULE, args)?;
-            let this = b.take_or_none(0);
+            let _this = b.take_or_none(0);
             let module = b.take_or_none(1);
-            let name = get(_interp, &module, "__name__")?;
-            Err(loaders::extension_unsupported(_interp, &this, name))
+            loaders::extension_call(_interp, "exec_dynamic", module)
         }
 
         /// Return True if the extension module is a package.
