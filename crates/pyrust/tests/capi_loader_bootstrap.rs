@@ -151,6 +151,12 @@ mod capi {
                 !out.contains("pyrust_capi.") && !out.contains("libpyrust_capi"),
                 "{out}"
             );
+            // The shim's own refusals (version skew, vtable rejection) must not
+            // be what ended the import.
+            assert!(
+                !out.contains("ABI mismatch") && !out.contains("rejected the host vtable"),
+                "{out}"
+            );
         }
     }
 
