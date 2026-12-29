@@ -267,6 +267,19 @@ pub(crate) fn is_heap_class(class: &Rc<RefCell<crate::value::PyClass>>) -> bool 
     })
 }
 
+/// `is_heap_class` for `class` or any ancestor, through `base` and `extra_bases`:
+/// a heap type as a later base still makes instances that `object` cannot stand for.
+fn is_heap_class_or_subclass(class: &Rc<RefCell<crate::value::PyClass>>) -> bool {
+    if is_heap_class(class) {
+        return true;
+    }
+    let bases: Vec<_> = {
+        let c = class.borrow();
+        c.base.iter().chain(&c.extra_bases).cloned().collect()
+    };
+    bases.iter().any(is_heap_class_or_subclass)
+}
+
 /// `tp_name` of the heap type `owner` (`"module.Name"`).
 pub(super) fn type_name(owner: usize) -> String {
     // SAFETY: `owner` is a type object made by `from_spec`, whose name is leaked.
@@ -490,7 +503,7 @@ fn leak_cstring(text: &str) -> *const c_char {
 /// `spec` must be a valid `PyType_Spec`.
 unsafe fn from_spec(interp: &mut Interpreter, spec: *const TypeSpec) -> Result<*mut Head> {
     // A class made here must never become the `__class__` of a plain instance.
-    let _ = crate::interpreter::FOREIGN_LAYOUT_ANCHOR.set(is_heap_class);
+    let _ = crate::interpreter::FOREIGN_LAYOUT_ANCHOR.set(is_heap_class_or_subclass);
     // SAFETY: caller contract for every dereference below.
     let spec = unsafe { &*spec };
     let full_name = unsafe { cstr(spec.name) };

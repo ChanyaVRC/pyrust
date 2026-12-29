@@ -92,6 +92,25 @@ def forge():
 
 
 kind("__class__ forgery", forge)
+
+
+def forge_mi():  # a C type as a later base must not let Empty instances become C instances
+    class M(Empty, m.Counter):
+        __slots__ = ()
+
+    x = Empty()
+    x.__class__ = M
+
+
+def forge_bases():
+    class E:
+        __slots__ = ()
+
+    E.__bases__ = (Empty, m.Counter)
+
+
+kind("__class__ forgery via MI", forge_mi)
+kind("__bases__ forgery via MI", forge_bases)
 print("class attr", C.value is C.__dict__["value"], C.get is C.__dict__["get"])
 print("make_raw", m.make_raw(41), m.make_raw(41).add(1), m.peek(m.make_raw(7)), m.peek(c), m.peek(5))
 print("type_info", m.type_info(c), m.type_info(5), m.type_info(m.Plain()), m.type_info("s"))
