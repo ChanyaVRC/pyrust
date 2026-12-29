@@ -5,6 +5,8 @@ pub(crate) mod api;
 #[cfg(feature = "capi")]
 pub(crate) mod bridge;
 #[cfg(feature = "capi")]
+mod containers;
+#[cfg(feature = "capi")]
 mod errors;
 pub(crate) mod lend;
 pub(crate) mod loader;

@@ -9,11 +9,13 @@ use std::cell::{Cell, RefCell};
 use std::ffi::{CStr, c_char, c_int};
 
 use super::bridge::{Head, decref, from_c, to_c};
+use super::containers::{arg, run, typed};
 use super::lend::{entry, entry_interp};
 use crate::builtin_modules::bz2::support::call;
+use crate::builtin_modules::email_parseaddr::support::call_builtin;
 use crate::error::PyError;
 use crate::interpreter::{Interpreter, value_class};
-use crate::value::{Value, ValueKind};
+use crate::value::{PyDict, PyKey, Value, ValueKind};
 
 struct Pending {
     ty: Value,
@@ -239,4 +241,180 @@ pub(super) extern "C" fn py_err_normalize_exception(
             Err(err) => set_pyerror(interp, err),
         }
     });
+}
+
+// ── PyErr_NewException / unraisable / warn / print ───────────────────────────
+
+/// `PyErr_NewExceptionWithDoc`: `type(<name after the last dot>, bases,
+/// {"__module__": ..., "__doc__": ..., **dict})`.
+pub(super) extern "C" fn py_err_new_exception_with_doc(
+    name: *const c_char,
+    doc: *const c_char,
+    base: *mut Head,
+    dict: *mut Head,
+) -> *mut Head {
+    run(std::ptr::null_mut(), |interp| {
+        // SAFETY: C passes a NUL-terminated `name`; `doc` is NULL or NUL-terminated.
+        let name = unsafe { lossy(name) };
+        let (module, class_name) = name.rsplit_once('.').ok_or_else(|| {
+            PyError::named(
+                "SystemError",
+                "PyErr_NewException: name must be module.class",
+            )
+        })?;
+        let base = if base.is_null() {
+            crate::interpreter::lookup_exc_class("Exception").map(Value::py_class)
+        } else {
+            Some(arg(base)?)
+        };
+        let bases = match base {
+            Some(b) if matches!(b.kind(), ValueKind::Tuple(_)) => b,
+            Some(b) => Value::tuple(vec![b]),
+            None => return Err(PyError::named("SystemError", "Exception is not defined")),
+        };
+        let mut namespace = if dict.is_null() {
+            PyDict::default()
+        } else {
+            typed(dict, Value::is_dict)?
+                .dict_with(PyDict::clone)
+                .unwrap_or_default()
+        };
+        let module_key = PyKey::str_from("__module__");
+        if !namespace.contains_key(&module_key) {
+            namespace.insert(module_key, Value::string(module));
+        }
+        if !doc.is_null() {
+            // SAFETY: as above.
+            namespace.insert(
+                PyKey::str_from("__doc__"),
+                Value::string(unsafe { lossy(doc) }),
+            );
+        }
+        let class = call_builtin(
+            interp,
+            "type",
+            &[Value::string(class_name), bases, Value::dict(namespace)],
+        )?;
+        Ok(to_c(&class))
+    })
+}
+
+/// Reports the pending exception through `sys.unraisablehook` and clears it.
+pub(super) extern "C" fn py_err_write_unraisable(obj: *mut Head) {
+    run((), |interp| {
+        if !is_set() {
+            return Ok(());
+        }
+        let err = take_pyerror(interp);
+        let frames = pyrust_core::take_captured_error_frames().unwrap_or_default();
+        interp.report_unraisable(err, &frames, None, from_c(obj).unwrap_or_else(Value::none));
+        Ok(())
+    });
+}
+
+/// `warnings.warn(message, category, stacklevel)`; -1 if the warning became an
+/// exception.
+pub(super) extern "C" fn py_err_warn_ex(
+    category: *mut Head,
+    message: *const c_char,
+    stacklevel: isize,
+) -> c_int {
+    run(-1, |interp| {
+        let category = if category.is_null() {
+            crate::interpreter::lookup_exc_class("RuntimeWarning")
+                .map_or_else(Value::none, Value::py_class)
+        } else {
+            arg(category)?
+        };
+        let warnings = interp.load_module("warnings")?;
+        let warn = interp.get_attr(&warnings, "warn")?;
+        // SAFETY: C passes a NUL-terminated message.
+        let message = Value::string(unsafe { lossy(message) });
+        call(
+            interp,
+            warn,
+            &[message, category, Value::int(stacklevel as i64)],
+        )?;
+        Ok(0)
+    })
+}
+
+/// `PyErr_PrintEx`: hands the pending exception to `sys.excepthook` and clears
+/// it, also storing it in `sys.last_*` when `set_sys_last_vars` is non-zero.
+// shortcut: a `SystemExit` is printed like any other exception instead of
+// ending the process, and a failing `sys.excepthook` is ignored; upgrade when
+// an extension relies on `PyErr_Print` to exit.
+pub(super) extern "C" fn py_err_print_ex(set_sys_last_vars: c_int) {
+    run((), |interp| {
+        if !is_set() {
+            return Ok(());
+        }
+        let err = take_pyerror(interp);
+        let exc = interp.materialize_pyerror(err)?;
+        let class = value_class(&exc);
+        let traceback = interp.get_attr(&exc, "__traceback__")?;
+        let sys = interp.load_module("sys")?;
+        if set_sys_last_vars != 0 {
+            for (name, value) in [
+                ("last_type", class.clone()),
+                ("last_value", exc.clone()),
+                ("last_traceback", traceback.clone()),
+            ] {
+                interp.assign_attr(sys.clone(), name, value)?;
+            }
+        }
+        let hook = interp.get_attr(&sys, "excepthook")?;
+        let _ = call(interp, hook, &[class, exc, traceback]);
+        Ok(())
+    });
+}
+
+// ── PyException_* ────────────────────────────────────────────────────────────
+
+/// A new reference to `exc.<name>`, NULL (no error) when it is `None`.
+fn exception_attr(exc: *mut Head, name: &str) -> *mut Head {
+    run(std::ptr::null_mut(), |interp| {
+        let value = interp.get_attr(&arg(exc)?, name)?;
+        Ok(if value.is_none() {
+            std::ptr::null_mut()
+        } else {
+            to_c(&value)
+        })
+    })
+}
+
+pub(super) extern "C" fn py_exception_get_cause(exc: *mut Head) -> *mut Head {
+    exception_attr(exc, "__cause__")
+}
+
+pub(super) extern "C" fn py_exception_get_traceback(exc: *mut Head) -> *mut Head {
+    exception_attr(exc, "__traceback__")
+}
+
+/// Steals the reference to `cause` (NULL clears the cause) and, as CPython
+/// does, suppresses the implicit context.
+pub(super) extern "C" fn py_exception_set_cause(exc: *mut Head, cause: *mut Head) {
+    entry((), || {
+        run((), |interp| {
+            let exc = arg(exc)?;
+            let cause = if cause.is_null() {
+                Value::none()
+            } else {
+                arg(cause)?
+            };
+            interp.assign_attr(exc.clone(), "__cause__", cause)?;
+            interp.assign_attr(exc, "__suppress_context__", Value::bool_(true))?;
+            Ok(())
+        });
+        // SAFETY: the caller handed over one reference to `cause`.
+        unsafe { decref(cause) };
+    });
+}
+
+/// Does *not* steal `tb`; `None` clears the traceback.
+pub(super) extern "C" fn py_exception_set_traceback(exc: *mut Head, tb: *mut Head) -> c_int {
+    run(-1, |interp| {
+        interp.assign_attr(arg(exc)?, "__traceback__", arg(tb)?)?;
+        Ok(0)
+    })
 }

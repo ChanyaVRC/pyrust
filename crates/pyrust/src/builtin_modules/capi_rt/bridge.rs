@@ -30,7 +30,7 @@ pub(super) struct Head {
 const IMMORTAL_REFCNT: isize = 0xFFFF_FFFF;
 
 /// Host-side names of the `PyExc_*` variables, in the order of `ShimData::exc`.
-pub(super) const EXC_NAMES: [&str; 12] = [
+pub(super) const EXC_NAMES: [&str; 17] = [
     "BaseException",
     "Exception",
     "TypeError",
@@ -43,6 +43,11 @@ pub(super) const EXC_NAMES: [&str; 12] = [
     "AttributeError",
     "ImportError",
     "MemoryError",
+    "UserWarning",
+    "Warning",
+    "NotImplementedError",
+    "BufferError",
+    "UnicodeDecodeError",
 ];
 
 /// Mirrors `pyrust_capi::ShimData`.
@@ -64,6 +69,8 @@ pub(super) struct ShimData {
     pub tuple_type: *mut c_void,
     pub module_type: *mut c_void,
     pub module_def_type: *mut c_void,
+    pub list_type: *mut c_void,
+    pub dict_type: *mut c_void,
     pub exc: [*mut *mut Head; EXC_NAMES.len()],
 }
 
@@ -180,6 +187,8 @@ fn is_proxy(op: *mut Head) -> bool {
         d.bytes_type,
         d.tuple_type,
         d.module_type,
+        d.list_type,
+        d.dict_type,
     ]
     .contains(&ty)
 }
@@ -296,6 +305,8 @@ pub(super) fn to_c(value: &Value) -> *mut Head {
         ValueKind::Bytes(_) => (d.bytes_type, value.as_bytes().map_or(0, <[u8]>::len)),
         ValueKind::Tuple(items) => (d.tuple_type, items.len()),
         ValueKind::PyModule(_) => (d.module_type, 0),
+        ValueKind::List(_) => (d.list_type, 0),
+        ValueKind::Dict(_) => (d.dict_type, 0),
         ValueKind::PyClass(_) => match published_exception(value) {
             Some(published) => return published,
             None => (d.type_type, 0),
