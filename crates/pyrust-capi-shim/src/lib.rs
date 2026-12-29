@@ -512,8 +512,8 @@ mod tests {
         let slots = size_of::<HostVTable>() / size_of::<usize>();
         let mut raw = vec![unused_void0 as *const () as usize; slots];
         raw[0] = fake_version as *const () as usize;
-        let last = slots - 1; // `proxy_dealloc`
-        raw[last] = dealloc_probe as *const () as usize;
+        let dealloc = std::mem::offset_of!(HostVTable, proxy_dealloc) / size_of::<usize>();
+        raw[dealloc] = dealloc_probe as *const () as usize;
         let vtable = raw.as_ptr().cast::<HostVTable>();
         // SAFETY: `raw` outlives the process in this test (leaked below).
         let data = unsafe { pyrust_capi_init(vtable) };
