@@ -203,8 +203,26 @@ static PyObject *module_info(PyObject *self, PyObject *unused) {
     return t;
 }
 
+/* Pointer identity: the small-int cache hands out one PyObject* per value, and
+ * the same object always converts to the same PyObject*. */
+static PyObject *identity(PyObject *self, PyObject *args) {
+    PyObject *same = PyTuple_GetItem(args, 0), *other = PyTuple_GetItem(args, 1); /* borrowed */
+    long smalls[] = {-5, 0, 7, 256};
+    PyObject *t = PyTuple_New(5);
+    if (t == NULL) return NULL;
+    for (Py_ssize_t i = 0; i < 4; i++) {
+        PyObject *a = PyLong_FromLong(smalls[i]), *b = PyLong_FromLong(smalls[i]);
+        PyTuple_SetItem(t, i, PyBool_FromLong(a == b));
+        Py_XDECREF(a);
+        Py_XDECREF(b);
+    }
+    PyTuple_SetItem(t, 4, PyBool_FromLong(same == other));
+    return t;
+}
+
 static PyMethodDef methods[] = {
     {"noargs", noargs, METH_NOARGS, "noargs doc"},
+    {"identity", identity, METH_VARARGS, NULL},
     {"echo", echo, METH_O, NULL},
     {"add", add, METH_VARARGS, NULL},
     {"kw", (PyCFunction)(void (*)(void))kw, METH_VARARGS | METH_KEYWORDS, NULL},
