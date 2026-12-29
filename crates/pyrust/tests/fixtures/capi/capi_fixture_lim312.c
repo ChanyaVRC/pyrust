@@ -129,6 +129,16 @@ static PyObject *fetch_restore(PyObject *self, PyObject *unused) {
     return NULL;
 }
 
+/* PyTuple_SetItem on a non-tuple fails with SystemError and still steals `item`. */
+static PyObject *set_item_non_tuple(PyObject *self, PyObject *arg) {
+    /* A fresh int each call (arg is `[n]`): a leaked reference shows up in live(). */
+    PyObject *n = PyList_GetItem(arg, 0); /* borrowed */
+    int rc = PyTuple_SetItem(arg, 0, PyLong_FromLong(1000000 + PyLong_AsLong(n)));
+    int is_system_error = PyErr_ExceptionMatches(PyExc_SystemError);
+    PyErr_Clear();
+    return PyBool_FromLong(rc == -1 && is_system_error);
+}
+
 /* PyErr_Fetch hands back a normalized instance, as CPython 3.12 does. */
 static PyObject *fetch_unnormalized(PyObject *self, PyObject *unused) {
     PyObject *t, *v, *tb;
@@ -706,6 +716,7 @@ static PyMethodDef methods[] = {
     {"catch_type_error", catch_type_error, METH_O, NULL},
     {"fetch_restore", fetch_restore, METH_NOARGS, NULL},
     {"fetch_unnormalized", fetch_unnormalized, METH_NOARGS, NULL},
+    {"set_item_non_tuple", set_item_non_tuple, METH_O, NULL},
     {"kind", kind, METH_O, NULL},
     {"bigs", bigs, METH_NOARGS, NULL},
     {"as_long_overflow", as_long_overflow, METH_O, NULL},
