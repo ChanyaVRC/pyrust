@@ -36,6 +36,33 @@ show("fail", m.fail, "x")
 show("fail tuple", m.fail, ("a", 1))
 show("fail none", m.fail, None)
 
+show("containers", m.containers)
+for v in ([1, 2], "abc", {"k": 1}, (), 7, None):
+    show("protocols", m.protocols, v)
+show("call_with", m.call_with, max, (3, 9, 4))
+show("call_with noargs", m.call_with, lambda: "none", None)
+show("call_with list", m.call_with, len, [1])
+show("call_with raises", m.call_with, int, ("x",))
+
+
+def cb(n):
+    return m.recurse(cb, n)
+
+
+def cb_raise(n):
+    if n == 0:
+        raise ValueError("deep")
+    return m.recurse(cb_raise, n)
+
+
+show("recurse", m.recurse, cb, 64)
+show("recurse raises", m.recurse, cb_raise, 64)
+show("recurse after", m.recurse, cb, 3)
+show("total", m.total, [1, 2, 3])
+show("total gen", m.total, (i * i for i in range(5)))
+show("total str", m.total, ["a"])
+show("total int", m.total, 5)
+
 before = live()
 m.leak_one()
 # CPython has no counter (`live` is the constant 0 there).
@@ -47,6 +74,15 @@ for i in range(1000):
     m.tuple_errors()
     m.type_is_long(i + 10**12)
     m.refcount_delta([i])
+    m.containers()
+    m.protocols([i, "x"])
+    m.call_with(max, (i, 3))
+    m.recurse(cb, 8)
+    m.total((j for j in range(5)))
+    try:
+        m.recurse(cb_raise, 8)
+    except ValueError:
+        pass
     try:
         m.fail("e" + str(i))
     except TypeError:

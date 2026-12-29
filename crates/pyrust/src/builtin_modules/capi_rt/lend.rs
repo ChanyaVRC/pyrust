@@ -98,6 +98,28 @@ mod tests {
         assert!(active().is_null());
     }
 
+    /// A panic inside an `extern "C"` entry must neither unwind into C nor
+    /// abort: it comes back as the error sentinel with a `SystemError` pending.
+    #[cfg(feature = "capi")]
+    #[test]
+    fn entry_turns_a_panic_into_a_pending_system_error() {
+        use crate::builtin_modules::capi_rt::errors;
+        errors::clear();
+        assert_eq!(entry(-7, || 3), 3);
+        assert!(!errors::is_set());
+
+        assert_eq!(entry(-7, || -> i32 { panic!("boom") }), -7);
+        assert!(errors::is_set());
+        let mut interp = Interpreter::default();
+        let err = errors::take_pyerror(&mut interp);
+        let exc = interp.materialize_pyerror(err).unwrap();
+        assert_eq!(
+            crate::interpreter::value_type_name_str(&exc).to_string(),
+            "SystemError"
+        );
+        assert!(!errors::is_set());
+    }
+
     #[test]
     fn restores_after_panic() {
         let mut interp = Interpreter::default();

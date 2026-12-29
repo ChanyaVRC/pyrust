@@ -3,6 +3,7 @@
  * error C-API. Results are checked against CPython 3.12 running the same binary. */
 #define Py_LIMITED_API 0x030c0000
 #include <Python.h>
+#include <stdarg.h>
 #include <stdlib.h>
 #include <string.h>
 
@@ -137,6 +138,8 @@ static PyObject *kind(PyObject *self, PyObject *arg) {
     else if (PyBytes_Check(arg)) k = "bytes";
     else if (PyTuple_Check(arg)) k = "tuple";
     else if (Py_IS_TYPE(arg, &PyModule_Type)) k = "module";
+    else if (PyList_Check(arg)) k = "list";
+    else if (PyDict_Check(arg)) k = "dict";
     return PyUnicode_FromString(k);
 }
 
@@ -220,9 +223,302 @@ static PyObject *identity(PyObject *self, PyObject *args) {
     return t;
 }
 
+/* ---- Phase 1B: list, dict, object protocol, iteration, exceptions ---- */
+
+#define FAST(name) static PyObject *name(PyObject *self, PyObject *const *args, Py_ssize_t nargs)
+#define ARGS(n) \
+    if (nargs != (n)) { PyErr_SetString(PyExc_TypeError, "wrong number of arguments"); return NULL; }
+#define ENTRY(name) {#name, (PyCFunction)(void (*)(void))name, METH_FASTCALL, NULL}
+#define NONE_TO_NULL(o) ((o) == Py_None ? NULL : (o))
+
+/* A tuple of `n` new references (stolen). NULL, with the references released,
+ * if any is NULL (the exception stays set). */
+static PyObject *pack(Py_ssize_t n, ...) {
+    va_list ap;
+    va_start(ap, n);
+    PyObject *t = PyTuple_New(n);
+    int ok = t != NULL;
+    for (Py_ssize_t i = 0; i < n; i++) {
+        PyObject *item = va_arg(ap, PyObject *);
+        if (item == NULL) ok = 0;
+        if (ok) PyTuple_SetItem(t, i, item);
+        else Py_XDECREF(item);
+    }
+    va_end(ap);
+    if (!ok) {
+        Py_XDECREF(t);
+        return NULL;
+    }
+    return t;
+}
+
+/* A C status as an int; NULL when it is the error value with an exception set. */
+static PyObject *status(long v) {
+    if (v == -1 && PyErr_Occurred()) return NULL;
+    return PyLong_FromLong(v);
+}
+
+/* 1 if the pending exception matches `cls`; the exception is cleared. */
+static int caught(PyObject *cls) {
+    int m = PyErr_ExceptionMatches(cls);
+    PyErr_Clear();
+    return m;
+}
+
+static PyObject *list_ops(PyObject *self, PyObject *seed_obj) {
+    long seed = PyLong_AsLong(seed_obj);
+    if (seed == -1 && PyErr_Occurred()) return NULL;
+    PyObject *l = PyList_New(3);
+    if (l == NULL) return NULL;
+    for (long i = 0; i < 3; i++) {
+        if (PyList_SetItem(l, i, PyLong_FromLong(seed + i)) < 0) { /* steals */
+            Py_DECREF(l);
+            return NULL;
+        }
+    }
+    PyObject *s = PyUnicode_FromString("x");
+    if (s == NULL || PyList_Append(l, s) < 0) {
+        Py_XDECREF(s);
+        Py_DECREF(l);
+        return NULL;
+    }
+    Py_DECREF(s); /* PyList_Append does not steal */
+    PyObject *second = Py_XNewRef(PyList_GetItem(l, 1)); /* borrowed */
+    Py_ssize_t n = PyList_Size(l);
+    int get_oob = PyList_GetItem(l, 99) == NULL && caught(PyExc_IndexError);
+    /* SetItem steals the new item even on failure. */
+    int set_oob = PyList_SetItem(l, -1, PyLong_FromLong(7)) == -1 && caught(PyExc_IndexError);
+    int size_of_int = PyList_Size(second) == -1 && caught(PyExc_SystemError);
+    int append_to_int = PyList_Append(second, l) == -1 && caught(PyExc_SystemError);
+    return pack(7, l, PyLong_FromSsize_t(n), second, PyBool_FromLong(get_oob),
+                PyBool_FromLong(set_oob), PyBool_FromLong(size_of_int),
+                PyBool_FromLong(append_to_int));
+}
+
+static PyObject *dict_ops(PyObject *self, PyObject *seed_obj) {
+    long seed = PyLong_AsLong(seed_obj);
+    if (seed == -1 && PyErr_Occurred()) return NULL;
+    PyObject *d = PyDict_New();
+    if (d == NULL) return NULL;
+    const char *names[] = {"a", "b", "c"};
+    for (long i = 0; i < 3; i++) {
+        PyObject *k = PyUnicode_FromString(names[i]), *v = PyLong_FromLong(seed + i);
+        int rc = (k != NULL && v != NULL) ? PyDict_SetItem(d, k, v) : -1; /* steals nothing */
+        Py_XDECREF(k);
+        Py_XDECREF(v);
+        if (rc < 0) {
+            Py_DECREF(d);
+            return NULL;
+        }
+    }
+    PyObject *key_b = PyUnicode_FromString("b"), *key_z = PyUnicode_FromString("z");
+    PyObject *bad_key = PyList_New(0);
+    PyObject *hit = Py_XNewRef(PyDict_GetItemWithError(d, key_b)); /* borrowed */
+    int hit_ok = hit != NULL && PyErr_Occurred() == NULL;
+    int miss_ok = PyDict_GetItemWithError(d, key_z) == NULL && PyErr_Occurred() == NULL;
+    int unhashable = PyDict_GetItemWithError(d, bad_key) == NULL && caught(PyExc_TypeError);
+    int set_unhashable = PyDict_SetItem(d, bad_key, key_b) == -1 && caught(PyExc_TypeError);
+    int size_of_str = PyDict_Size(key_b) == -1 && caught(PyExc_SystemError);
+    PyObject *keys = PyList_New(0), *values = PyList_New(0);
+    Py_ssize_t pos = 0, only_keys = 0, only_values = 0;
+    PyObject *k, *v;
+    while (PyDict_Next(d, &pos, &k, &v)) { /* borrowed */
+        PyList_Append(keys, k);
+        PyList_Append(values, v);
+    }
+    pos = 0;
+    while (PyDict_Next(d, &pos, &k, NULL)) only_keys++;
+    pos = 0;
+    while (PyDict_Next(d, &pos, NULL, &v)) only_values++;
+    Py_XDECREF(key_b);
+    Py_XDECREF(key_z);
+    Py_XDECREF(bad_key);
+    return pack(11, d, PyLong_FromSsize_t(PyDict_Size(d)), hit, PyBool_FromLong(hit_ok),
+                PyBool_FromLong(miss_ok), PyBool_FromLong(unhashable),
+                PyBool_FromLong(set_unhashable), PyBool_FromLong(size_of_str), keys, values,
+                PyLong_FromSsize_t(only_keys * 10 + only_values));
+}
+
+FAST(obj_str_repr) {
+    ARGS(1);
+    PyObject *s = PyObject_Str(args[0]);
+    if (s == NULL) return NULL;
+    PyObject *r = PyObject_Repr(args[0]);
+    if (r == NULL) {
+        Py_DECREF(s);
+        return NULL;
+    }
+    return pack(2, s, r);
+}
+FAST(obj_truth) { ARGS(1); return status(PyObject_IsTrue(args[0])); }
+FAST(obj_size) { ARGS(1); return status(PyObject_Size(args[0])); }
+FAST(obj_hash) { ARGS(1); return status(PyObject_Hash(args[0])); }
+FAST(obj_compare) {
+    ARGS(3);
+    long op = PyLong_AsLong(args[2]);
+    if (op == -1 && PyErr_Occurred()) return NULL;
+    return PyObject_RichCompare(args[0], args[1], (int)op);
+}
+FAST(obj_getattr) { ARGS(2); return PyObject_GetAttr(args[0], args[1]); }
+FAST(obj_setattr) {
+    ARGS(3);
+    if (PyObject_SetAttr(args[0], args[1], args[2]) < 0) return NULL;
+    Py_RETURN_NONE;
+}
+FAST(obj_delattr) {
+    ARGS(2);
+    if (PyObject_SetAttr(args[0], args[1], NULL) < 0) return NULL;
+    Py_RETURN_NONE;
+}
+FAST(obj_setattr_string) {
+    ARGS(3);
+    const char *name = PyUnicode_AsUTF8AndSize(args[1], NULL);
+    if (name == NULL || PyObject_SetAttrString(args[0], name, args[2]) < 0) return NULL;
+    Py_RETURN_NONE;
+}
+FAST(obj_getitem) { ARGS(2); return PyObject_GetItem(args[0], args[1]); }
+FAST(obj_setitem) {
+    ARGS(3);
+    if (PyObject_SetItem(args[0], args[1], args[2]) < 0) return NULL;
+    Py_RETURN_NONE;
+}
+FAST(obj_delitem) {
+    ARGS(2);
+    if (PyObject_DelItem(args[0], args[1]) < 0) return NULL;
+    Py_RETURN_NONE;
+}
+FAST(obj_isinstance) { ARGS(2); return status(PyObject_IsInstance(args[0], args[1])); }
+FAST(obj_issubclass) { ARGS(2); return status(PyObject_IsSubclass(args[0], args[1])); }
+FAST(obj_iterate) {
+    ARGS(1);
+    PyObject *it = PyObject_GetIter(args[0]);
+    if (it == NULL) return NULL;
+    PyObject *out = PyList_New(0), *item;
+    while (out != NULL && (item = PyIter_Next(it)) != NULL) { /* new reference */
+        int rc = PyList_Append(out, item);
+        Py_DECREF(item);
+        if (rc < 0) Py_CLEAR(out);
+    }
+    Py_DECREF(it);
+    if (PyErr_Occurred()) { /* an iterator error, not exhaustion */
+        Py_XDECREF(out);
+        return NULL;
+    }
+    return out;
+}
+FAST(obj_call) { ARGS(3); return PyObject_Call(args[0], args[1], NONE_TO_NULL(args[2])); }
+FAST(obj_call_object) { ARGS(2); return PyObject_CallObject(args[0], NONE_TO_NULL(args[1])); }
+FAST(obj_call_noargs) { ARGS(1); return PyObject_CallNoArgs(args[0]); }
+
+/* C -> Python -> C ...: recurse(cb, n) = 0 for n == 0, else cb(n - 1) + 1, where
+ * cb is expected to call recurse again. */
+FAST(recurse) {
+    ARGS(2);
+    long n = PyLong_AsLong(args[1]);
+    if (n == -1 && PyErr_Occurred()) return NULL;
+    if (n == 0) return PyLong_FromLong(0);
+    PyObject *call_args = PyTuple_New(1);
+    if (call_args == NULL) return NULL;
+    PyTuple_SetItem(call_args, 0, PyLong_FromLong(n - 1));
+    PyObject *r = PyObject_Call(args[0], call_args, NULL);
+    Py_DECREF(call_args);
+    if (r == NULL) return NULL;
+    long v = PyLong_AsLong(r);
+    Py_DECREF(r);
+    if (v == -1 && PyErr_Occurred()) return NULL;
+    return PyLong_FromLong(v + 1);
+}
+
+FAST(new_exc) { /* name, doc | None, base | None, dict | None */
+    ARGS(4);
+    const char *name = PyUnicode_AsUTF8AndSize(args[0], NULL);
+    if (name == NULL) return NULL;
+    const char *doc = NULL;
+    if (args[1] != Py_None && (doc = PyUnicode_AsUTF8AndSize(args[1], NULL)) == NULL) return NULL;
+    return PyErr_NewExceptionWithDoc(name, doc, NONE_TO_NULL(args[2]), NONE_TO_NULL(args[3]));
+}
+
+FAST(exc_cause) { /* exc, cause | None -> (GetCause or None, __suppress_context__) */
+    ARGS(2);
+    PyException_SetCause(args[0], Py_XNewRef(NONE_TO_NULL(args[1]))); /* steals */
+    PyObject *got = PyException_GetCause(args[0]);                    /* new reference */
+    PyObject *name = PyUnicode_FromString("__suppress_context__");
+    PyObject *suppress = name == NULL ? NULL : PyObject_GetAttr(args[0], name);
+    Py_XDECREF(name);
+    return pack(2, got != NULL ? got : Py_NewRef(Py_None), suppress);
+}
+
+FAST(exc_traceback) { /* exc, tb | None -> (SetTraceback status, GetTraceback or None) */
+    ARGS(2);
+    int rc = PyException_SetTraceback(args[0], args[1]); /* does not steal */
+    if (rc < 0) return NULL;
+    PyObject *got = PyException_GetTraceback(args[0]); /* new reference */
+    return pack(2, PyLong_FromLong(rc), got != NULL ? got : Py_NewRef(Py_None));
+}
+
+FAST(warn) { /* category | None, message, stacklevel */
+    ARGS(3);
+    const char *msg = PyUnicode_AsUTF8AndSize(args[1], NULL);
+    long level = PyLong_AsLong(args[2]);
+    if (msg == NULL || (level == -1 && PyErr_Occurred())) return NULL;
+    if (PyErr_WarnEx(NONE_TO_NULL(args[0]), msg, level) < 0) return NULL;
+    Py_RETURN_NONE;
+}
+
+FAST(unraisable) {
+    ARGS(1);
+    PyErr_SetString(PyExc_ValueError, "unraisable boom");
+    PyErr_WriteUnraisable(args[0]);
+    return PyBool_FromLong(PyErr_Occurred() == NULL);
+}
+
+FAST(print_ex) {
+    ARGS(1);
+    long flag = PyLong_AsLong(args[0]);
+    PyErr_SetString(PyExc_TypeError, "printed");
+    PyErr_PrintEx((int)flag);
+    return PyBool_FromLong(PyErr_Occurred() == NULL);
+}
+
+/* The Phase 1B PyExc_* variables: class hierarchy and PyErr_Occurred identity. */
+static PyObject *exc_vars(PyObject *self, PyObject *unused) {
+    /* UnicodeDecodeError cannot be raised from a bare message (CPython builds the
+     * instance eagerly and fails), so only its name and place in the hierarchy are read. */
+    PyObject *vars[] = {PyExc_UserWarning, PyExc_Warning, PyExc_NotImplementedError,
+                        PyExc_BufferError};
+    int same[4];
+    for (int i = 0; i < 4; i++) {
+        PyErr_SetString(vars[i], "x");
+        same[i] = PyErr_Occurred() == vars[i];
+        PyErr_Clear();
+    }
+    PyObject *name_attr = PyUnicode_FromString("__name__");
+    PyObject *decode_name = name_attr == NULL ? NULL : PyObject_GetAttr(PyExc_UnicodeDecodeError, name_attr);
+    Py_XDECREF(name_attr);
+    return pack(10, PyBool_FromLong(PyErr_GivenExceptionMatches(PyExc_NotImplementedError, PyExc_RuntimeError)),
+                PyBool_FromLong(PyErr_GivenExceptionMatches(PyExc_UnicodeDecodeError, PyExc_ValueError)),
+                PyBool_FromLong(PyErr_GivenExceptionMatches(PyExc_BufferError, PyExc_Exception)),
+                PyBool_FromLong(PyErr_GivenExceptionMatches(PyExc_UserWarning, PyExc_Warning)),
+                PyBool_FromLong(PyErr_GivenExceptionMatches(PyExc_UserWarning, PyExc_ValueError)),
+                PyBool_FromLong(same[0]), PyBool_FromLong(same[1]), PyBool_FromLong(same[2]),
+                PyBool_FromLong(same[3]), decode_name);
+}
+
+FAST(raise_not_implemented) { ARGS(1); PyErr_SetObject(PyExc_NotImplementedError, args[0]); return NULL; }
+
 static PyMethodDef methods[] = {
     {"noargs", noargs, METH_NOARGS, "noargs doc"},
     {"identity", identity, METH_VARARGS, NULL},
+    {"list_ops", list_ops, METH_O, NULL},
+    {"dict_ops", dict_ops, METH_O, NULL},
+    {"exc_vars", exc_vars, METH_NOARGS, NULL},
+    ENTRY(obj_str_repr), ENTRY(obj_truth), ENTRY(obj_size), ENTRY(obj_hash), ENTRY(obj_compare),
+    ENTRY(obj_getattr), ENTRY(obj_setattr), ENTRY(obj_delattr), ENTRY(obj_setattr_string),
+    ENTRY(obj_getitem), ENTRY(obj_setitem), ENTRY(obj_delitem), ENTRY(obj_isinstance),
+    ENTRY(obj_issubclass), ENTRY(obj_iterate), ENTRY(obj_call), ENTRY(obj_call_object),
+    ENTRY(obj_call_noargs), ENTRY(recurse), ENTRY(new_exc), ENTRY(exc_cause),
+    ENTRY(exc_traceback), ENTRY(warn), ENTRY(unraisable), ENTRY(print_ex),
+    ENTRY(raise_not_implemented),
     {"echo", echo, METH_O, NULL},
     {"add", add, METH_VARARGS, NULL},
     {"kw", (PyCFunction)(void (*)(void))kw, METH_VARARGS | METH_KEYWORDS, NULL},
