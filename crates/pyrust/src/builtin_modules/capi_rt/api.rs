@@ -14,8 +14,8 @@ use pyrust_core::PyErrorKind;
 
 use super::abi::HostVTable;
 use super::bridge::{
-    Head, anchor, building_bytes, decref, from_c, is_proxy_of_type, new_building_bytes,
-    new_building_tuple, to_c, tuple_type, with_prefix,
+    Head, anchor, building_bytes, builtin_value, decref, from_c, is_proxy, is_proxy_of_type,
+    new_building_bytes, new_building_tuple, to_c, tuple_type, with_prefix,
 };
 use super::containers;
 use super::errors::{
@@ -177,11 +177,11 @@ extern "C" fn long_from_ssize_t(v: isize) -> Obj {
 }
 
 extern "C" fn long_as_long(op: Obj) -> c_long {
-    entry(-1, || as_c_long(op))
+    entry_interp(-1, |interp| as_c_long(interp, op))
 }
 
 extern "C" fn long_as_long_long(op: Obj) -> c_longlong {
-    entry(-1, || as_i64(op, "long long"))
+    entry_interp(-1, |interp| as_i64(interp, op, "long long"))
 }
 
 extern "C" fn float_from_double(v: f64) -> Obj {
@@ -197,23 +197,16 @@ fn bad_argument() {
     set_named("TypeError", "bad argument type for built-in operation");
 }
 
-/// `(int) op` as `i64`; sets the pending error and returns `-1` on failure.
-fn as_i64(op: Obj, c_type: &str) -> i64 {
+/// `(int) op` as `i64` (through `__index__`, like `PyLong_AsLong`); sets the
+/// pending error and returns `-1` on failure.
+fn as_i64(interp: &mut Interpreter, op: Obj, c_type: &str) -> i64 {
     let Some(v) = from_c(op) else {
         bad_argument();
         return -1;
     };
-    match v.kind() {
-        ValueKind::Int(n) => n,
-        ValueKind::Bool(b) => i64::from(b),
-        ValueKind::BigInt(_) => {
-            set_named(
-                "OverflowError",
-                format!("Python int too large to convert to C {c_type}"),
-            );
-            -1
-        }
-        _ => {
+    let index = match interp.try_value_to_index(&v) {
+        Ok(Some(index)) => index,
+        Ok(None) => {
             set_named(
                 "TypeError",
                 format!(
@@ -221,13 +214,28 @@ fn as_i64(op: Obj, c_type: &str) -> i64 {
                     value_type_name_str(&v)
                 ),
             );
+            return -1;
+        }
+        Err(e) => {
+            set_pyerror(interp, e);
+            return -1;
+        }
+    };
+    match index.kind() {
+        ValueKind::Int(n) => n,
+        ValueKind::Bool(b) => i64::from(b),
+        _ => {
+            set_named(
+                "OverflowError",
+                format!("Python int too large to convert to C {c_type}"),
+            );
             -1
         }
     }
 }
 
-fn as_c_long(op: Obj) -> c_long {
-    let n = as_i64(op, "long");
+fn as_c_long(interp: &mut Interpreter, op: Obj) -> c_long {
+    let n = as_i64(interp, op, "long");
     if n == -1 {
         return -1; // either the value or an error already pending
     }
@@ -261,6 +269,20 @@ extern "C" fn float_as_double(op: Obj) -> f64 {
                     set_pyerror(interp, e);
                     -1.0
                 })
+            }
+            // An instance with `__float__` / `__index__` (`float()` applies both).
+            ValueKind::PyInstance(_)
+                if ["__float__", "__index__"]
+                    .iter()
+                    .any(|name| interp.get_attr(&v, name).is_ok()) =>
+            {
+                match call_builtin(interp, "float", std::slice::from_ref(&v)) {
+                    Ok(f) => f.as_float().unwrap_or(-1.0),
+                    Err(e) => {
+                        set_pyerror(interp, e);
+                        -1.0
+                    }
+                }
             }
             _ => {
                 set_named(
@@ -336,7 +358,7 @@ extern "C" fn unicode_from_string_and_size(s: *const c_char, size: isize) -> Obj
 
 extern "C" fn unicode_as_utf8_and_size(op: Obj, size: *mut isize) -> *const c_char {
     entry(null(), || {
-        let is_str = from_c(op).is_some_and(|v| v.is_str());
+        let is_str = from_c(op).is_some_and(|v| builtin_value(&v).is_str());
         if !is_str {
             bad_argument();
             return null();
@@ -345,7 +367,7 @@ extern "C" fn unicode_as_utf8_and_size(op: Obj, size: *mut isize) -> *const c_ch
         unsafe {
             with_prefix(op, |p| {
                 if !size.is_null() {
-                    *size = p.value().as_str().map_or(0, str::len) as isize;
+                    *size = builtin_value(p.value()).as_str().map_or(0, str::len) as isize;
                 }
                 p.text().cast::<c_char>().cast_const()
             })
@@ -355,7 +377,8 @@ extern "C" fn unicode_as_utf8_and_size(op: Obj, size: *mut isize) -> *const c_ch
 
 extern "C" fn unicode_as_utf8_string(op: Obj) -> Obj {
     entry(null_mut(), || {
-        match from_c(op).as_ref().and_then(Value::as_str) {
+        let str_value = from_c(op).map(|v| builtin_value(&v));
+        match str_value.as_ref().and_then(Value::as_str) {
             Some(s) => to_c(&Value::bytes(s.as_bytes().to_vec())),
             None => {
                 bad_argument();
@@ -390,7 +413,7 @@ fn expect_bytes(op: Obj) -> bool {
         bad_argument();
         return false;
     };
-    let ok = v.as_bytes().is_some();
+    let ok = builtin_value(&v).as_bytes().is_some();
     if !ok {
         set_named(
             "TypeError",
@@ -423,7 +446,7 @@ extern "C" fn bytes_size(op: Obj) -> isize {
             return -1;
         }
         from_c(op)
-            .and_then(|v| v.as_bytes().map(|b| b.len() as isize))
+            .and_then(|v| builtin_value(&v).as_bytes().map(|b| b.len() as isize))
             .unwrap_or(-1)
     })
 }
@@ -442,12 +465,14 @@ extern "C" fn tuple_new(size: isize) -> Obj {
 
 /// Runs `f` on the items of tuple proxy `op`, or sets `SystemError`.
 fn with_items<R>(op: Obj, f: impl FnOnce(&[Value]) -> R) -> Option<R> {
-    if !is_proxy_of_type(op, tuple_type()) {
+    // SAFETY: `is_proxy` validated `op`.
+    let result = is_proxy(op)
+        .then(|| unsafe { with_prefix(op, |p| p.with_tuple_items(f)) })
+        .flatten();
+    if result.is_none() {
         set_named("SystemError", "bad argument to internal function");
-        return None;
     }
-    // SAFETY: `is_proxy_of_type` validated `op`.
-    unsafe { with_prefix(op, |p| p.items().map(f)) }
+    result
 }
 
 extern "C" fn tuple_size(op: Obj) -> isize {

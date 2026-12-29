@@ -314,6 +314,67 @@ print("list cache", m.cache_peek(1), live() - cache_before < 20)
 show("cache_peek bad index", m.cache_peek, 9)
 m.cache_clear()
 show("cache_peek cleared", m.cache_peek, 0)
+# Instances of builtin subclasses (enum, namedtuple, user subclasses) and of
+# exceptions, plus the `__index__` / `__float__` protocols.
+import enum, re, collections
+
+
+class Hue(enum.IntEnum):
+    RED = 1
+
+
+class Boom(Exception):
+    pass
+
+
+class Idx:
+    def __index__(self):
+        return 42
+
+
+class Flt:
+    def __float__(self):
+        return 3.5
+
+
+class MyInt(int):
+    pass
+
+
+class MyStr(str):
+    pass
+
+
+class MyBytes(bytes):
+    pass
+
+
+class MyList(list):
+    pass
+
+
+class MyDict(dict):
+    pass
+
+
+Pt = collections.namedtuple("Pt", "x y")
+samples = (Hue.RED, re.IGNORECASE, MyInt(5), MyStr("sé"), Pt(1, 2), MyList([1, 2]),
+           MyDict(a=1), MyBytes(b"bb"), ValueError("v"), KeyError("k"), Boom("e"), Obj(), Idx(),
+           Flt(), 1.5, True, None)
+for v in samples:
+    name = type(v).__name__
+    print("kinds", name, m.kinds_of(v))
+    show("as_long_of " + name, m.as_long_of, v)
+    show("as_double_of " + name, m.as_double_of, v)
+    print("sizes", name, m.sizes_of(v))
+print("type_is", m.type_is(ValueError("x"), ValueError), m.type_is(Boom("x"), Boom),
+      m.type_is(MyInt(1), MyInt), m.type_is(Hue.RED, Hue), m.type_is(5, int),
+      m.type_is(Obj(), Obj), m.type_is(Obj(), object))
+show("utf8 MyStr", m.utf8, MyStr("h\u00e9llo"))
+show("greet MyStr", m.greet, MyStr("W"))
+show("rev_bytes MyBytes", m.rev_bytes, MyBytes(b"abc"))
+show("list_ops MyInt", m.list_ops, MyInt(7))
+show("obj_getitem MyList", m.obj_getitem, MyList([4, 5]), 1)
 err = ValueError("again")
 try:
     m.reraise(err)
@@ -398,6 +459,9 @@ for i in range(1000):
     m.late_module()
     m.filled_bytes(b"abc" * (i % 9))
     m.type_bits(MyErr)
+    m.kinds_of(ValueError(base))
+    m.as_long_of(re.IGNORECASE)
+    m.sizes_of(Pt(1, 2))
     m.new_exc("pkg.Loop" + str(i), "doc", None, {"n": base})
     for bad in (lambda: m.recurse(cb_raise, 16), lambda: m.obj_getitem({base: 1}, "gone"),
                 lambda: m.obj_call_noargs(base), lambda: m.obj_hash([base])):
