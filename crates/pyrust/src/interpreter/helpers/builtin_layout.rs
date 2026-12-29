@@ -158,6 +158,13 @@ pub(crate) fn is_solid_builtin_class(class: &Rc<RefCell<PyClass>>) -> bool {
 /// is a built-in primitive with its own C-level layout.  Mirrors the part of
 /// CPython's `extra_ivars` that distinguishes a fresh "solid base".
 fn class_adds_ivars(class: &Rc<RefCell<PyClass>>) -> bool {
+    #[cfg(feature = "capi")]
+    if crate::interpreter::FOREIGN_LAYOUT_ANCHOR
+        .get()
+        .is_some_and(|is_foreign| is_foreign(class))
+    {
+        return true;
+    }
     if is_solid_builtin_class(class) {
         return true;
     }
