@@ -73,6 +73,8 @@ windows-sys = { version = "0.59", features = [
 ] }
 
 [target.'cfg(windows)'.dev-dependencies]
+# Locates MSVC `cl.exe` for the compiled C extension fixtures (capi_abi3_e2e).
+cc = "1"
 windows-sys = { version = "0.59", features = [
     "Win32_Foundation",
     "Win32_Security",

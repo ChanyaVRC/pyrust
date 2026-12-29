@@ -1011,6 +1011,7 @@ name = "pyrust"
 version = "0.1.0"
 dependencies = [
  "bzip2",
+ "cc",
  "getrandom 0.2.17",
  "indexmap",
  "libc",
