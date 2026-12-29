@@ -282,6 +282,20 @@ print("print_ex", m.print_ex(0), seen)
 print("print_ex last", m.print_ex(1), seen[-1], sys.last_type.__name__, str(sys.last_value))
 sys.excepthook = old_hook
 
+# ---- Milestone 1 audit (#4363) ------------------------------------------------
+import builtins
+
+print("type attrs", m.DictType is dict, m.IntType is int)
+show("static_types", m.static_types, 1.5, builtins)
+show("static_types int", m.static_types, 7, builtins)
+err = ValueError("again")
+try:
+    m.reraise(err)
+except ValueError as caught_err:
+    print("reraise", caught_err is err, caught_err.args)
+show("reraise class", m.reraise, KeyError("k"))
+
+
 def fresh_tb(arg):
     try:
         raise KeyError(arg)
@@ -328,6 +342,7 @@ for i in range(1000):
     m.exc_cause(ValueError(base), KeyError(base))
     m.exc_traceback(ValueError(base), fresh_tb(base))
     m.exc_vars()
+    m.static_types(1.5, builtins)
     m.new_exc("pkg.Loop" + str(i), "doc", None, {"n": base})
     for bad in (lambda: m.recurse(cb_raise, 16), lambda: m.obj_getitem({base: 1}, "gone"),
                 lambda: m.obj_call_noargs(base), lambda: m.obj_hash([base])):

@@ -16,8 +16,10 @@ use std::sync::OnceLock;
 use rustc_hash::{FxHashMap, FxHashSet};
 
 use super::abi::{EXC_VARS, ShimData};
-use crate::interpreter::Interpreter;
-use crate::value::{Value, ValueKind};
+use crate::interpreter::{
+    Interpreter, module_type_singleton, object_class_singleton, type_class_singleton, value_class,
+};
+use crate::value::{PyDict, Value, ValueKind};
 
 /// Layout of CPython 3.12 `PyVarObject` (the shim's `PyVarHead`).
 #[repr(C)]
@@ -76,6 +78,12 @@ pyrust_core::gil_local! {
     /// `PyExc_*` classes and their immortal proxies (pointer-identity answers
     /// for `PyErr_Occurred`).
     static EXC_REGISTRY: RefCell<Vec<(Value, usize)>> = const { RefCell::new(Vec::new()) };
+    /// The head of every live proxy. `ob_type` alone cannot tell a proxy from
+    /// the shim's static `Py*_Type` objects (their `ob_type` is `type`) or from
+    /// an object the extension made itself.
+    static HEADS: RefCell<FxHashSet<usize>> = RefCell::new(FxHashSet::default());
+    /// The shim's static types and the builtin classes they stand for.
+    static STATIC_TYPES: RefCell<Vec<(Value, usize)>> = const { RefCell::new(Vec::new()) };
     /// Identity map: `Value` bits -> the live proxy of that value. A proxy
     /// holds its value, so the bits cannot be reused while it is registered.
     static PROXIES: RefCell<FxHashMap<u64, usize>> = RefCell::new(FxHashMap::default());
@@ -111,12 +119,14 @@ fn new_proxy(value: Value, ty: *mut c_void, size: usize, immortal: bool) -> *mut
     }));
     // SAFETY: `proxy` is a fresh allocation; stepping with `add` keeps the
     // provenance of the whole allocation (needed by `proxy_of`).
-    unsafe {
+    let head = unsafe {
         proxy
             .cast::<u8>()
             .add(offset_of!(Proxy, head))
             .cast::<Head>()
-    }
+    };
+    HEADS.with(|h| h.borrow_mut().insert(head as usize));
+    head
 }
 
 /// # Safety
@@ -126,27 +136,60 @@ unsafe fn proxy_of(op: *mut Head) -> *mut Proxy {
     unsafe { op.cast::<u8>().sub(offset_of!(Proxy, head)).cast::<Proxy>() }
 }
 
-/// Whether `op` is a proxy (not a singleton or a foreign object).
+/// Whether `op` is a proxy (not a singleton, a static type or a foreign object).
 fn is_proxy(op: *mut Head) -> bool {
-    if op.is_null() {
-        return false;
-    }
-    let d = data();
-    // SAFETY: `op` is a live `PyObject*` handed over by C.
-    let ty = unsafe { (*op).ob_type.get() };
-    [
-        d.object_type,
-        d.type_type,
-        d.long_type,
-        d.float_type,
-        d.unicode_type,
-        d.bytes_type,
-        d.tuple_type,
-        d.module_type,
-        d.list_type,
-        d.dict_type,
-    ]
-    .contains(&ty)
+    HEADS.with(|h| h.borrow().contains(&(op as usize)))
+}
+
+/// The builtin class a shim static type (`&PyLong_Type`, ...) stands for.
+fn static_class(ty: *mut c_void) -> Option<Value> {
+    with_static_types(|table| {
+        table
+            .iter()
+            .find(|&&(_, p)| p == ty as usize)
+            .map(|(class, _)| class.clone())
+    })
+}
+
+/// The shim static type standing for `class`, if it is one of the builtins.
+fn static_type_of(class: &Value) -> Option<*mut Head> {
+    with_static_types(|table| {
+        table
+            .iter()
+            .find(|(c, _)| c.is_identical_to(class))
+            .map(|&(_, p)| p as *mut Head)
+    })
+}
+
+fn with_static_types<R>(f: impl FnOnce(&[(Value, usize)]) -> R) -> R {
+    STATIC_TYPES.with(|t| {
+        let mut table = t.borrow_mut();
+        if table.is_empty() {
+            let d = data();
+            // SAFETY: the singletons' heads are shim statics.
+            let (none, not_implemented) =
+                unsafe { ((*d.none).ob_type.get(), (*d.not_implemented).ob_type.get()) };
+            let of = |sample: Value| value_class(&sample);
+            *table = [
+                (Value::py_class(object_class_singleton()), d.object_type),
+                (Value::py_class(type_class_singleton()), d.type_type),
+                (of(Value::int(0)), d.long_type),
+                (of(Value::bool_(false)), d.bool_type),
+                (of(Value::float(0.0)), d.float_type),
+                (of(Value::string("")), d.unicode_type),
+                (of(Value::bytes(Vec::new())), d.bytes_type),
+                (of(Value::tuple(Vec::new())), d.tuple_type),
+                (Value::py_class(module_type_singleton()), d.module_type),
+                (of(Value::list(Vec::new())), d.list_type),
+                (of(Value::dict(PyDict::default())), d.dict_type),
+                (of(Value::none()), none),
+                (of(Value::not_implemented()), not_implemented),
+            ]
+            .map(|(class, ty)| (class, ty as usize))
+            .into();
+        }
+        f(&table)
+    })
 }
 
 /// `true` if `op` is a proxy whose `ob_type` is `ty`.
@@ -263,7 +306,8 @@ pub(super) fn to_c(value: &Value) -> *mut Head {
         ValueKind::PyModule(_) => (d.module_type, 0),
         ValueKind::List(_) => (d.list_type, 0),
         ValueKind::Dict(_) => (d.dict_type, 0),
-        ValueKind::PyClass(_) => match published_exception(value) {
+        ValueKind::PyClass(_) => match published_exception(value).or_else(|| static_type_of(value))
+        {
             Some(published) => return published,
             None => (d.type_type, 0),
         },
@@ -298,7 +342,7 @@ pub(super) fn from_c(op: *mut Head) -> Option<Value> {
         return Some(Value::not_implemented());
     }
     if !is_proxy(op) {
-        return None;
+        return static_class(op.cast());
     }
     // SAFETY: `is_proxy` just vouched for `op`.
     Some(unsafe {
@@ -391,6 +435,7 @@ pub(super) unsafe fn dealloc(op: *mut Head) {
     // Unregister before anything below runs: releasing children and the value
     // re-enters `to_c`/`dealloc`, so no `PROXIES` borrow may be held across it.
     let bits = proxy.prefix.value.raw_bits();
+    HEADS.with(|h| h.borrow_mut().remove(&(op as usize)));
     PROXIES.with(|m| {
         let mut m = m.borrow_mut();
         if m.get(&bits) == Some(&(op as usize)) {
