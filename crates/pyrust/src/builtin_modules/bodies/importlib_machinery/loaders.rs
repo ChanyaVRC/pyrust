@@ -813,22 +813,11 @@ pub(super) fn sourceless_get_code(
 
 // ── `ExtensionFileLoader` ────────────────────────────────────────────────────
 
-/// `ImportError` for an extension module PyRust cannot load (see `capi_rt::loader`).
-pub(super) fn extension_unsupported(
-    interp: &mut Interpreter,
-    this: &Value,
-    name: Value,
-) -> PyError {
-    let repr = match repr_of(interp, &name) {
-        Ok(repr) => repr,
-        Err(error) => return error,
-    };
-    let path = get_attr_opt(interp, this, "path").ok().flatten();
-    let message = crate::builtin_modules::capi_rt::loader::refusal(
-        &repr,
-        path.as_ref().and_then(Value::as_str),
-    );
-    import_error(interp, message, Some(name), path)
+/// `_imp.<entry>(arg)`: `ExtensionFileLoader` delegates to the C-API loader
+/// (`ImportError` unless built with the `capi` feature, see `capi_rt::loader`).
+pub(super) fn extension_call(interp: &mut Interpreter, entry: &str, arg: Value) -> Result<Value> {
+    let imp = interp.load_module("_imp")?;
+    call_method(interp, &imp, entry, &[arg])
 }
 
 pub(super) fn extension_is_package(interp: &mut Interpreter, this: &Value) -> Result<Value> {

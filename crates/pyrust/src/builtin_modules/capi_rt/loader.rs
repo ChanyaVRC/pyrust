@@ -1,6 +1,6 @@
 //! Extension-module loading front end: a bounds-checked PE/ELF/Mach-O import
 //! inspector that runs before any OS loader call, and (feature `capi`) the
-//! bootstrap of the dynamically loaded `pyrust_capi` shim.
+//! bootstrap and entry-point lookup of the dynamically loaded `pyrust_capi` shim.
 //!
 //! The shim is never linked into this binary (two copies of its `#[no_mangle]`
 //! symbols would split the process); the `#[repr(C)]` mirrors below must stay
@@ -173,55 +173,47 @@ pub(crate) fn refusal(name_repr: &str, _path: Option<&str>) -> String {
     format!("extension module loading is not supported for {name_repr}")
 }
 
+/// The `PyInit_<short>` entry point of the extension at `path`, loading the
+/// `pyrust_capi` shim first. Errors are `ImportError` message texts.
 #[cfg(feature = "capi")]
-pub(crate) fn refusal(name_repr: &str, path: Option<&str>) -> String {
-    let Some(path) = path else {
-        return format!("extension module loading is not supported for {name_repr}");
-    };
-    let prefix = format!("cannot load extension module {name_repr} from {path}");
+pub(crate) fn load_init(
+    full_name: &str,
+    path: &str,
+    short: &str,
+) -> Result<unsafe extern "C" fn() -> *mut std::ffi::c_void, String> {
+    let prefix = format!("cannot load extension module '{full_name}' from {path}");
     match inspect_extension_file(Path::new(path)) {
-        Err(e) => format!("{prefix}: {e}"),
-        Ok(ExtensionAbiInfo::IncompatiblePythonRuntime(rt)) => format!(
-            "{prefix}: it links {rt}, a CPython runtime PyRust cannot provide; rebuild it for the stable ABI (abi3)"
-        ),
-        Ok(_) => match shim::get().and_then(shim::Shim::describe) {
-            Ok(shim) => format!(
-                "{prefix}: C-API module execution is not yet implemented (Phase 1) [{shim}]"
-            ),
-            Err(e) => format!("{prefix}: {e}"),
-        },
+        Err(e) => return Err(format!("{prefix}: {e}")),
+        Ok(ExtensionAbiInfo::IncompatiblePythonRuntime(rt)) => {
+            return Err(format!(
+                "{prefix}: it links {rt}, a CPython runtime PyRust cannot provide; rebuild it for the stable ABI (abi3)"
+            ));
+        }
+        Ok(_) => {}
     }
+    shim::get().map_err(|e| format!("{prefix}: {e}"))?;
+    let handle = shim::open(Path::new(path), false).map_err(|e| format!("{prefix}: {e}"))?;
+    let symbol = std::ffi::CString::new(format!("PyInit_{short}")).map_err(|e| e.to_string())?;
+    let init = shim::sym(handle, &symbol).map_err(|_| {
+        format!("dynamic module does not define module export function (PyInit_{short})")
+    })?;
+    // SAFETY: `PyInit_*` is `PyObject *(void)`.
+    Ok(unsafe {
+        std::mem::transmute::<usize, unsafe extern "C" fn() -> *mut std::ffi::c_void>(init)
+    })
 }
 
 #[cfg(feature = "capi")]
 mod shim {
-    use std::ffi::{CStr, c_char, c_void};
+    use std::ffi::{CStr, c_void};
     use std::path::{Path, PathBuf};
     use std::sync::OnceLock;
 
+    use crate::builtin_modules::capi_rt::api::{HOST_VTABLE, HostVTable, VTABLE_LEN};
+    use crate::builtin_modules::capi_rt::bridge::{self, ShimData};
+
     /// Mirrors `pyrust_capi::SHIM_ABI_VERSION`.
-    const SHIM_ABI_VERSION: u32 = 1;
-
-    /// Mirrors `pyrust_capi::HostVTable`.
-    #[repr(C)]
-    struct HostVTable {
-        py_get_version: extern "C" fn() -> *const c_char,
-    }
-
-    /// Mirrors `pyrust_capi::ShimData` (`none_struct` is a `PyObjectHead *`).
-    #[repr(C)]
-    struct ShimData {
-        abi_version: u32,
-        none_struct: *mut c_void,
-    }
-
-    extern "C" fn host_py_get_version() -> *const c_char {
-        c"3.12.3 (PyRust)".as_ptr()
-    }
-
-    static HOST_VTABLE: HostVTable = HostVTable {
-        py_get_version: host_py_get_version,
-    };
+    const SHIM_ABI_VERSION: u32 = 2;
 
     #[cfg(windows)]
     const SHIM_LIB: &str = "pyrust_capi.dll";
@@ -230,12 +222,20 @@ mod shim {
     #[cfg(all(unix, not(target_os = "macos")))]
     const SHIM_LIB: &str = "libpyrust_capi.so";
 
+    /// `global`: export the library's symbols to libraries loaded later (the
+    /// shim, which extensions resolve against); extensions stay private.
     #[cfg(unix)]
-    fn open(path: &Path) -> Result<usize, String> {
+    pub(super) fn open(path: &Path, global: bool) -> Result<usize, String> {
         use std::os::unix::ffi::OsStrExt;
         let c = std::ffi::CString::new(path.as_os_str().as_bytes()).map_err(|e| e.to_string())?;
+        let flags = libc::RTLD_NOW
+            | if global {
+                libc::RTLD_GLOBAL
+            } else {
+                libc::RTLD_LOCAL
+            };
         // SAFETY: `c` is a valid NUL-terminated path.
-        let h = unsafe { libc::dlopen(c.as_ptr(), libc::RTLD_NOW | libc::RTLD_GLOBAL) };
+        let h = unsafe { libc::dlopen(c.as_ptr(), flags) };
         if h.is_null() {
             // SAFETY: `dlerror` returns NULL or a valid C string.
             let err = unsafe { libc::dlerror() };
@@ -252,7 +252,7 @@ mod shim {
     }
 
     #[cfg(windows)]
-    fn open(path: &Path) -> Result<usize, String> {
+    pub(super) fn open(path: &Path, _global: bool) -> Result<usize, String> {
         use std::os::windows::ffi::OsStrExt;
         use windows_sys::Win32::System::LibraryLoader::{
             LOAD_LIBRARY_SEARCH_DEFAULT_DIRS, LOAD_LIBRARY_SEARCH_DLL_LOAD_DIR, LoadLibraryExW,
@@ -277,7 +277,7 @@ mod shim {
         Ok(h as usize)
     }
 
-    fn sym(handle: usize, name: &CStr) -> Result<usize, String> {
+    pub(super) fn sym(handle: usize, name: &CStr) -> Result<usize, String> {
         #[cfg(unix)]
         // SAFETY: `handle` came from `open`; `name` is NUL-terminated.
         let p = unsafe { libc::dlsym(handle as *mut c_void, name.as_ptr()) } as usize;
@@ -297,36 +297,7 @@ mod shim {
         }
     }
 
-    fn version_of(handle: usize) -> Result<String, String> {
-        // SAFETY: `Py_GetVersion` is `const char *(void)`.
-        let f: extern "C" fn() -> *const c_char =
-            unsafe { std::mem::transmute(sym(handle, c"Py_GetVersion")?) };
-        // SAFETY: the shim returns a NUL-terminated static string.
-        Ok(unsafe { CStr::from_ptr(f()) }
-            .to_string_lossy()
-            .into_owned())
-    }
-
-    /// The initialized shim; handles are never closed (the shim is process-wide).
-    pub(super) struct Shim {
-        handle: usize,
-        /// `python3.dll`, whose forwarders must resolve to `handle`.
-        #[cfg(windows)]
-        python3: usize,
-    }
-
-    impl Shim {
-        /// `Py_GetVersion()` as seen through the shim (and `python3.dll` on Windows).
-        pub(super) fn describe(&self) -> Result<String, String> {
-            #[allow(unused_mut)]
-            let mut out = format!("pyrust_capi: {}", version_of(self.handle)?);
-            #[cfg(windows)]
-            out.push_str(&format!(", python3.dll: {}", version_of(self.python3)?));
-            Ok(out)
-        }
-    }
-
-    fn load() -> Result<Shim, String> {
+    fn load() -> Result<(), String> {
         let dir = match std::env::var_os("PYRUST_CAPI_SHIM_DIR") {
             Some(d) => PathBuf::from(d),
             None => std::env::current_exe()
@@ -336,34 +307,31 @@ mod shim {
                 .unwrap_or_default(),
         };
         let dir = std::path::absolute(dir).map_err(|e| e.to_string())?;
-        let handle = open(&dir.join(SHIM_LIB))?;
+        let handle = open(&dir.join(SHIM_LIB), true)?;
         // Loaded after the shim so Windows binds `python3.dll`'s forwarders to
         // the already-loaded `pyrust_capi.dll`, never a CPython on PATH.
         #[cfg(windows)]
-        let python3 = open(&dir.join("python3.dll"))?;
+        open(&dir.join("python3.dll"), true)?;
         // SAFETY: `pyrust_capi_init` is `const ShimData *(const HostVTable *)`.
         let init: unsafe extern "C" fn(*const HostVTable) -> *const ShimData =
             unsafe { std::mem::transmute(sym(handle, c"pyrust_capi_init")?) };
         // SAFETY: `HOST_VTABLE` is 'static; the result is null or points at shim statics.
         let data = unsafe { init(&HOST_VTABLE).as_ref() }
             .ok_or("pyrust_capi_init rejected the host vtable")?;
-        if data.abi_version != SHIM_ABI_VERSION || data.none_struct.is_null() {
+        if data.abi_version != SHIM_ABI_VERSION || data.vtable_len as usize != VTABLE_LEN {
             return Err(format!(
-                "pyrust_capi ABI mismatch (shim {}, host {SHIM_ABI_VERSION})",
-                data.abi_version
+                "pyrust_capi ABI mismatch (shim {} with {} slots, host {SHIM_ABI_VERSION} with {VTABLE_LEN})",
+                data.abi_version, data.vtable_len
             ));
         }
-        Ok(Shim {
-            handle,
-            #[cfg(windows)]
-            python3,
-        })
+        bridge::install(data);
+        Ok(())
     }
 
     /// Loads and initializes the shim once; a failure is sticky.
-    pub(super) fn get() -> Result<&'static Shim, String> {
-        static SHIM: OnceLock<Result<Shim, String>> = OnceLock::new();
-        SHIM.get_or_init(load).as_ref().map_err(Clone::clone)
+    pub(super) fn get() -> Result<(), String> {
+        static SHIM: OnceLock<Result<(), String>> = OnceLock::new();
+        SHIM.get_or_init(load).clone()
     }
 }
 

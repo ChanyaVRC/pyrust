@@ -1,8 +1,12 @@
 //! Shared runtime plumbing for native-library (C ABI) bridges.
 
 #[cfg(feature = "capi")]
+pub(crate) mod api;
+#[cfg(feature = "capi")]
 pub(crate) mod bridge;
 #[cfg(feature = "capi")]
 mod errors;
 pub(crate) mod lend;
 pub(crate) mod loader;
+#[cfg(feature = "capi")]
+pub(crate) mod module;

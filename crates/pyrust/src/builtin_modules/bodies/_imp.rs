@@ -31,6 +31,7 @@ pub(crate) fn post_load_init(
     Ok(())
 }
 
+#[cfg(not(feature = "capi"))]
 fn dynamic_unsupported(interp: &mut Interpreter, name: Value, path: Value) -> PyError {
     let repr = match crate::builtin_modules::importlib_util::repr_of(interp, &name) {
         Ok(repr) => repr,
@@ -39,6 +40,27 @@ fn dynamic_unsupported(interp: &mut Interpreter, name: Value, path: Value) -> Py
     let message = crate::builtin_modules::capi_rt::loader::refusal(&repr, path.as_str());
     let path = (!path.is_none()).then_some(path);
     crate::builtin_modules::importlib_machinery::import_error(interp, message, Some(name), path)
+}
+
+#[cfg(feature = "capi")]
+use crate::builtin_modules::capi_rt::module::{
+    create_dynamic as load_dynamic, exec_dynamic as run_dynamic,
+};
+
+#[cfg(not(feature = "capi"))]
+fn load_dynamic(interp: &mut Interpreter, spec: &Value) -> Result<Value> {
+    let name = interp.get_attr(spec, "name")?;
+    let path = interp.get_attr(spec, "origin")?;
+    Err(dynamic_unsupported(interp, name, path))
+}
+
+#[cfg(not(feature = "capi"))]
+fn run_dynamic(interp: &mut Interpreter, module: &Value) -> Result<Value> {
+    let name = interp.get_attr(module, "__name__")?;
+    let path = interp
+        .get_attr(module, "__file__")
+        .unwrap_or_else(|_| Value::none());
+    Err(dynamic_unsupported(interp, name, path))
 }
 
 // Thread-local justification:
@@ -159,8 +181,8 @@ pyrust_module! {
         Ok(Value::int(0))
     }
 
-    /// Create an extension module from `spec` (PyRust: always `ImportError`,
-    /// see `capi_rt::loader`).
+    /// Create an extension module from `spec` (`ImportError` unless built
+    /// with the `capi` feature, see `capi_rt::loader`).
     fn create_dynamic(
         #[positional_only] spec: PyValueRef<'_>,
         #[positional_only]
@@ -168,16 +190,35 @@ pyrust_module! {
         file: OptValueRef<'_>,
     ) -> Result<Value> {
         let _ = file;
-        let name = _interp.get_attr(spec.0, "name")?;
-        let path = _interp.get_attr(spec.0, "origin")?;
-        Err(dynamic_unsupported(_interp, name, path))
+        load_dynamic(_interp, spec.0)
     }
 
     /// Execute an extension module created by `create_dynamic`.
     fn exec_dynamic(#[positional_only] mod_val: PyValueRef<'_>) -> Result<Value> {
-        let name = _interp.get_attr(mod_val.0, "__name__")?;
-        let path = _interp.get_attr(mod_val.0, "__file__").unwrap_or_else(|_| Value::none());
-        Err(dynamic_unsupported(_interp, name, path))
+        run_dynamic(_interp, mod_val.0)
+    }
+
+    /// Number of live C-API proxies (test hook for leak checks).
+    #[cfg(feature = "capi")]
+    fn _capi_live_proxies() -> Result<Value> {
+        let _ = _interp;
+        Ok(Value::int(
+            crate::builtin_modules::capi_rt::bridge::live_proxies() as i64,
+        ))
+    }
+
+    /// A C function (`PyMethodDef`) bound to its module; see `capi_rt::module`.
+    #[cfg(feature = "capi")]
+    #[native_state(crate::builtin_modules::capi_rt::module::CapiMethod)]
+    class _CapiMethod {
+        fn __call__(
+            #[positional_only] self_val: PyValueRef<'_>,
+            #[varargs] args: &[Value],
+            #[varkwargs] kwargs: indexmap::IndexMap<String, Value>,
+        ) -> Result<Value> {
+            let method = with_state(self_val.0, |st| Ok(st.clone()))?;
+            method.call(_interp, args, kwargs)
+        }
     }
 
     fn extension_suffixes() -> Result<Value> {
