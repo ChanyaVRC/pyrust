@@ -63,12 +63,19 @@ static PyObject *print_tb(PyObject *self, PyObject *args) {
     Py_RETURN_NONE;
 }
 
+/* Not run against CPython: PyRust reports a NULL exception class as a bad argument. */
+static PyObject *set_null_class(PyObject *self, PyObject *unused) {
+    PyErr_SetString(NULL, "x");
+    return NULL;
+}
+
 static PyMethodDef methods[] = {
     {"import_name", import_name, METH_O, NULL}, {"import_cstr", import_cstr, METH_O, NULL},
     {"number_index", number_index, METH_O, NULL}, {"as_unsigned", as_unsigned, METH_O, NULL},
     {"from_unsigned_long", from_unsigned_long, METH_O, NULL},
     {"from_void_ptr", from_void_ptr, METH_O, NULL}, {"intern_str", intern_str, METH_O, NULL},
     {"encode", encode, METH_VARARGS, NULL}, {"print_tb", print_tb, METH_VARARGS, NULL},
+    {"set_null_class", set_null_class, METH_NOARGS, NULL},
     {NULL, NULL, 0, NULL}};
 
 static PyModuleDef_Slot slots[] = {

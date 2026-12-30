@@ -38,6 +38,11 @@ show("tuple_errors", m.tuple_errors)
 show("fail", m.fail, "x")
 show("fail tuple", m.fail, ("a", 1))
 show("fail none", m.fail, None)
+for v in (("a", 1), "a", None, 5):
+    try:
+        m.fail(v)
+    except TypeError as e:
+        print("fail args", ascii(e.args))  # a tuple value is the argument list
 
 show("containers", m.containers)
 for v in ([1, 2], "abc", {"k": 1}, (), 7, None):
