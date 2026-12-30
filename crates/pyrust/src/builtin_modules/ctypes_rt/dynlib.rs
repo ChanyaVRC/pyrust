@@ -239,6 +239,42 @@ pub(crate) fn format_error(code: Option<i32>) -> String {
     raw.trim_end().to_string()
 }
 
+/// While alive, a failing `LoadLibrary*` on this thread reports an error code
+/// instead of raising a modal "Bad Image" / missing-DLL dialog that would hang
+/// a headless run. Restores the caller's thread error mode on drop.
+#[cfg(windows)]
+pub(crate) struct SuppressErrorDialogGuard(Option<u32>);
+
+#[cfg(windows)]
+impl SuppressErrorDialogGuard {
+    pub(crate) fn enter() -> Self {
+        use windows_sys::Win32::System::Diagnostics::Debug::{
+            SEM_FAILCRITICALERRORS, SEM_NOOPENFILEERRORBOX, SetThreadErrorMode,
+        };
+        let mut prev = 0;
+        // SAFETY: `prev` is a valid out-pointer; the call only touches this thread's state.
+        let ok = unsafe {
+            SetThreadErrorMode(SEM_FAILCRITICALERRORS | SEM_NOOPENFILEERRORBOX, &mut prev)
+        };
+        Self((ok != 0).then_some(prev))
+    }
+}
+
+#[cfg(windows)]
+impl Drop for SuppressErrorDialogGuard {
+    fn drop(&mut self) {
+        if let Some(prev) = self.0 {
+            // SAFETY: restores the mode `enter` read; a null out-pointer is allowed.
+            unsafe {
+                windows_sys::Win32::System::Diagnostics::Debug::SetThreadErrorMode(
+                    prev,
+                    std::ptr::null_mut(),
+                );
+            }
+        }
+    }
+}
+
 #[cfg(windows)]
 pub(crate) fn load_library(name: &str) -> Result<usize> {
     use std::os::windows::ffi::OsStrExt;
@@ -251,6 +287,7 @@ pub(crate) fn load_library(name: &str) -> Result<usize> {
         .encode_wide()
         .chain(std::iter::once(0))
         .collect();
+    let _no_dialog = SuppressErrorDialogGuard::enter();
     // SAFETY: `wide` is a valid null-terminated UTF-16 string.
     let handle = unsafe { LoadLibraryW(wide.as_ptr()) };
     if handle.is_null() {
@@ -556,4 +593,43 @@ pub(crate) fn find_library(name: &str) -> Option<String> {
         return Some("libm.so.6".to_string());
     }
     None
+}
+
+#[cfg(all(test, windows))]
+mod tests {
+    use super::*;
+    use windows_sys::Win32::System::Diagnostics::Debug::{
+        GetThreadErrorMode, SEM_FAILCRITICALERRORS, SEM_NOOPENFILEERRORBOX, SetThreadErrorMode,
+    };
+
+    #[test]
+    fn guard_sets_dialog_suppression_and_restores_caller_mode() {
+        const SUPPRESS: u32 = SEM_FAILCRITICALERRORS | SEM_NOOPENFILEERRORBOX;
+        // SAFETY: thread-local state only; a null out-pointer is allowed.
+        unsafe { SetThreadErrorMode(0, std::ptr::null_mut()) };
+        {
+            let _guard = SuppressErrorDialogGuard::enter();
+            // SAFETY: no arguments.
+            assert_eq!(unsafe { GetThreadErrorMode() } & SUPPRESS, SUPPRESS);
+        }
+        // SAFETY: no arguments.
+        assert_eq!(unsafe { GetThreadErrorMode() }, 0);
+        // A pre-existing mode survives the guard untouched.
+        // SAFETY: as above.
+        unsafe { SetThreadErrorMode(SEM_FAILCRITICALERRORS, std::ptr::null_mut()) };
+        drop(SuppressErrorDialogGuard::enter());
+        // SAFETY: no arguments.
+        assert_eq!(unsafe { GetThreadErrorMode() }, SEM_FAILCRITICALERRORS);
+    }
+
+    #[test]
+    fn load_library_of_a_corrupt_dll_is_an_error_not_a_dialog() {
+        let path =
+            std::env::temp_dir().join(format!("pyrust_bad_image_{}.dll", std::process::id()));
+        // A PE header with a truncated body: the loader answers ERROR_BAD_EXE_FORMAT.
+        std::fs::write(&path, b"MZ\x90\0not a real image").unwrap();
+        let err = load_library(path.to_str().unwrap());
+        let _ = std::fs::remove_file(&path);
+        assert!(err.is_err());
+    }
 }

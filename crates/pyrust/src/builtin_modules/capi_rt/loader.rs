@@ -292,6 +292,9 @@ mod shim {
             LOAD_LIBRARY_SEARCH_DEFAULT_DIRS, LOAD_LIBRARY_SEARCH_DLL_LOAD_DIR, LoadLibraryExW,
         };
         let wide: Vec<u16> = path.as_os_str().encode_wide().chain([0]).collect();
+        // No modal "Bad Image" dialog for a corrupt extension: it must be an ImportError.
+        let _no_dialog =
+            crate::builtin_modules::ctypes_rt::dynlib::SuppressErrorDialogGuard::enter();
         // SAFETY: `wide` is NUL-terminated and `path` is absolute (required by
         // LOAD_LIBRARY_SEARCH_DLL_LOAD_DIR); the process search path is untouched.
         let h = unsafe {
