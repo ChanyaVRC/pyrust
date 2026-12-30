@@ -521,4 +521,115 @@ mod tests {
         assert!(inspect(b"#!/bin/sh\n").unwrap_err().contains("not a PE"));
         assert!(inspect_extension_file(Path::new("definitely/missing.pyd")).is_err());
     }
+
+    // Offsets into `pe64`/`elf64` images, for the tests that reshape them.
+    const SECTION: usize = 0x148; // first section header
+    const N_SECTIONS: usize = 0x46;
+    const N_DIRS: usize = 0x58 + 108;
+    const FIRST_IMPORT_DESC: usize = 0x200;
+
+    fn set32(b: &mut [u8], off: usize, v: u32) {
+        put(b, off, &v.to_le_bytes());
+    }
+
+    #[test]
+    fn pe32_optional_header_is_parsed() {
+        assert_eq!(inspect(&pe32(&["KERNEL32.dll"])), Ok(Abi3OrUnbound));
+        assert_eq!(inspect(&pe32(&["python3.dll"])), Ok(Abi3));
+        assert_eq!(
+            inspect(&pe32(&["python312.dll"])),
+            Ok(IncompatiblePythonRuntime("python312.dll".to_string()))
+        );
+    }
+
+    #[test]
+    fn dll_names_that_are_not_python_versions_are_ignored() {
+        for dll in ["python.dll", "python_d.dll", "pythonx.dll", "python3x.dll"] {
+            assert_eq!(inspect(&pe64(&[dll])), Ok(Abi3OrUnbound), "{dll}");
+        }
+    }
+
+    #[test]
+    fn pe_section_size_is_the_larger_of_virtual_and_raw() {
+        let rejected = || Ok(IncompatiblePythonRuntime("python312.dll".to_string()));
+        for field in [8, 16] {
+            // VirtualSize / SizeOfRawData alone must cover the import table.
+            let mut img = pe64(&["python312.dll"]);
+            set32(&mut img, SECTION + field, 0);
+            assert_eq!(inspect(&img), rejected(), "field +{field} zeroed");
+        }
+    }
+
+    #[test]
+    fn pe_import_section_is_found_past_the_first_header() {
+        let mut img = pe64(&["python312.dll"]);
+        img.copy_within(SECTION..SECTION + 40, SECTION + 40);
+        // A decoy first section whose range does not hold the import table.
+        set32(&mut img, SECTION + 8, 0x10);
+        set32(&mut img, SECTION + 12, 0x9000);
+        set32(&mut img, SECTION + 16, 0);
+        img[N_SECTIONS] = 2;
+        assert_eq!(
+            inspect(&img),
+            Ok(IncompatiblePythonRuntime("python312.dll".to_string()))
+        );
+    }
+
+    #[test]
+    fn pe_data_directories_beyond_the_declared_count_are_ignored() {
+        let (import, delay) = (
+            pe64(&["python312.dll"]),
+            pe64_delay(&["KERNEL32.dll"], &["python312.dll"]),
+        );
+        for (img, count, expected) in [
+            (&import, 1, Abi3OrUnbound),
+            (
+                &import,
+                2,
+                IncompatiblePythonRuntime("python312.dll".into()),
+            ),
+            (&delay, 13, Abi3OrUnbound),
+            (
+                &delay,
+                14,
+                IncompatiblePythonRuntime("python312.dll".into()),
+            ),
+        ] {
+            let mut img = img.clone();
+            set32(&mut img, N_DIRS, count);
+            assert_eq!(inspect(&img), Ok(expected), "{count} directories");
+        }
+    }
+
+    #[test]
+    fn pe_descriptor_with_a_zero_first_field_is_not_the_terminator() {
+        // The terminator is all zero: a name RVA alone keeps the table going.
+        let mut img = pe64(&["python312.dll"]);
+        set32(&mut img, FIRST_IMPORT_DESC, 0);
+        let rejected = Ok(IncompatiblePythonRuntime("python312.dll".to_string()));
+        assert_eq!(inspect(&img), rejected);
+        let mut img = pe64_delay(&["KERNEL32.dll"], &["python312.dll"]);
+        set32(&mut img, FIRST_IMPORT_DESC + 2 * 20, 0); // first delay-load descriptor
+        assert_eq!(inspect(&img), rejected);
+    }
+
+    #[test]
+    fn elf_dynamic_table_ends_at_dt_null_or_at_its_size() {
+        let rejected = Ok(IncompatiblePythonRuntime(
+            "libpython3.12.so.1.0".to_string(),
+        ));
+        let full = elf64(&["libpython3.12.so.1.0"]);
+        let dyn_off = usize::try_from(u64_at(&full, 64 + 56 + 8).unwrap()).unwrap();
+        // Entries after `DT_NULL` are not read.
+        let mut img = full.clone();
+        let (first, null) = (dyn_off, dyn_off + 3 * 16);
+        let needed: [u8; 16] = img[first..first + 16].try_into().unwrap();
+        img.copy_within(null..null + 16, first); // DT_NULL first ...
+        put(&mut img, null, &needed); // ... DT_NEEDED last
+        assert_eq!(inspect(&img), Ok(Abi3OrUnbound));
+        // A table that has no `DT_NULL` ends with its declared size, at end of file.
+        let mut img = full[..full.len() - 16].to_vec();
+        put(&mut img, 64 + 56 + 32, &(3u64 * 16).to_le_bytes());
+        assert_eq!(inspect(&img), rejected);
+    }
 }

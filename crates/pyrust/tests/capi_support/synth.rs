@@ -14,6 +14,21 @@ pub fn pe64(dlls: &[&str]) -> Vec<u8> {
 /// PE32+ whose import table names `dlls` and whose delay-load import table
 /// (data directory 13) names `delayed`.
 pub fn pe64_delay(dlls: &[&str], delayed: &[&str]) -> Vec<u8> {
+    pe_image(true, dlls, delayed)
+}
+
+/// PE32 (32-bit optional header) whose import table names exactly `dlls`.
+pub fn pe32(dlls: &[&str]) -> Vec<u8> {
+    pe_image(false, dlls, &[])
+}
+
+fn pe_image(plus: bool, dlls: &[&str], delayed: &[&str]) -> Vec<u8> {
+    // (optional header magic and size, offset of the data directories in it)
+    let (magic, opt_len, dirs): (u16, usize, usize) = if plus {
+        (0x20B, 240, 112)
+    } else {
+        (0x10B, 224, 96)
+    };
     const SECTION_VA: u32 = 0x1000;
     const RAW: usize = 0x200;
     let table_len = (dlls.len() + 1) * 20;
@@ -26,18 +41,18 @@ pub fn pe64_delay(dlls: &[&str], delayed: &[&str]) -> Vec<u8> {
     put(&mut b, 0x40, b"PE\0\0");
     put(&mut b, 0x44, &0x8664u16.to_le_bytes()); // machine
     put(&mut b, 0x46, &1u16.to_le_bytes()); // sections
-    put(&mut b, 0x54, &240u16.to_le_bytes()); // optional header size
+    put(&mut b, 0x54, &(opt_len as u16).to_le_bytes()); // optional header size
     let opt = 0x58;
-    put(&mut b, opt, &0x20Bu16.to_le_bytes());
-    put(&mut b, opt + 108, &16u32.to_le_bytes()); // data directory count
-    put(&mut b, opt + 120, &SECTION_VA.to_le_bytes()); // import directory RVA
-    put(&mut b, opt + 124, &(table_len as u32).to_le_bytes());
+    put(&mut b, opt, &magic.to_le_bytes());
+    put(&mut b, opt + dirs - 4, &16u32.to_le_bytes()); // data directory count
+    put(&mut b, opt + dirs + 8, &SECTION_VA.to_le_bytes()); // import directory RVA
+    put(&mut b, opt + dirs + 12, &(table_len as u32).to_le_bytes());
     if !delayed.is_empty() {
         let delay_rva = SECTION_VA + table_len as u32;
-        put(&mut b, opt + 216, &delay_rva.to_le_bytes()); // delay-load directory RVA
-        put(&mut b, opt + 220, &(delay_len as u32).to_le_bytes());
+        put(&mut b, opt + dirs + 104, &delay_rva.to_le_bytes()); // delay-load directory RVA
+        put(&mut b, opt + dirs + 108, &(delay_len as u32).to_le_bytes());
     }
-    let sec = opt + 240;
+    let sec = opt + opt_len;
     put(&mut b, sec, b".idata");
     put(&mut b, sec + 8, &(raw_len as u32).to_le_bytes());
     put(&mut b, sec + 12, &SECTION_VA.to_le_bytes());
