@@ -189,6 +189,27 @@ fn import_without_the_gil_is_fatal() {
     );
 }
 
+/// A NULL exception class is a bad argument, reported as a `SystemError` (CPython
+/// has no comparable behaviour, so this one is not compared with it).
+#[cfg(feature = "capi")]
+#[test]
+fn null_exception_class_is_a_system_error() {
+    let dir = scratch("null_class");
+    build_extension(&dir, "capi_fixture_misc", EXT_SUFFIX);
+    let out = Command::new(env!("CARGO_BIN_EXE_pyrust"))
+        .arg("-c")
+        .arg(
+            "import sys; sys.path.insert(0, sys.argv[1]); import capi_fixture_misc as m\n\
+             try:\n    m.set_null_class()\nexcept SystemError as e:\n    print(e)",
+        )
+        .arg(&dir)
+        .output()
+        .unwrap();
+    let _ = std::fs::remove_dir_all(&dir);
+    let stdout = String::from_utf8_lossy(&out.stdout);
+    assert_eq!(stdout.trim(), "bad argument to PyErr_SetString", "{stdout}");
+}
+
 #[cfg(feature = "capi")]
 #[test]
 fn import_number_encode_and_intern_match_cpython() {
