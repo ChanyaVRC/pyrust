@@ -10,7 +10,7 @@
 #[path = "capi_support/synth.rs"]
 mod synth;
 
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::process::Command;
 
 /// Drives both import entry points with `ext_path` and prints one line each:
@@ -29,25 +29,42 @@ for label, call in (("loader", lambda: loader.create_module(spec)), ("imp", lamb
 "#;
 
 fn run(test: &str, file_name: &str, image: &[u8], shim_dir: Option<&str>) -> String {
-    let dir: PathBuf =
-        std::env::temp_dir().join(format!("pyrust_capi_p0c_{}_{test}", std::process::id()));
-    std::fs::create_dir_all(&dir).unwrap();
-    let ext = dir.join(file_name);
-    std::fs::write(&ext, image).unwrap();
-    std::fs::write(dir.join("probe.py"), SCRIPT).unwrap();
-    let mut cmd = Command::new(env!("CARGO_BIN_EXE_pyrust"));
-    cmd.arg(dir.join("probe.py")).arg(&ext);
-    if let Some(d) = shim_dir {
-        cmd.env("PYRUST_CAPI_SHIM_DIR", d);
-    }
-    let out = cmd.output().unwrap();
-    let _ = std::fs::remove_dir_all(&dir);
+    stdout_of(run_in(test, file_name, |ext| {
+        std::fs::write(ext, image).unwrap();
+        shim_dir.map(PathBuf::from)
+    }))
+}
+
+fn stdout_of(out: std::process::Output) -> String {
     assert!(
         out.status.success(),
         "{}",
         String::from_utf8_lossy(&out.stderr)
     );
     String::from_utf8_lossy(&out.stdout).replace("\r\n", "\n")
+}
+
+/// Like [`run`], with `setup` creating the extension at the path it is given
+/// (and anything beside it) and returning the `PYRUST_CAPI_SHIM_DIR` to use.
+fn run_in(
+    test: &str,
+    file_name: &str,
+    setup: impl FnOnce(&Path) -> Option<PathBuf>,
+) -> std::process::Output {
+    let dir: PathBuf =
+        std::env::temp_dir().join(format!("pyrust_capi_p0c_{}_{test}", std::process::id()));
+    std::fs::create_dir_all(&dir).unwrap();
+    let ext = dir.join(file_name);
+    let shim_dir = setup(&ext);
+    std::fs::write(dir.join("probe.py"), SCRIPT).unwrap();
+    let mut cmd = Command::new(env!("CARGO_BIN_EXE_pyrust"));
+    cmd.arg(dir.join("probe.py")).arg(&ext);
+    if let Some(d) = &shim_dir {
+        cmd.env("PYRUST_CAPI_SHIM_DIR", d);
+    }
+    let out = cmd.output().unwrap();
+    let _ = std::fs::remove_dir_all(&dir);
+    out
 }
 
 fn ext_name() -> &'static str {
@@ -84,7 +101,28 @@ fn extension_entry_points_raise_import_error() {
 #[cfg(feature = "capi")]
 mod capi {
     use super::*;
-    use std::path::Path;
+
+    /// Compiles `src` into the cdylib `out` with the compiler that builds this
+    /// test (a stand-in binary for what no fixture provides).
+    fn rustc_cdylib(src: &str, out: &Path) {
+        let rs = out.with_extension("rs");
+        std::fs::write(&rs, src).unwrap();
+        let status = Command::new(std::env::var("RUSTC").unwrap_or_else(|_| "rustc".into()))
+            .args([
+                "--edition",
+                "2021",
+                "--crate-type",
+                "cdylib",
+                "--crate-name",
+                "fake",
+            ])
+            .arg("-o")
+            .arg(out)
+            .arg(&rs)
+            .status()
+            .expect("cannot run rustc");
+        assert!(status.success(), "rustc failed for {}", out.display());
+    }
 
     fn assert_all(out: &str, needles: &[&str]) {
         for line in lines(out) {
@@ -173,5 +211,71 @@ mod capi {
             &out,
             &["cannot load extension module 'ext_mod'", "cannot load"],
         );
+    }
+
+    /// A shim that accepts the host but reports another vtable length is refused
+    /// (and the refusal is what ends the import).
+    #[test]
+    fn shim_with_a_mismatched_vtable_length_is_refused() {
+        let abi = include_str!("../../pyrust-capi-shim/src/abi.rs");
+        let version: u32 = abi
+            .split("SHIM_ABI_VERSION: u32 = ")
+            .nth(1)
+            .and_then(|r| r.split(';').next())
+            .and_then(|n| n.parse().ok())
+            .expect("SHIM_ABI_VERSION in abi.rs");
+        let fake = format!(
+            "#[repr(C)] pub struct Data {{ abi_version: u32, vtable_len: u32 }}
+             static DATA: Data = Data {{ abi_version: {version}, vtable_len: 0 }};
+             #[no_mangle] pub extern \"C\" fn pyrust_capi_init(_host: *const u8) -> *const Data {{ &DATA }}"
+        );
+        let out = stdout_of(run_in("fake_shim", ext_name(), |ext| {
+            std::fs::write(ext, synth::elf64(&[])).unwrap();
+            let dir = ext.parent().unwrap();
+            let shim = dir.join(if cfg!(windows) {
+                "pyrust_capi.dll"
+            } else if cfg!(target_os = "macos") {
+                "libpyrust_capi.dylib"
+            } else {
+                "libpyrust_capi.so"
+            });
+            rustc_cdylib(&fake, &shim);
+            if cfg!(windows) {
+                std::fs::copy(&shim, dir.join("python3.dll")).unwrap();
+            }
+            Some(dir.to_path_buf())
+        }));
+        assert_all(
+            &out,
+            &["cannot load extension module 'ext_mod'", "ABI mismatch"],
+        );
+    }
+
+    /// An extension's own dependencies are searched for beside it (not only on
+    /// the process search path).
+    #[cfg(windows)]
+    #[test]
+    fn extension_dependency_next_to_it_is_found() {
+        let out = run_in("dll_dep", "ext_mod.pyd", |ext| {
+            let dir = ext.parent().unwrap();
+            rustc_cdylib(
+                "#[no_mangle] pub extern \"C\" fn dep_value() -> i32 { 7 }",
+                &dir.join("pyrust_dep.dll"),
+            );
+            rustc_cdylib(
+                "#[link(name = \"pyrust_dep\", kind = \"raw-dylib\")]
+                 extern \"C\" { fn dep_value() -> i32; }
+                 #[no_mangle] pub extern \"C\" fn PyInit_ext_mod() -> *mut u8 {
+                     unsafe { dep_value() };
+                     std::ptr::null_mut()
+                 }",
+                ext,
+            );
+            None
+        });
+        // Loading succeeded: the failure is the extension's own NULL return.
+        let stderr = String::from_utf8_lossy(&out.stderr);
+        assert!(!out.status.success(), "{stderr}");
+        assert!(stderr.contains("PyInit_ext_mod returned NULL"), "{stderr}");
     }
 }
