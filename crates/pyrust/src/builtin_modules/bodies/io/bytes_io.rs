@@ -20,7 +20,9 @@ pub(super) fn register_fast_init() {
     crate::interpreter::install_native_init_fast("io.BytesIO.__init__", init_fast);
     BYTESIO_FAST_METHODS_INSTALLED.call_once(|| {
         use crate::interpreter::DirectNativeMethod;
+        DirectNativeMethod::install_fast_method("io.BytesIO.read", read_fast);
         DirectNativeMethod::install_fast_method("io.BytesIO.readline", readline_fast);
+        DirectNativeMethod::install_fast_method("io.BytesIO.readlines", readlines_fast);
         DirectNativeMethod::install_fast_method("io.BytesIO.write", write_fast);
         DirectNativeMethod::install_fast_method("io.BytesIO.getvalue", getvalue_fast);
         DirectNativeMethod::install_fast_method("io.BytesIO.readinto", readinto_fast);
@@ -62,6 +64,45 @@ fn tell_fast(_interp: &mut Interpreter, this: &Value, args: &[Value]) -> Result<
         return Ok(None);
     };
     Ok(bytes_buffer::tell_open_fast(inst).map(Value::int))
+}
+
+fn read_fast(_interp: &mut Interpreter, this: &Value, args: &[Value]) -> Result<Option<Value>> {
+    let Some(inst) = this.as_py_instance_rc() else {
+        return Ok(None);
+    };
+    let size = match args {
+        [] => None,
+        [arg] => match arg.kind() {
+            ValueKind::None => None,
+            ValueKind::Int(n) => usize::try_from(n).ok(),
+            ValueKind::Bool(b) => Some(usize::from(b)),
+            _ => return Ok(None),
+        },
+        _ => return Ok(None),
+    };
+    bytes_buffer::read(inst, size, "io.BytesIO.read").map(Some)
+}
+
+fn readlines_fast(
+    _interp: &mut Interpreter,
+    this: &Value,
+    args: &[Value],
+) -> Result<Option<Value>> {
+    let Some(inst) = this.as_py_instance_rc() else {
+        return Ok(None);
+    };
+    let hint = match args {
+        [] => 0,
+        [arg] => match arg.kind() {
+            ValueKind::None => 0,
+            ValueKind::Int(n) => n,
+            ValueKind::Bool(b) => i64::from(b),
+            _ => return Ok(None),
+        },
+        _ => return Ok(None),
+    };
+    bytes_buffer::read_lines(inst, hint, "io.BytesIO.readlines")
+        .map(|lines| Some(Value::list(lines)))
 }
 
 fn readline_fast(_interp: &mut Interpreter, this: &Value, args: &[Value]) -> Result<Option<Value>> {
@@ -189,12 +230,25 @@ pub(super) fn init(
 }
 
 pub(super) fn read(args: &[ExpandedCallArg], fn_name: &str) -> Result<Value> {
+    let inst = expect_self(args, fn_name)?;
     if args.len() == 1 {
-        let inst = expect_self(args, fn_name)?;
         return bytes_buffer::read(&inst, None, fn_name);
     }
-    let inst = open_self_dot(args, fn_name)?;
-    let user = user_at_most_one(args, fn_name)?;
+    if args.iter().skip(1).any(|arg| arg.name.is_some()) {
+        let method = fn_name.rsplit('.').next().unwrap_or("read");
+        return Err(PyError::named(
+            "TypeError",
+            format!("BytesIO.{method}() takes no keyword arguments"),
+        ));
+    }
+    let user = &args[1..];
+    if user.len() > 1 {
+        let method = fn_name.rsplit('.').next().unwrap_or("read");
+        return Err(PyError::named(
+            "TypeError",
+            format!("{method} expected at most 1 argument, got {}", user.len()),
+        ));
+    }
     let size = parse_optional_size(user, fn_name)?;
     bytes_buffer::read(&inst, size, fn_name)
 }
@@ -212,7 +266,30 @@ pub(super) fn readline(args: &[ExpandedCallArg], fn_name: &str) -> Result<Value>
 
 /// `BytesIO.readlines(hint=-1)`: `None` or `hint <= 0` reads everything.
 /// CPython accepts only real ints here (no `__index__`).
-fn parse_hint(args: &[ExpandedCallArg]) -> Result<i64> {
+fn parse_hint_value(value: &Value) -> Result<i64> {
+    match value.kind() {
+        ValueKind::None => Ok(0),
+        ValueKind::Int(n) => Ok(n),
+        ValueKind::Bool(b) => Ok(i64::from(b)),
+        ValueKind::BigInt(_) => Err(PyError::named(
+            "OverflowError",
+            "Python int too large to convert to C ssize_t".to_string(),
+        )),
+        _ => Err(PyError::named(
+            "TypeError",
+            format!(
+                "integer argument expected, got '{}'",
+                pyrust_core::builtin_type_name(value)
+            ),
+        )),
+    }
+}
+
+pub(super) fn readlines(args: &[ExpandedCallArg], fn_name: &str) -> Result<Value> {
+    if args.len() == 1 {
+        let inst = expect_self(args, fn_name)?;
+        return bytes_buffer::read_lines(&inst, 0, fn_name).map(Value::list);
+    }
     if args.iter().skip(1).any(|arg| arg.name.is_some()) {
         return Err(PyError::named(
             "TypeError",
@@ -226,32 +303,9 @@ fn parse_hint(args: &[ExpandedCallArg]) -> Result<i64> {
             format!("readlines expected at most 1 argument, got {}", user.len()),
         ));
     }
-    let Some(arg) = user.first() else {
-        return Ok(0);
-    };
-    match arg.value.kind() {
-        ValueKind::None => Ok(0),
-        ValueKind::Int(n) => Ok(n),
-        ValueKind::Bool(b) => Ok(i64::from(b)),
-        ValueKind::BigInt(_) => Err(PyError::named(
-            "OverflowError",
-            "Python int too large to convert to C ssize_t".to_string(),
-        )),
-        _ => Err(PyError::named(
-            "TypeError",
-            format!(
-                "integer argument expected, got '{}'",
-                pyrust_core::builtin_type_name(&arg.value)
-            ),
-        )),
-    }
-}
-
-pub(super) fn readlines(args: &[ExpandedCallArg], fn_name: &str) -> Result<Value> {
     let inst = open_self_dot(args, fn_name)?;
-    let hint = parse_hint(args)?;
-    let lines = bytes_buffer::read_lines(&inst, hint, fn_name)?;
-    Ok(Value::list(lines))
+    let hint = parse_hint_value(&user[0].value)?;
+    bytes_buffer::read_lines(&inst, hint, fn_name).map(Value::list)
 }
 
 pub(super) fn write(

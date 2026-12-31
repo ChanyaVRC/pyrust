@@ -766,15 +766,16 @@ pub(super) fn read_lines(
                 return (Vec::new(), total, start);
             }
             if hint <= 0 {
-                let cap = if remaining.len() >= 64 {
-                    memchr::memchr_iter(b'\n', remaining).count()
-                        + usize::from(remaining.last() != Some(&b'\n'))
-                } else {
-                    4
+                let mut iter = memchr::memchr_iter(b'\n', remaining);
+                let Some(first_nl) = iter.next() else {
+                    return (vec![Value::bytes_from_slice(remaining)], total, total);
                 };
-                let mut lines = Vec::with_capacity(cap);
-                let mut line_start = 0usize;
-                for nl in memchr::memchr_iter(b'\n', remaining) {
+                let first_end = first_nl + 1;
+                let mut lines =
+                    Vec::with_capacity((remaining.len() / first_end.max(16)).max(4));
+                lines.push(Value::bytes_from_slice(&remaining[..first_end]));
+                let mut line_start = first_end;
+                for nl in iter {
                     let line_end = nl + 1;
                     lines.push(Value::bytes_from_slice(&remaining[line_start..line_end]));
                     line_start = line_end;
@@ -1184,7 +1185,9 @@ mod loop_step_tests {
             );
         }
         for (method, expected) in [
+            ("read", "io.BytesIO.read"),
             ("readline", "io.BytesIO.readline"),
+            ("readlines", "io.BytesIO.readlines"),
             ("write", "io.BytesIO.write"),
             ("getvalue", "io.BytesIO.getvalue"),
             ("readinto", "io.BytesIO.readinto"),
