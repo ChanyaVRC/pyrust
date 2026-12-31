@@ -6,6 +6,39 @@
 
 use std::process::Command;
 
+fn find_cpython() -> Option<String> {
+    if let Ok(p) = std::env::var("PYRUST_PYTHON") {
+        return Some(p);
+    }
+    let known =
+        r"C:\Users\alice\AppData\Roaming\uv\python\cpython-3.12.3-windows-x86_64-none\python.exe";
+    if std::path::Path::new(known).exists() {
+        return Some(known.to_string());
+    }
+    for cand in ["python3.12", "python3", "python"] {
+        let mut cmd = Command::new(cand);
+        cmd.args(["-c", "import sys; assert sys.version_info[:2] >= (3, 12)"]);
+        #[cfg(windows)]
+        {
+            use std::os::windows::process::CommandExt;
+            cmd.creation_flags(0x08000000);
+        }
+        if cmd.output().is_ok_and(|o| o.status.success()) {
+            return Some(cand.to_string());
+        }
+    }
+    None
+}
+
+fn assert_parity_with_cpython(code: &str, expected: &str) {
+    let pyrust_out = run_bin(env!("CARGO_BIN_EXE_pyrust"), code);
+    assert_eq!(pyrust_out, expected, "pyrust output mismatch");
+    if let Some(cpy) = find_cpython() {
+        let cpy_out = run_bin(&cpy, code);
+        assert_eq!(pyrust_out, cpy_out, "pyrust vs CPython mismatch");
+    }
+}
+
 fn run_bin(bin: &str, code: &str) -> String {
     let mut cmd = Command::new(bin);
     cmd.args(["-c", code]);
@@ -129,4 +162,98 @@ print("done")
     let out = run_bin(env!("CARGO_BIN_EXE_pyrust"), script);
     let expected = "ok list\nok tuple1\nok tuple2\nok tuple3\nok exc\nok dict\nok inst\ndone\n";
     assert_eq!(out, expected);
+}
+
+#[test]
+fn v22_u3_unknown_hint_build_dict_inline_int_parity() {
+    let script = r#"
+def make_int_dict(n):
+    d = {n: n}
+    return list(d.items()), type(next(iter(d))).__name__
+
+print("pos", make_int_dict(42))
+print("neg", make_int_dict(-7))
+print("i48_min", make_int_dict(-(1 << 47)))
+print("i48_max", make_int_dict((1 << 47) - 1))
+print("i64_hi", make_int_dict(1 << 47))
+print("i64_lo", make_int_dict(-(1 << 47) - 1))
+print("big_hi", make_int_dict(1 << 100))
+print("big_lo", make_int_dict(-(1 << 100)))
+
+def dup_and_collisions():
+    a, b, c = 1, 2, 1
+    d_dup = {a: "x", b: "y", c: "z"}
+    print("dup", list(d_dup.items()))
+
+    k1, k2 = 1, True
+    d_ib = {k1: "a", k2: "b"}
+    print("int_bool", list(d_ib.items()), type(next(iter(d_ib))).__name__, d_ib[1], d_ib[True])
+
+    k3, k4 = True, 1
+    d_bi = {k3: "a", k4: "b"}
+    print("bool_int", list(d_bi.items()), type(next(iter(d_bi))).__name__, d_bi[1], d_bi[True])
+
+    z, f = 0, False
+    d_zf = {z: "zero", f: "false"}
+    d_fz = {f: "false", z: "zero"}
+    print("zf", list(d_zf.items()), type(next(iter(d_zf))).__name__)
+    print("fz", list(d_fz.items()), type(next(iter(d_fz))).__name__)
+
+    class MyInt(int):
+        pass
+
+    m = MyInt(5)
+    five = 5
+    d_im = {five: "int", m: "sub"}
+    d_mi = {m: "sub", five: "int"}
+    print("im", list(d_im.items()), type(next(iter(d_im))).__name__)
+    print("mi", list(d_mi.items()), type(next(iter(d_mi))).__name__)
+
+    k_int, k_str, k_none, k_tup = 1, "s", None, (1, 2)
+    d_mix = {k_int: 1, k_str: 2, k_none: 3, k_tup: 4}
+    print("mix", list(d_mix.items()))
+
+dup_and_collisions()
+
+def unset_key(flag):
+    if flag:
+        k = 1
+    return {k: 2}
+
+def unset_val(flag):
+    k = 1
+    if flag:
+        v = 2
+    return {k: v}
+
+for label, fn in [("unset_key", unset_key), ("unset_val", unset_val)]:
+    try:
+        fn(False)
+        print(label, "NO_ERROR")
+    except UnboundLocalError:
+        print(label, "UnboundLocalError")
+    except Exception as exc:
+        print(label, type(exc).__name__, exc)
+"#;
+    let expected = "\
+pos ([(42, 42)], 'int')
+neg ([(-7, -7)], 'int')
+i48_min ([(-140737488355328, -140737488355328)], 'int')
+i48_max ([(140737488355327, 140737488355327)], 'int')
+i64_hi ([(140737488355328, 140737488355328)], 'int')
+i64_lo ([(-140737488355329, -140737488355329)], 'int')
+big_hi ([(1267650600228229401496703205376, 1267650600228229401496703205376)], 'int')
+big_lo ([(-1267650600228229401496703205376, -1267650600228229401496703205376)], 'int')
+dup [(1, 'z'), (2, 'y')]
+int_bool [(1, 'b')] int b b
+bool_int [(True, 'b')] bool b b
+zf [(0, 'false')] int
+fz [(False, 'zero')] bool
+im [(5, 'sub')] int
+mi [(5, 'int')] MyInt
+mix [(1, 1), ('s', 2), (None, 3), ((1, 2), 4)]
+unset_key UnboundLocalError
+unset_val UnboundLocalError
+";
+    assert_parity_with_cpython(script, expected);
 }

@@ -485,7 +485,7 @@ impl Interpreter {
                     regs[*dst as usize] = Value::dict_empty_pooled();
                     return Ok(());
                 }
-                if *key_kind_hint == crate::bytecode::DictKeyKindHint::General {
+                if *key_kind_hint != crate::bytecode::DictKeyKindHint::Unicode {
                     let all: &[Value] = regs;
                     let start = *base as usize;
                     let end = start + (*n as usize) * 2;
