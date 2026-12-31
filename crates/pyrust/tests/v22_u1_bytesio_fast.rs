@@ -445,6 +445,120 @@ run_hint_and_read_matrix()
 }
 
 #[test]
+fn bytesio_write_eof_gap_overwrite_cow_export_parity() {
+    let script = r##"
+import io
+
+
+def outcome(label, fn):
+    try:
+        res = fn()
+        print(f"{label}:OK:{res!r}")
+    except BaseException as exc:
+        print(f"{label}:{type(exc).__name__}:{exc}")
+
+
+# 1. Repeated EOF appends on Inline backing (direct + bound, >1000 ops).
+chunk = b"line 0123456789 some text here\n"
+b_dir = io.BytesIO()
+for _ in range(1200):
+    assert b_dir.write(chunk) == len(chunk)
+assert b_dir.tell() == 1200 * len(chunk)
+assert b_dir.getvalue() == chunk * 1200
+
+b_bnd = io.BytesIO()
+w = b_bnd.write
+for _ in range(1200):
+    assert w(chunk) == len(chunk)
+assert b_bnd.tell() == 1200 * len(chunk)
+assert b_bnd.getvalue() == chunk * 1200
+print("eof_append_1200:OK")
+
+# Empty writes at 0, at EOF, and far past EOF on Inline backing.
+bi = io.BytesIO()
+print("inline_empty_0", bi.write(b""), bi.tell(), repr(bi.getvalue()))
+print("inline_first", bi.write(b"abcd"), bi.tell(), repr(bi.getvalue()))
+print("inline_empty_eof", bi.write(b""), bi.tell(), repr(bi.getvalue()))
+bi.seek(100)
+print("inline_empty_past_eof", bi.write(b""), bi.tell(), repr(bi.getvalue()))
+
+# 2. NUL-byte gap fill on BOTH Inline and Borrowed backings.
+bi_gap = io.BytesIO()
+bi_gap.write(b"abc")
+bi_gap.seek(8)
+print("inline_gap", bi_gap.write(b"XY"), bi_gap.tell(), repr(bi_gap.getvalue()))
+
+orig_gap = b"abc"
+bb_gap = io.BytesIO(orig_gap)
+bb_gap.seek(8)
+print("borrowed_gap", bb_gap.write(b"XY"), bb_gap.tell(), repr(bb_gap.getvalue()), repr(orig_gap))
+
+# 3. In-place overwrite and straddling-EOF overwrite on BOTH Inline and Borrowed.
+bi_ov = io.BytesIO()
+bi_ov.write(b"0123456789")
+bi_ov.seek(2)
+print("inline_ov_in", bi_ov.write(b"AB"), bi_ov.tell(), repr(bi_ov.getvalue()))
+bi_ov.seek(8)
+print("inline_ov_straddle", bi_ov.write(b"WXYZ"), bi_ov.tell(), repr(bi_ov.getvalue()))
+print("inline_after_straddle_eof", bi_ov.write(b"!"), bi_ov.tell(), repr(bi_ov.getvalue()))
+
+orig_ov = b"0123456789"
+bb_ov = io.BytesIO(orig_ov)
+bb_ov.seek(2)
+print("borrowed_ov_in", bb_ov.write(b"AB"), bb_ov.tell(), repr(bb_ov.getvalue()), repr(orig_ov))
+bb_ov2 = io.BytesIO(orig_ov)
+bb_ov2.seek(8)
+print("borrowed_ov_straddle", bb_ov2.write(b"WXYZ"), bb_ov2.tell(), repr(bb_ov2.getvalue()), repr(orig_ov))
+
+# COW promotion at EOF on Borrowed backing.
+orig_init = b"initial"
+bb_eof = io.BytesIO(orig_init)
+bb_eof.seek(0, 2)
+print("borrowed_eof", bb_eof.write(b"_tail"), bb_eof.tell(), repr(bb_eof.getvalue()), repr(orig_init))
+bb_zero = io.BytesIO(orig_init)
+print("borrowed_zero", bb_zero.write(b"IN"), bb_zero.tell(), repr(bb_zero.getvalue()), repr(orig_init))
+
+# 4. Active memoryview export raises BufferError; works on Shared after release.
+bs = io.BytesIO(b"hello")
+mv = bs.getbuffer()
+outcome("export.write.x", lambda: bs.write(b"x"))
+outcome("export.write.empty", lambda: bs.write(b""))
+mv.release()
+bs.seek(0, 2)
+print("shared_eof", bs.write(b"!"), bs.tell(), repr(bs.getvalue()))
+bs.seek(1)
+print("shared_ov", bs.write(b"E"), bs.tell(), repr(bs.getvalue()))
+bs.seek(9)
+print("shared_gap", bs.write(b"Z"), bs.tell(), repr(bs.getvalue()))
+
+# 5. Closed stream raises ValueError on both non-empty and empty writes.
+bc = io.BytesIO(b"abc")
+bc.close()
+w_c = bc.write
+outcome("closed.write.x", lambda: bc.write(b"x"))
+outcome("closed.write_b.x", lambda: w_c(b"x"))
+outcome("closed.write.empty", lambda: bc.write(b""))
+outcome("closed.write_b.empty", lambda: w_c(b""))
+
+# 6. bytearray, memoryview, sliced memoryview, writelines, and invalid types.
+bm = io.BytesIO()
+src_ba = bytearray(b"012345")
+print("write_ba", bm.write(src_ba), bm.tell())
+print("write_mv", bm.write(memoryview(b"AB")), bm.tell())
+print("write_mv_slice", bm.write(memoryview(src_ba)[1:4]), bm.tell())
+bm.writelines([b"!", bytearray(b"?"), memoryview(b"#")])
+print("write_mixed_val", repr(bm.getvalue()), bm.tell())
+for label, bad in [("str", "abc"), ("int", 123), ("none", None)]:
+    try:
+        bm.write(bad)
+        print(f"bad.{label}:UNEXPECTED_OK")
+    except TypeError:
+        print(f"bad.{label}:TypeError")
+"##;
+    assert_differential_parity(script);
+}
+
+#[test]
 fn bytesio_fast_lanes_preserve_startup_diet() {
     assert_eq!(run_registry_stats(&["-S", "-c", "pass"]), (252, 0, 0));
     assert_eq!(run_registry_stats(&["-c", "pass"]), (252, 2, 163));
