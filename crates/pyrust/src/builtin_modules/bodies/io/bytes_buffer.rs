@@ -811,6 +811,27 @@ pub(super) fn write(inst: &Rc<RefCell<PyInstance>>, data: &[u8]) -> Result<usize
         if st.closed {
             return Err(closed_error_dot());
         }
+        if let BytesBacking::Inline(buffer) = &mut st.backing
+            && st.pos == buffer.len() as i64
+        {
+            let written_len = data.len();
+            if written_len == 0 {
+                return Ok(0);
+            }
+            let new_pos = buffer
+                .len()
+                .checked_add(written_len)
+                .and_then(|n| i64::try_from(n).ok())
+                .ok_or_else(|| {
+                    PyError::named("OverflowError", "new buffer size too large".to_string())
+                })?;
+            buffer
+                .try_reserve(written_len)
+                .map_err(|_| PyError::named("MemoryError", String::new()))?;
+            buffer.extend_from_slice(data);
+            st.pos = new_pos;
+            return Ok(written_len);
+        }
         st.backing.check_resizable()?;
         // CPython leaves both the cursor and backing buffer untouched for an
         // empty write, including when the cursor is positioned far beyond EOF.
@@ -1521,5 +1542,91 @@ mod loop_step_tests {
         assert_eq!(tell_open_fast(rc), None);
         assert_eq!(seek_set_open_fast(rc, 0), None);
         assert_eq!(seek_open_fast(rc, 0, 1), None);
+    }
+
+    #[test]
+    fn bytesio_write_covers_inline_eof_overwrite_gap_overflow_uninit_and_closed() {
+        let cls = Rc::new(RefCell::new(PyClass::new(
+            "BytesIO",
+            "BytesIO",
+            None,
+            indexmap::IndexMap::new(),
+        )));
+
+        // Uninitialized instance: empty write is Ok(0), non-empty raises TypeError.
+        let (uninit, _) = Value::py_instance_aux_tracked(Rc::clone(&cls));
+        let uninit_rc = uninit.as_py_instance_rc().unwrap();
+        assert_eq!(write(uninit_rc, b"").unwrap(), 0);
+        let uninit_err = write(uninit_rc, b"a").unwrap_err();
+        assert!(uninit_err.class_name_is("TypeError"));
+
+        // Inline EOF append (empty and non-empty), overwrite, straddle, and NUL gap.
+        let (bio, _) = Value::py_instance_aux_tracked(Rc::clone(&cls));
+        let rc = bio.as_py_instance_rc().unwrap();
+        initialize_from_slice(rc, b"");
+        assert_eq!(write(rc, b"").unwrap(), 0);
+        assert_eq!(seek(rc, 0, 1, "tell").unwrap(), 0);
+        assert_eq!(write(rc, b"abcd").unwrap(), 4);
+        assert_eq!(seek(rc, 0, 1, "tell").unwrap(), 4);
+        assert_eq!(write(rc, b"").unwrap(), 0);
+        assert_eq!(seek(rc, 0, 1, "tell").unwrap(), 4);
+        assert_eq!(write(rc, b"ef").unwrap(), 2);
+        assert_eq!(contents(rc, "getvalue").unwrap().as_bytes().unwrap(), b"abcdef");
+
+        seek(rc, 1, 0, "seek").unwrap();
+        assert_eq!(write(rc, b"XY").unwrap(), 2);
+        assert_eq!(contents(rc, "getvalue").unwrap().as_bytes().unwrap(), b"aXYdef");
+        assert_eq!(seek(rc, 0, 1, "tell").unwrap(), 3);
+
+        seek(rc, 5, 0, "seek").unwrap();
+        assert_eq!(write(rc, b"Z!").unwrap(), 2);
+        assert_eq!(
+            contents(rc, "getvalue").unwrap().as_bytes().unwrap(),
+            b"aXYdeZ!"
+        );
+        assert_eq!(seek(rc, 0, 1, "tell").unwrap(), 7);
+
+        seek(rc, 10, 0, "seek").unwrap();
+        assert_eq!(write(rc, b"Q").unwrap(), 1);
+        assert_eq!(
+            contents(rc, "getvalue").unwrap().as_bytes().unwrap(),
+            b"aXYdeZ!\x00\x00\x00Q"
+        );
+        assert_eq!(seek(rc, 0, 1, "tell").unwrap(), 11);
+
+        // Cursor overflow leaves position and contents untouched.
+        seek(rc, i64::MAX, 0, "seek").unwrap();
+        let ov_err = write(rc, b"a").unwrap_err();
+        assert!(ov_err.class_name_is("OverflowError"));
+        assert_eq!(seek(rc, 0, 1, "tell").unwrap(), i64::MAX);
+        assert_eq!(
+            contents(rc, "getvalue").unwrap().as_bytes().unwrap(),
+            b"aXYdeZ!\x00\x00\x00Q"
+        );
+
+        // Borrowed COW backing EOF append leaves original bytes intact.
+        let orig = Value::bytes_from_slice(b"seed");
+        let (bio_b, _) = Value::py_instance_aux_tracked(Rc::clone(&cls));
+        let rc_b = bio_b.as_py_instance_rc().unwrap();
+        initialize_borrowed(rc_b, orig.clone());
+        seek(rc_b, 4, 0, "seek").unwrap();
+        assert_eq!(write(rc_b, b"_ok").unwrap(), 3);
+        assert_eq!(contents(rc_b, "getvalue").unwrap().as_bytes().unwrap(), b"seed_ok");
+        assert_eq!(orig.as_bytes().unwrap(), b"seed");
+
+        // Shared backing: BufferError while exported, append succeeds after release.
+        let (_buf, exports) = buffer_handle(rc_b, "getbuffer").unwrap();
+        exports.set(1);
+        assert!(write(rc_b, b"x").unwrap_err().class_name_is("BufferError"));
+        assert!(write(rc_b, b"").unwrap_err().class_name_is("BufferError"));
+        exports.set(0);
+        drop(exports);
+        assert_eq!(write(rc_b, b"!").unwrap(), 1);
+        assert_eq!(contents(rc_b, "getvalue").unwrap().as_bytes().unwrap(), b"seed_ok!");
+
+        // Closed stream rejects both empty and non-empty writes with ValueError.
+        close(rc_b).unwrap();
+        assert!(write(rc_b, b"").unwrap_err().class_name_is("ValueError"));
+        assert!(write(rc_b, b"a").unwrap_err().class_name_is("ValueError"));
     }
 }
