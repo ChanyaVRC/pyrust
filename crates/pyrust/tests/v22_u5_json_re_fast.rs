@@ -33,10 +33,12 @@ fn pyrust_bin() -> PathBuf {
 fn is_python_312(exe: &Path) -> bool {
     let mut cmd = Command::new(exe);
     apply_no_window(&mut cmd);
-    cmd.args([
-        "-c",
-        "import sys; raise SystemExit(0 if sys.version_info[:2] == (3, 12) else 1)",
-    ]);
+    cmd.env("PYTHONIOENCODING", "utf-8")
+        .env("PYTHONUTF8", "1")
+        .args([
+            "-c",
+            "import sys; raise SystemExit(0 if sys.version_info[:2] == (3, 12) else 1)",
+        ]);
     cmd.output().is_ok_and(|o| o.status.success())
 }
 
@@ -82,7 +84,10 @@ fn find_cpython_312() -> PathBuf {
 fn run_script(exe: &Path, script: &str) -> (String, String) {
     let mut cmd = Command::new(exe);
     apply_no_window(&mut cmd);
-    cmd.env("PYTHONHASHSEED", "0").args(["-c", script]);
+    cmd.env("PYTHONHASHSEED", "0")
+        .env("PYTHONIOENCODING", "utf-8")
+        .env("PYTHONUTF8", "1")
+        .args(["-c", script]);
     let output = cmd
         .output()
         .unwrap_or_else(|e| panic!("failed to run {}: {e}", exe.display()));
@@ -251,6 +256,8 @@ fn run_registry_stats(args: &[&str]) -> (usize, usize, usize) {
     apply_no_window(&mut cmd);
     cmd.env(STATS_ENV_VAR, "1")
         .env("PYTHONHASHSEED", "0")
+        .env("PYTHONIOENCODING", "utf-8")
+        .env("PYTHONUTF8", "1")
         .args(args);
     let output = cmd.output().expect("run pyrust with PYRUST_REGISTRY_STATS");
     let stderr = String::from_utf8_lossy(&output.stderr).replace("\r\n", "\n");
