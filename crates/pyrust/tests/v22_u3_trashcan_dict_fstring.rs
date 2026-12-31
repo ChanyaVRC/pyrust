@@ -17,7 +17,9 @@ fn find_cpython() -> Option<String> {
     }
     for cand in ["python3.12", "python3", "python"] {
         let mut cmd = Command::new(cand);
-        cmd.args(["-c", "import sys; assert sys.version_info[:2] >= (3, 12)"]);
+        cmd.args(["-c", "import sys; assert sys.version_info[:2] >= (3, 12)"])
+            .env("PYTHONIOENCODING", "utf-8")
+            .env("PYTHONUTF8", "1");
         #[cfg(windows)]
         {
             use std::os::windows::process::CommandExt;
@@ -41,7 +43,9 @@ fn assert_parity_with_cpython(code: &str, expected: &str) {
 
 fn run_bin(bin: &str, code: &str) -> String {
     let mut cmd = Command::new(bin);
-    cmd.args(["-c", code]);
+    cmd.args(["-c", code])
+        .env("PYTHONIOENCODING", "utf-8")
+        .env("PYTHONUTF8", "1");
     #[cfg(windows)]
     {
         use std::os::windows::process::CommandExt;
