@@ -771,8 +771,7 @@ pub(super) fn read_lines(
                     return (vec![Value::bytes_from_slice(remaining)], total, total);
                 };
                 let first_end = first_nl + 1;
-                let mut lines =
-                    Vec::with_capacity((remaining.len() / first_end.max(16)).max(4));
+                let mut lines = Vec::with_capacity((remaining.len() / first_end.max(16)).max(4));
                 lines.push(Value::bytes_from_slice(&remaining[..first_end]));
                 let mut line_start = first_end;
                 for nl in iter {
@@ -1571,11 +1570,17 @@ mod loop_step_tests {
         assert_eq!(write(rc, b"").unwrap(), 0);
         assert_eq!(seek(rc, 0, 1, "tell").unwrap(), 4);
         assert_eq!(write(rc, b"ef").unwrap(), 2);
-        assert_eq!(contents(rc, "getvalue").unwrap().as_bytes().unwrap(), b"abcdef");
+        assert_eq!(
+            contents(rc, "getvalue").unwrap().as_bytes().unwrap(),
+            b"abcdef"
+        );
 
         seek(rc, 1, 0, "seek").unwrap();
         assert_eq!(write(rc, b"XY").unwrap(), 2);
-        assert_eq!(contents(rc, "getvalue").unwrap().as_bytes().unwrap(), b"aXYdef");
+        assert_eq!(
+            contents(rc, "getvalue").unwrap().as_bytes().unwrap(),
+            b"aXYdef"
+        );
         assert_eq!(seek(rc, 0, 1, "tell").unwrap(), 3);
 
         seek(rc, 5, 0, "seek").unwrap();
@@ -1611,7 +1616,10 @@ mod loop_step_tests {
         initialize_borrowed(rc_b, orig.clone());
         seek(rc_b, 4, 0, "seek").unwrap();
         assert_eq!(write(rc_b, b"_ok").unwrap(), 3);
-        assert_eq!(contents(rc_b, "getvalue").unwrap().as_bytes().unwrap(), b"seed_ok");
+        assert_eq!(
+            contents(rc_b, "getvalue").unwrap().as_bytes().unwrap(),
+            b"seed_ok"
+        );
         assert_eq!(orig.as_bytes().unwrap(), b"seed");
 
         // Shared backing: BufferError while exported, append succeeds after release.
@@ -1622,7 +1630,10 @@ mod loop_step_tests {
         exports.set(0);
         drop(exports);
         assert_eq!(write(rc_b, b"!").unwrap(), 1);
-        assert_eq!(contents(rc_b, "getvalue").unwrap().as_bytes().unwrap(), b"seed_ok!");
+        assert_eq!(
+            contents(rc_b, "getvalue").unwrap().as_bytes().unwrap(),
+            b"seed_ok!"
+        );
 
         // Closed stream rejects both empty and non-empty writes with ValueError.
         close(rc_b).unwrap();
