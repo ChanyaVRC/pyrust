@@ -352,12 +352,7 @@ fn cache_weak_identities_keep_dropped_allocations_reserved_against_aba() {
         None,
         IndexMap::new(),
     )));
-    let class_entry = AttrCacheEntry::InstanceAttr {
-        class_ptr: Rc::downgrade(&class),
-        class_version: 0,
-        epoch: 0,
-        index_hint: std::cell::Cell::new(0),
-    };
+    let class_entry = AttrCacheEntry::instance_attr(Rc::downgrade(&class), 0, 0, "x", 0);
     let old_class_ptr = Rc::as_ptr(&class);
     drop(class);
     let replacement_class = Rc::new(RefCell::new(PyClass::new(
@@ -366,9 +361,10 @@ fn cache_weak_identities_keep_dropped_allocations_reserved_against_aba() {
         None,
         IndexMap::new(),
     )));
-    let AttrCacheEntry::InstanceAttr { class_ptr, .. } = class_entry else {
+    let AttrCacheEntry::InstanceAttr { entry } = class_entry else {
         unreachable!()
     };
+    let class_ptr = &entry.class_ptr;
     assert!(class_ptr.upgrade().is_none());
     assert_eq!(class_ptr.as_ptr(), old_class_ptr);
     assert_ne!(class_ptr.as_ptr(), Rc::as_ptr(&replacement_class));
@@ -1829,11 +1825,8 @@ fn poly_attr_entry_is_boxed_and_holds_classes_weakly() {
         None,
         IndexMap::new(),
     )));
-    let mono = |class: &Rc<RefCell<PyClass>>| AttrCacheEntry::InstanceAttr {
-        class_ptr: Rc::downgrade(class),
-        class_version: 1,
-        epoch: 2,
-        index_hint: std::cell::Cell::new(0),
+    let mono = |class: &Rc<RefCell<PyClass>>| {
+        AttrCacheEntry::instance_attr(Rc::downgrade(class), 1, 2, "x", 0)
     };
     let entry = AttrCacheEntry::poly(
         false,

@@ -1612,6 +1612,58 @@ impl InstanceAttrs {
         Some(&self.entries[pos].1)
     }
 
+    /// Hinted variant of [`Self::get`] for monomorphic `InstanceAttr` cache
+    /// hits (#4377) carrying the site's pre-interned `Rc<str>` key.
+    ///
+    /// Matches `entries[hint]` via single-pointer `Rc::ptr_eq(k, key)` when
+    /// `key_interned` is true (with string-equality fallback when not interned
+    /// or on hint mismatch), and returns `None` when `self.is_dict_backed()`.
+    #[inline]
+    pub fn get_hinted_keyed(
+        &self,
+        key: &Rc<str>,
+        key_interned: bool,
+        hint: &std::cell::Cell<u16>,
+    ) -> Option<&Value> {
+        if !self.is_dict_backed()
+            && let Some((k, v)) = self.entries.get(usize::from(hint.get()))
+            && (Rc::ptr_eq(k, key) || (!key_interned && k.as_ref() == key.as_ref()))
+        {
+            return Some(v);
+        }
+        self.get_hinted_keyed_slow(key, key_interned, hint)
+    }
+
+    #[inline(never)]
+    fn get_hinted_keyed_slow(
+        &self,
+        key: &Rc<str>,
+        key_interned: bool,
+        hint: &std::cell::Cell<u16>,
+    ) -> Option<&Value> {
+        if self.is_dict_backed() {
+            return None;
+        }
+        let pos = if let Some(index) = self.aux.as_ref().and_then(|aux| aux.index.as_ref()) {
+            index.get(key.as_ref()).copied()?
+        } else if key_interned {
+            self.entries
+                .iter()
+                .position(|(k, _)| Rc::ptr_eq(k, key))
+                .or_else(|| {
+                    self.entries
+                        .iter()
+                        .position(|(k, _)| k.as_ref() == key.as_ref())
+                })?
+        } else {
+            self.entries
+                .iter()
+                .position(|(k, _)| Rc::ptr_eq(k, key) || k.as_ref() == key.as_ref())?
+        };
+        hint.set(u16::try_from(pos).unwrap_or(u16::MAX));
+        Some(&self.entries[pos].1)
+    }
+
     /// Hinted variant of [`Self::insert`] for `SetInstanceAttr` cache hits
     /// (#3565); same contract and return value as `insert`, including routing
     /// through a replacement `__dict__` when one is installed.
@@ -1915,5 +1967,109 @@ impl InstanceAttrs {
             .iter()
             .map(|(k, v)| (Rc::clone(k), v.clone()))
             .collect()
+    }
+}
+
+#[cfg(test)]
+mod v22_u2_storage_tests {
+    use std::cell::Cell;
+    use std::rc::Rc;
+
+    use super::{InstanceAttrs, PyDict, Value, intern_attr_key};
+
+    #[test]
+    fn get_hinted_keyed_handles_interned_non_interned_wide_and_dict_backed() {
+        let kx = intern_attr_key("x");
+        let ky = intern_attr_key("y");
+        let hint_x = Cell::new(0);
+        let hint_y = Cell::new(0);
+
+        // Interned ptr-eq hit and hint-mismatch refresh.
+        let mut a = InstanceAttrs::new();
+        a.append_first_inline_keyed(&kx, Value::int(11), 4);
+        a.insert_inline("y", Value::int(22));
+        assert_eq!(
+            a.get_hinted_keyed(&kx, true, &hint_x)
+                .and_then(Value::as_int),
+            Some(11)
+        );
+        assert_eq!(hint_x.get(), 0);
+        assert_eq!(
+            a.get_hinted_keyed(&ky, true, &hint_y)
+                .and_then(Value::as_int),
+            Some(22)
+        );
+        assert_eq!(hint_y.get(), 1);
+
+        // Reversed insertion order refreshes the hint via ptr-eq scan.
+        let mut b = InstanceAttrs::new();
+        b.append_first_inline_keyed(&ky, Value::int(200), 4);
+        b.insert_inline("x", Value::int(100));
+        assert_eq!(
+            b.get_hinted_keyed(&kx, true, &hint_x)
+                .and_then(Value::as_int),
+            Some(100)
+        );
+        assert_eq!(hint_x.get(), 1);
+
+        // Non-interned keys (`key_interned == false`) match by string equality on hit and miss.
+        let non_int_a: Rc<str> = Rc::from("attr_non_interned_aaaaaaaaaaaaaaaaaaaaaaaaaaaa");
+        let non_int_b: Rc<str> = Rc::from("attr_non_interned_aaaaaaaaaaaaaaaaaaaaaaaaaaaa");
+        assert!(!Rc::ptr_eq(&non_int_a, &non_int_b));
+        let mut ni = InstanceAttrs::new();
+        ni.insert_inline("pad", Value::int(0));
+        ni.insert_inline(non_int_a.as_ref(), Value::int(77));
+        let ni_hint = Cell::new(0);
+        assert_eq!(
+            ni.get_hinted_keyed(&non_int_b, false, &ni_hint)
+                .and_then(Value::as_int),
+            Some(77)
+        );
+        assert_eq!(ni_hint.get(), 1);
+        assert_eq!(
+            ni.get_hinted_keyed(&non_int_b, false, &ni_hint)
+                .and_then(Value::as_int),
+            Some(77)
+        );
+
+        // Synthetic non-interned key in storage queried with interned key hits `.or_else`.
+        let synth_x: Rc<str> = Rc::from("x");
+        assert!(!Rc::ptr_eq(&synth_x, &kx));
+        let mut syn = InstanceAttrs::new();
+        syn.append_first_inline_keyed(&synth_x, Value::int(55), 4);
+        let syn_hint = Cell::new(0);
+        assert_eq!(
+            syn.get_hinted_keyed(&kx, true, &syn_hint)
+                .and_then(Value::as_int),
+            Some(55)
+        );
+        assert_eq!(syn_hint.get(), 0);
+
+        // Wide (> 16 attrs) instance exercises `aux.index` lookup and hint update.
+        let mut wide = InstanceAttrs::new();
+        for i in 0..24 {
+            wide.insert_inline(format!("w{i}"), Value::int(i));
+        }
+        let kw20 = intern_attr_key("w20");
+        let wide_hint = Cell::new(0);
+        assert_eq!(
+            wide.get_hinted_keyed(&kw20, true, &wide_hint)
+                .and_then(Value::as_int),
+            Some(20)
+        );
+        assert_eq!(wide_hint.get(), 20);
+
+        // Dict-backed instance (`obj.__dict__ = d`) always reports None even when inline has a hit.
+        let mut backed = InstanceAttrs::new();
+        backed.append_first_inline_keyed(&kx, Value::int(9), 4);
+        let backed_hint = Cell::new(0);
+        assert_eq!(
+            backed
+                .get_hinted_keyed(&kx, true, &backed_hint)
+                .and_then(Value::as_int),
+            Some(9)
+        );
+        backed.set_dict_ref(Value::dict(PyDict::default()));
+        assert!(backed.get_hinted_keyed(&kx, true, &backed_hint).is_none());
     }
 }

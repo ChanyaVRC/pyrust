@@ -94,24 +94,20 @@ fn try_inline_property_self_attr(
         return Value::unset();
     };
     match first_entry {
-        AttrCacheEntry::InstanceAttr {
-            class_ptr,
-            class_version,
-            epoch,
-            index_hint,
-        } => {
-            if inst_class_ptr != class_ptr.as_ptr()
-                || inst_class_version != *class_version
-                || current_epoch != *epoch
+        AttrCacheEntry::InstanceAttr { entry: inner_entry } => {
+            if inst_class_ptr != inner_entry.class_ptr.as_ptr()
+                || inst_class_version != inner_entry.class_version
+                || current_epoch != inner_entry.epoch
             {
                 return Value::unset();
             }
-            let Some(name) = fget_code.names.get(inner_name_idx as usize) else {
-                return Value::unset();
-            };
             inst.attrs
-                .get_hinted(name.as_str(), index_hint)
-                .cloned()
+                .get_hinted_keyed(
+                    &inner_entry.key,
+                    inner_entry.key_interned,
+                    &inner_entry.index_hint,
+                )
+                .map(Value::clone_inline_fast)
                 .unwrap_or_else(Value::unset)
         }
         AttrCacheEntry::SlotAttr(slot_entry) => {
@@ -842,40 +838,37 @@ impl Interpreter {
             /// released before `fget` runs, because the getter may re-enter code
             /// that fills or invalidates this very cache.
             Property(Rc<pyrust_core::UserFunction>, Value),
-            /// Native `#[getter]` property hit (#4015): like `Property`, the
-            /// getter runs after the cache borrow is released.
-            NativeProperty(crate::builtin_registry::BuiltinDispatchFn, Value),
-            /// Stale or dead same-provider `ModuleAttr` entry (#4119): reset
-            /// to `Empty` (never terminal `Uncacheable`) before running
-            /// generic `get_attr`.
-            ResetModuleEmpty,
+            /// Out-of-line cold cache variants (`PolyAttr`,
+            /// `NativePropertyGet`, `TupleItem`, `NativeClassMethod`,
+            /// `ModuleAttr`), keeping hot `InstanceAttr` / `ClassObjAttr`
+            /// compact in `run_bytecode_inner_impl` (#4377).
+            Cold,
             Miss,
         }
         let fast = {
             let cache = code.attr_cache.borrow();
             match cache.get(pc - 1) {
-                // Instance-attribute read cache (#1912): the name has no
+                // Instance-attribute read cache (#1912, #4377): the name has no
                 // data-descriptor shadow on the class, so the instance __dict__
-                // takes priority.  Probe it directly, skipping the MRO walk in
-                // get_attr_instance_raw.
-                Some(AttrCacheEntry::InstanceAttr {
-                    class_ptr,
-                    class_version,
-                    epoch,
-                    index_hint,
-                }) => {
+                // takes priority.  Probe it directly via the pre-interned key,
+                // skipping `code.names` lookup and bytewise `&str` compare on
+                // cache hits.
+                Some(AttrCacheEntry::InstanceAttr { entry }) => {
                     if let Some(inst_rc) = regs[obj as usize].as_py_instance_rc() {
                         let inst = inst_rc.borrow();
-                        if Rc::as_ptr(&inst.class) == class_ptr.as_ptr()
+                        if Rc::as_ptr(&inst.class) == entry.class_ptr.as_ptr()
                             && pyrust_core::class_cache_stamp_matches(
                                 inst.class.borrow().mutation_version.get(),
-                                *class_version,
-                                *epoch,
+                                entry.class_version,
+                                entry.epoch,
                             )
                         {
-                            let name = code.names.get(name_idx as usize).map(|s| s.as_str());
-                            match name.and_then(|n| inst.attrs.get_hinted(n, index_hint)) {
-                                Some(v) => AttrFastResult::Hit(v.clone()),
+                            match inst.attrs.get_hinted_keyed(
+                                &entry.key,
+                                entry.key_interned,
+                                &entry.index_hint,
+                            ) {
+                                Some(v) => AttrFastResult::Hit(v.clone_inline_fast()),
                                 // Not in the instance dict — fall to the slow
                                 // path (method / non-data descriptor /
                                 // __getattr__ / AttributeError).
@@ -1016,9 +1009,110 @@ impl Interpreter {
                         AttrFastResult::Miss
                     }
                 }
-                // Two-class instance-dict / slot read (#3674): select the
-                // receiver class's shape and apply exactly the `InstanceAttr`
-                // / `SlotAttr` read it mirrors, under the same guards.
+                // Plain `@property` read (#3382 / #3825 / #4228): validated by
+                // `try_property_get_hit`, serving trivial `SelfAttr` /
+                // `ReturnNone` getters inline and handing general getters back
+                // to the dispatch loop so `fget` runs on the call trampoline.
+                Some(AttrCacheEntry::PropertyGet(entry)) => {
+                    match try_property_get_hit(self, regs, entry, obj) {
+                        Some(PropertyGetHit::Inline(val)) => AttrFastResult::Hit(val),
+                        Some(PropertyGetHit::Call(fget, receiver)) => {
+                            AttrFastResult::Property(fget, receiver)
+                        }
+                        None => AttrFastResult::Miss,
+                    }
+                }
+                // Cold cache variants outlined into `try_exec_get_attr_cold_cache`
+                // so `run_bytecode_inner_impl` stays smaller (#4377).
+                Some(
+                    AttrCacheEntry::PolyAttr(_)
+                    | AttrCacheEntry::NativePropertyGet(_)
+                    | AttrCacheEntry::TupleItem(_)
+                    | AttrCacheEntry::NativeClassMethod(_)
+                    | AttrCacheEntry::ModuleAttr(_),
+                ) => AttrFastResult::Cold,
+                _ => AttrFastResult::Miss,
+            }
+        };
+        match fast {
+            AttrFastResult::Hit(result) => {
+                regs[dst as usize] = result;
+                return Ok(None);
+            }
+            AttrFastResult::Property(fget, receiver) => return Ok(Some((fget, receiver))),
+            AttrFastResult::Cold => {
+                if self.try_exec_get_attr_cold_cache(regs, code, pc, dst, obj, name_idx)? {
+                    return Ok(None);
+                }
+            }
+            AttrFastResult::Miss => {}
+        }
+        let name = code.names.get(name_idx as usize).ok_or_else(|| {
+            PyError::runtime(format!(
+                "bytecode error: name index {} out of range (pool size {})",
+                name_idx,
+                code.names.len()
+            ))
+        })?;
+        let obj_val = vm_read(regs, obj, num_locals)?;
+        // A frame object's live `f_lineno` / `f_lasti` are those of the
+        // instruction reading them (G12, #4049).
+        if obj_val.is_builtin_object() {
+            Self::publish_frame_line_for_attr(&obj_val, name.as_ref(), code, pc - 1);
+        }
+        let cur_line = code.line_at(pc - 1);
+        let pushed_line = cur_line != 0;
+        if pushed_line {
+            self.cold
+                .call_site_lines
+                .push((regs.non_null_ptr().as_ptr(), cur_line));
+        }
+        let result = self.get_attr(&obj_val, name);
+        if pushed_line {
+            self.cold.call_site_lines.pop();
+        }
+        let result = result?;
+        regs[dst as usize] = result;
+        // Fill the cache after the slow path.  `fill_get_attr_cache` is
+        // `#[inline(always)]`, so this is byte-identical to the old
+        // inline `vm.rs` fill — a `#[cold]` out-of-line split was
+        // measured to *regress* the bound-method hot path by ~6% (it
+        // perturbed LLVM's codegen of the hot ClassAttr arm).
+        fill_get_attr_cache(code, pc, name, &obj_val);
+        Ok(None)
+    }
+
+    /// Out-of-line probe/dispatch for colder `GetAttr` inline-cache variants
+    /// (`PolyAttr`, `NativePropertyGet`, `TupleItem`, `NativeClassMethod`,
+    /// `ModuleAttr`), keeping `run_bytecode_inner_impl` compact so
+    /// `InstanceAttr` and `ClassObjAttr` stay hot in I-cache (#4377).
+    ///
+    /// Returns `Ok(true)` when the cache entry satisfied the load and wrote
+    /// `regs[dst]`, or `Ok(false)` on a miss (after resetting a stale
+    /// `ModuleAttr` entry to `Empty` when applicable).
+    #[inline(never)]
+    #[allow(clippy::too_many_arguments)]
+    fn try_exec_get_attr_cold_cache(
+        &mut self,
+        regs: &mut RegSlice,
+        code: &crate::bytecode::FnCode,
+        pc: usize,
+        dst: crate::bytecode::Reg,
+        obj: crate::bytecode::Reg,
+        name_idx: u16,
+    ) -> Result<bool> {
+        use crate::bytecode::AttrCacheEntry;
+
+        enum ColdAttrResult {
+            Hit(Value),
+            NativeProperty(crate::builtin_registry::BuiltinDispatchFn, Value),
+            ResetModuleEmpty,
+            Miss,
+        }
+
+        let cold = {
+            let cache = code.attr_cache.borrow();
+            match cache.get(pc - 1) {
                 Some(AttrCacheEntry::PolyAttr(poly)) => {
                     if let Some(inst_rc) = regs[obj as usize].as_py_instance_rc() {
                         let inst = inst_rc.borrow();
@@ -1043,57 +1137,37 @@ impl Interpreter {
                             }
                             None => None,
                         };
-                        value.map_or(AttrFastResult::Miss, AttrFastResult::Hit)
+                        value.map_or(ColdAttrResult::Miss, ColdAttrResult::Hit)
                     } else {
-                        AttrFastResult::Miss
+                        ColdAttrResult::Miss
                     }
                 }
-                // Plain `@property` read (#3382 / #3825 / #4228): validated by
-                // `try_property_get_hit`, serving trivial `SelfAttr` /
-                // `ReturnNone` getters inline and handing general getters back
-                // to the dispatch loop so `fget` runs on the call trampoline.
-                Some(AttrCacheEntry::PropertyGet(entry)) => {
-                    match try_property_get_hit(self, regs, entry, obj) {
-                        Some(PropertyGetHit::Inline(val)) => AttrFastResult::Hit(val),
-                        Some(PropertyGetHit::Call(fget, receiver)) => {
-                            AttrFastResult::Property(fget, receiver)
-                        }
-                        None => AttrFastResult::Miss,
-                    }
-                }
-                // Native `#[getter]` property read (#4015): probe outlined so
-                // cold `PropertyState` downcast code stays out of
-                // `run_bytecode_inner_impl` (#4241).
                 Some(entry @ AttrCacheEntry::NativePropertyGet(_)) => {
                     if self.vm_hooks_flags & VM_HOOK_FRAME_EVENTS == 0
                         && let Some(dispatch) =
                             try_native_property_get_hit(entry, &regs[obj as usize])
                     {
-                        AttrFastResult::NativeProperty(dispatch, regs[obj as usize].clone())
+                        ColdAttrResult::NativeProperty(dispatch, regs[obj as usize].clone())
                     } else {
-                        AttrFastResult::Miss
+                        ColdAttrResult::Miss
                     }
                 }
-                // Tuple item descriptor read (`namedtuple` fields): outlined so
-                // cold descriptor checks stay out of `run_bytecode_inner_impl`.
                 Some(AttrCacheEntry::TupleItem(entry)) => {
                     let val = try_tuple_item_attr_hit(entry, &regs[obj as usize]);
                     if val.is_unset() {
-                        AttrFastResult::Miss
+                        ColdAttrResult::Miss
                     } else {
-                        AttrFastResult::Hit(val)
+                        ColdAttrResult::Hit(val)
                     }
                 }
                 Some(AttrCacheEntry::NativeClassMethod(entry)) => {
                     let val = try_native_class_method_attr_hit(entry, &regs[obj as usize]);
                     if val.is_unset() {
-                        AttrFastResult::Miss
+                        ColdAttrResult::Miss
                     } else {
-                        AttrFastResult::Hit(val)
+                        ColdAttrResult::Hit(val)
                     }
                 }
-                // Module attribute read (#4119): `mod.name` on a native or
-                // filesystem `PyModule` guarded by `ModuleMutationState`.
                 Some(AttrCacheEntry::ModuleAttr(entry)) => {
                     if let Some(pyrust_core::Opaque::PyModule(module)) =
                         regs[obj as usize].as_some().and_then(Value::as_opaque)
@@ -1108,28 +1182,26 @@ impl Interpreter {
                             entry
                                 .callee
                                 .upgrade()
-                                .map_or(AttrFastResult::ResetModuleEmpty, AttrFastResult::Hit)
+                                .map_or(ColdAttrResult::ResetModuleEmpty, ColdAttrResult::Hit)
                         } else if same_provider {
-                            AttrFastResult::ResetModuleEmpty
+                            ColdAttrResult::ResetModuleEmpty
                         } else {
-                            AttrFastResult::Miss
+                            ColdAttrResult::Miss
                         }
                     } else {
-                        AttrFastResult::Miss
+                        ColdAttrResult::Miss
                     }
                 }
-                _ => AttrFastResult::Miss,
+                _ => ColdAttrResult::Miss,
             }
         };
-        match fast {
-            AttrFastResult::Hit(result) => {
+
+        match cold {
+            ColdAttrResult::Hit(result) => {
                 regs[dst as usize] = result;
-                Ok(None)
+                Ok(true)
             }
-            AttrFastResult::Property(fget, receiver) => Ok(Some((fget, receiver))),
-            // Exactly the call `call_builtin_function_value` makes for the
-            // getter with no profiler set; an error propagates unchanged.
-            AttrFastResult::NativeProperty(dispatch, receiver) => {
+            ColdAttrResult::NativeProperty(dispatch, receiver) => {
                 regs[dst as usize] = dispatch(
                     self,
                     &[ExpandedCallArg {
@@ -1137,46 +1209,13 @@ impl Interpreter {
                         value: receiver,
                     }],
                 )?;
-                Ok(None)
+                Ok(true)
             }
-            AttrFastResult::ResetModuleEmpty | AttrFastResult::Miss => {
-                if matches!(fast, AttrFastResult::ResetModuleEmpty) {
-                    Self::reset_module_attr_cache_empty(code, pc - 1);
-                }
-                let name = code.names.get(name_idx as usize).ok_or_else(|| {
-                    PyError::runtime(format!(
-                        "bytecode error: name index {} out of range (pool size {})",
-                        name_idx,
-                        code.names.len()
-                    ))
-                })?;
-                let obj_val = vm_read(regs, obj, num_locals)?;
-                // A frame object's live `f_lineno` / `f_lasti` are those of the
-                // instruction reading them (G12, #4049).
-                if obj_val.is_builtin_object() {
-                    Self::publish_frame_line_for_attr(&obj_val, name.as_ref(), code, pc - 1);
-                }
-                let cur_line = code.line_at(pc - 1);
-                let pushed_line = cur_line != 0;
-                if pushed_line {
-                    self.cold
-                        .call_site_lines
-                        .push((regs.non_null_ptr().as_ptr(), cur_line));
-                }
-                let result = self.get_attr(&obj_val, name);
-                if pushed_line {
-                    self.cold.call_site_lines.pop();
-                }
-                let result = result?;
-                regs[dst as usize] = result;
-                // Fill the cache after the slow path.  `fill_get_attr_cache` is
-                // `#[inline(always)]`, so this is byte-identical to the old
-                // inline `vm.rs` fill — a `#[cold]` out-of-line split was
-                // measured to *regress* the bound-method hot path by ~6% (it
-                // perturbed LLVM's codegen of the hot ClassAttr arm).
-                fill_get_attr_cache(code, pc, name, &obj_val);
-                Ok(None)
+            ColdAttrResult::ResetModuleEmpty => {
+                Self::reset_module_attr_cache_empty(code, pc - 1);
+                Ok(false)
             }
+            ColdAttrResult::Miss => Ok(false),
         }
     }
 

@@ -318,12 +318,20 @@ fn fill_get_attr_cache(code: &crate::bytecode::FnCode, pc: usize, name: &str, ob
                 pyrust_core::class_cache_stamp(inst.class.borrow().mutation_version.get())?;
             Some(match plan {
                 ReadAttributeCachePlan::Uncacheable => return None,
-                ReadAttributeCachePlan::Instance => AttrCacheEntry::InstanceAttr {
-                    class_ptr,
-                    class_version,
-                    epoch,
-                    index_hint: std::cell::Cell::new(0),
-                },
+                ReadAttributeCachePlan::Instance => {
+                    let initial_hint = inst
+                        .attrs
+                        .inline_index_of(name)
+                        .and_then(|pos| u16::try_from(pos).ok())
+                        .unwrap_or(0);
+                    AttrCacheEntry::instance_attr(
+                        class_ptr,
+                        class_version,
+                        epoch,
+                        name,
+                        initial_hint,
+                    )
+                }
                 ReadAttributeCachePlan::Slot(slot_id) => {
                     AttrCacheEntry::SlotAttr(Box::new(SlotAttrCacheEntry {
                         class_ptr,
