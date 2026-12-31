@@ -420,7 +420,28 @@ pub(crate) unsafe fn pool_opaque_dealloc(ptr: *mut u8) {
 /// Park a dropped dict's body for reuse. The caller guarantees `body` is the
 /// only strong reference and that no `Weak` to it exists. Entries are dropped
 /// here, with no pool borrow held, so a re-entrant drop can recycle freely.
-pub(crate) fn pool_dict_recycle(body: Rc<RefCell<PyDict>>) {
+#[cold]
+#[inline(never)]
+fn pool_dict_recycle_with_trash(body: Rc<RefCell<PyDict>>) {
+    let Some(_trash) = trash_enter() else {
+        trash_defer(Trash::Opaque(Opaque::Dict(body)));
+        return;
+    };
+    pool_dict_recycle_unguarded(body);
+}
+
+pub(crate) fn pool_dict_recycle(mut body: Rc<RefCell<PyDict>>) {
+    if let Some(cell) = Rc::get_mut(&mut body)
+        && cell.get_mut().has_drop_children()
+    {
+        pool_dict_recycle_with_trash(body);
+        return;
+    }
+    pool_dict_recycle_unguarded(body);
+}
+
+#[inline(always)]
+fn pool_dict_recycle_unguarded(body: Rc<RefCell<PyDict>>) {
     let reusable = match body.try_borrow_mut() {
         Ok(mut dict) => {
             // A parked body is no Python object: leave the GC registry now
@@ -487,18 +508,23 @@ thread_local! {
 
 /// Marks one container teardown on the native stack; the outermost scope
 /// drains whatever nested teardowns deferred.
-pub(crate) struct TrashScope;
+pub(crate) struct TrashScope(*const TrashState);
 
 impl Drop for TrashScope {
     #[inline]
     fn drop(&mut self) {
-        let _ = TRASH.try_with(|t| {
-            let depth = t.depth.get() - 1;
-            t.depth.set(depth);
-            if depth == 0 && t.pending.get() {
-                trash_drain(t);
-            }
-        });
+        if self.0.is_null() {
+            return;
+        }
+        // SAFETY: `self.0` points to this thread's `const` `TRASH` TLS slot
+        // (`TrashState` has no `Drop` destructor, and `TrashScope` is `!Send`
+        // and strictly stack-scoped to the current thread).
+        let t = unsafe { &*self.0 };
+        let depth = t.depth.get() - 1;
+        t.depth.set(depth);
+        if depth == 0 && t.pending.get() {
+            trash_drain(t);
+        }
     }
 }
 
@@ -514,10 +540,10 @@ pub(crate) fn trash_enter() -> Option<TrashScope> {
                 return None;
             }
             t.depth.set(depth + 1);
-            Some(TrashScope)
+            Some(TrashScope(std::ptr::from_ref(t)))
         })
         // A destroyed TLS key (thread exit) has nothing deep left to defer.
-        .unwrap_or_else(|_| Some(TrashScope))
+        .unwrap_or_else(|_| Some(TrashScope(std::ptr::null())))
 }
 
 /// Park `item` for the outermost [`TrashScope`] to drop.
@@ -550,6 +576,11 @@ fn trash_drain(t: &TrashState) {
 /// Drop `items`' elements under the trashcan.
 #[inline]
 pub(crate) fn trash_clear(items: &mut Vec<Value>) {
+    if !items.iter().any(Value::needs_drop) {
+        // Still clear scalar-only vecs so pooled `Vec<Value>` never retains stale elements.
+        items.clear();
+        return;
+    }
     match trash_enter() {
         Some(_scope) => items.clear(),
         None => trash_defer(Trash::Values(std::mem::take(items))),
@@ -633,8 +664,29 @@ fn pool_set_park(rc: Rc<SetInner>) {
 /// `PyKey::Object`'s `__del__`) cannot contend on the TLS `RefCell`. Retains
 /// `IndexSet` storage when `capacity() <= POOL_SET_MAX_CAP`; drops larger
 /// tables so oversized sets never pin memory in the pool.
+#[cold]
+#[inline(never)]
+fn pool_set_recycle_with_trash(rc: Rc<SetInner>) {
+    let Some(_trash) = trash_enter() else {
+        trash_defer(Trash::Opaque(Opaque::Set(rc)));
+        return;
+    };
+    pool_set_recycle_unguarded(rc);
+}
+
 #[inline(never)]
 pub(crate) fn pool_set_recycle(mut rc: Rc<SetInner>) {
+    if let Some(inner) = Rc::get_mut(&mut rc)
+        && inner.items.get_mut().has_drop_children()
+    {
+        pool_set_recycle_with_trash(rc);
+        return;
+    }
+    pool_set_recycle_unguarded(rc);
+}
+
+#[inline(always)]
+fn pool_set_recycle_unguarded(mut rc: Rc<SetInner>) {
     let Some(inner) = Rc::get_mut(&mut rc) else {
         return;
     };
@@ -695,8 +747,29 @@ pub(crate) fn pool_bytes_take() -> Option<Rc<Vec<u8>>> {
 /// old class and all attribute/slot values *before* touching any TLS pool
 /// `RefCell`, guaranteeing zero user-class retention and full re-entrancy
 /// safety.
+#[cold]
+#[inline(never)]
+fn pool_instance_recycle_with_trash(body: Rc<RefCell<PyInstance>>) {
+    let Some(_trash) = trash_enter() else {
+        trash_defer(Trash::Opaque(Opaque::PyInstance(body)));
+        return;
+    };
+    pool_instance_recycle_unguarded(body);
+}
+
 #[inline(never)]
 pub(crate) fn pool_instance_recycle(mut body: Rc<RefCell<PyInstance>>) {
+    if let Some(cell) = Rc::get_mut(&mut body)
+        && cell.get_mut().has_trash_children()
+    {
+        pool_instance_recycle_with_trash(body);
+        return;
+    }
+    pool_instance_recycle_unguarded(body);
+}
+
+#[inline(always)]
+fn pool_instance_recycle_unguarded(mut body: Rc<RefCell<PyInstance>>) {
     let Ok(dummy_class) = DUMMY_POOL_CLASS.try_with(Rc::clone) else {
         return;
     };
@@ -1908,5 +1981,545 @@ mod tests {
         })
         .join()
         .expect("exception shape recycle test thread");
+    }
+
+    #[test]
+    fn trash_clear_empties_scalar_vec_synchronously_at_trash_limit_and_defers_drop_items() {
+        std::thread::spawn(|| {
+            let _guards: Vec<_> = (0..super::TRASH_LIMIT)
+                .map(|_| super::trash_enter().expect("below trash limit"))
+                .collect();
+
+            // Scalar-only list must clear and recycle synchronously even at TRASH_LIMIT,
+            // retaining its small buffer and never exposing stale elements on reuse.
+            let scalars = crate::Value::list_build_with(4, |v| {
+                v.push(crate::Value::int(10));
+                v.push(crate::Value::bool_(true));
+                v.push(crate::Value::none());
+                v.push(crate::Value::string("hi")); // SSO inline string
+            });
+            drop(scalars);
+            assert_eq!(
+                super::pool_list_len(),
+                1,
+                "scalar list should park in pool without waiting for trash drain"
+            );
+            let reused = crate::Value::list_empty();
+            assert_eq!(super::pool_list_len(), 0);
+            assert_eq!(reused.list_with(|v| v.len()).unwrap(), 0);
+            let cap = reused.list_with(|v| v.capacity()).unwrap();
+            assert!(
+                (4..=super::POOL_LIST_MAX_CAP).contains(&cap),
+                "expected retained scalar buffer cap in 4..={}, got {cap}",
+                super::POOL_LIST_MAX_CAP
+            );
+            drop(reused);
+            assert_eq!(super::pool_list_len(), 1);
+
+            // List containing a drop-needing child MUST still defer at TRASH_LIMIT.
+            let child = crate::Value::list_empty();
+            let outer = crate::Value::list(vec![child.clone()]);
+            assert_eq!(child.refcount(), 2);
+            drop(outer);
+            assert_eq!(
+                child.refcount(),
+                2,
+                "container holding drop-needing child must defer teardown at TRASH_LIMIT"
+            );
+            drop(_guards);
+            assert_eq!(child.refcount(), 1);
+        })
+        .join()
+        .expect("trash_clear scalar/drop test thread");
+    }
+
+    #[test]
+    fn leaf_and_scalar_opaques_skip_trash_at_limit_while_recursive_opaques_defer() {
+        use std::cell::RefCell;
+        use std::rc::Rc;
+
+        static UNTRACED_OPS: crate::InlineNativeStateOps = crate::InlineNativeStateOps {
+            is_internal_storage: false,
+            copy_storage: None,
+            loop_step: None,
+            loop_step_next_name: None,
+            loop_step_admits_class: None,
+            gc_traverse: None,
+            gc_clear: None,
+            recycle: None,
+        };
+        fn dummy_gc_traverse(
+            _cell: &crate::InlineOpsStateRc,
+            _visitor: &mut crate::GcVisitor<'_>,
+        ) -> crate::GcTraverse {
+            crate::GcTraverse::Complete
+        }
+        static TRACED_OPS: crate::InlineNativeStateOps = crate::InlineNativeStateOps {
+            is_internal_storage: false,
+            copy_storage: None,
+            loop_step: None,
+            loop_step_next_name: None,
+            loop_step_admits_class: None,
+            gc_traverse: Some(dummy_gc_traverse),
+            gc_clear: None,
+            recycle: None,
+        };
+
+        std::thread::spawn(|| {
+            let trash_q_len = || super::TRASH_QUEUE.with(|q| q.borrow().len());
+            let cls = Rc::new(RefCell::new(crate::PyClass::new(
+                "SharedLeaf",
+                "SharedLeaf",
+                None,
+                indexmap::IndexMap::new(),
+            )));
+            let args_key = crate::intern_attr_key("args");
+            let tb_key = crate::intern_attr_key("__traceback__");
+
+            let guards: Vec<_> = (0..super::TRASH_LIMIT)
+                .map(|_| super::trash_enter().expect("below trash limit"))
+                .collect();
+            assert_eq!(trash_q_len(), 0);
+
+            // Leaf / no-drop opaques must recycle or drop synchronously at TRASH_LIMIT.
+            let b = crate::Value::bytes_from_slice(&[b'a'; 40]);
+            drop(b);
+            assert_eq!(super::pool_bytes_len(), 1, "Bytes must skip trash_enter");
+            assert_eq!(trash_q_len(), 0);
+
+            let big = num_bigint::BigInt::from(1u128 << 100);
+            let bi = crate::Value::bigint(big.clone());
+            drop(bi);
+            assert_eq!(trash_q_len(), 0, "PyBigInt must skip trash_enter");
+
+            let br = crate::Value::range_big(big.clone(), big + 10, num_bigint::BigInt::from(1));
+            drop(br);
+            assert_eq!(trash_q_len(), 0, "BigRange must skip trash_enter");
+
+            let t1 = crate::Value::tuple_from_slice(&[crate::Value::int(1)]);
+            let t2 = crate::Value::tuple_from_slice(&[crate::Value::int(1), crate::Value::none()]);
+            let t3 = crate::Value::tuple_from_slice(&[
+                crate::Value::int(1),
+                crate::Value::bool_(true),
+                crate::Value::string("ab"),
+            ]);
+            drop((t1, t2, t3));
+            assert_eq!(
+                trash_q_len(),
+                0,
+                "scalar SmallTuple1/2/3 must skip trash_enter"
+            );
+
+            let d_scalar = crate::Value::dict_from_inline_int_pairs(&[
+                crate::Value::int(1),
+                crate::Value::int(2),
+            ]);
+            drop(d_scalar);
+            assert_eq!(
+                super::pool_dict_len(),
+                1,
+                "scalar Dict must skip trash_enter"
+            );
+            assert_eq!(trash_q_len(), 0);
+
+            let s_scalar = crate::Value::set_empty();
+            s_scalar.set_add(crate::PyKey::Int(1)).unwrap();
+            s_scalar.set_add(crate::PyKey::str_from("ab")).unwrap();
+            drop(s_scalar);
+            assert_eq!(super::pool_set_len(), 1, "scalar Set must skip trash_enter");
+            assert_eq!(trash_q_len(), 0);
+
+            let (inst_plain, _) = crate::Value::py_instance_plain_tracked(Rc::clone(&cls));
+            inst_plain
+                .as_py_instance_rc()
+                .unwrap()
+                .borrow_mut()
+                .attrs
+                .insert("x", crate::Value::int(1));
+            drop(inst_plain);
+            assert_eq!(
+                super::pool_instance_plain_len(),
+                1,
+                "plain scalar PyInstance must skip trash_enter"
+            );
+            assert_eq!(trash_q_len(), 0);
+
+            let (exc_scalar, _) = crate::Value::py_instance_exc_base_tracked(
+                Rc::clone(&cls),
+                &args_key,
+                &tb_key,
+                crate::Value::tuple_from_slice(&[crate::Value::int(7)]),
+                2,
+            );
+            drop(exc_scalar);
+            assert_eq!(
+                super::pool_instance_exc_len(),
+                1,
+                "scalar-tuple exception PyInstance must skip trash_enter"
+            );
+            assert_eq!(trash_q_len(), 0);
+
+            let (inst_untraced, _) = crate::Value::py_instance_aux_tracked(Rc::clone(&cls));
+            let untraced_cell: crate::InlineOpsStateRc =
+                Rc::new(crate::InlineOpsCell::new(&UNTRACED_OPS, 42_u64));
+            inst_untraced
+                .as_py_instance_rc()
+                .unwrap()
+                .borrow_mut()
+                .attrs
+                .set_native_state_inline_ops(untraced_cell);
+            drop(inst_untraced);
+            assert_eq!(
+                super::pool_instance_aux_len(),
+                1,
+                "untraced InlineOps PyInstance must skip trash_enter"
+            );
+            assert_eq!(trash_q_len(), 0);
+
+            // Drain pools so deferral assertions below start cleanly.
+            while super::pool_dict_take().is_some() {}
+            while super::pool_set_take().is_some() {}
+            while super::pool_instance_take_plain().is_some() {}
+            while super::pool_instance_take_exc().is_some() {}
+            while super::pool_instance_take_aux().is_some() {}
+            // Recursive / drop-needing opaques MUST still defer at TRASH_LIMIT.
+            let child = crate::Value::list_empty();
+
+            let tuples = [
+                (
+                    "SmallTuple1",
+                    crate::Value::tuple_from_slice(std::slice::from_ref(&child)),
+                ),
+                (
+                    "SmallTuple2[0]",
+                    crate::Value::tuple_from_slice(&[child.clone(), crate::Value::int(1)]),
+                ),
+                (
+                    "SmallTuple2[1]",
+                    crate::Value::tuple_from_slice(&[crate::Value::int(1), child.clone()]),
+                ),
+                (
+                    "SmallTuple3[0]",
+                    crate::Value::tuple_from_slice(&[
+                        child.clone(),
+                        crate::Value::int(1),
+                        crate::Value::int(2),
+                    ]),
+                ),
+                (
+                    "SmallTuple3[1]",
+                    crate::Value::tuple_from_slice(&[
+                        crate::Value::int(1),
+                        child.clone(),
+                        crate::Value::int(2),
+                    ]),
+                ),
+                (
+                    "SmallTuple3[2]",
+                    crate::Value::tuple_from_slice(&[
+                        crate::Value::int(1),
+                        crate::Value::int(2),
+                        child.clone(),
+                    ]),
+                ),
+            ];
+            for (label, tup) in tuples {
+                let before = child.refcount();
+                drop(tup);
+                assert_eq!(
+                    child.refcount(),
+                    before,
+                    "{label} must defer at TRASH_LIMIT"
+                );
+            }
+
+            let d_val =
+                crate::Value::dict_from_inline_int_pairs(&[crate::Value::int(1), child.clone()]);
+            let before = child.refcount();
+            drop(d_val);
+            assert_eq!(child.refcount(), before, "Dict value must defer");
+
+            let d_obj_key = crate::Value::dict(crate::PyDict::default());
+            d_obj_key
+                .dict_insert(
+                    crate::PyKey::Object {
+                        hash: 1,
+                        value: child.clone(),
+                    },
+                    crate::Value::int(1),
+                )
+                .unwrap();
+            let before = child.refcount();
+            drop(d_obj_key);
+            assert_eq!(child.refcount(), before, "Dict Object key must defer");
+
+            let d_heap_str_key = crate::Value::dict(crate::PyDict::default());
+            d_heap_str_key
+                .dict_insert(
+                    crate::PyKey::Str(crate::Value::string("longer_heap_string_key")),
+                    crate::Value::int(1),
+                )
+                .unwrap();
+            let q_before = trash_q_len();
+            drop(d_heap_str_key);
+            assert_eq!(trash_q_len(), q_before + 1, "Dict heap str key must defer");
+
+            let s_obj_key = crate::Value::set_empty();
+            s_obj_key
+                .set_add(crate::PyKey::Object {
+                    hash: 1,
+                    value: child.clone(),
+                })
+                .unwrap();
+            let before = child.refcount();
+            drop(s_obj_key);
+            assert_eq!(child.refcount(), before, "Set Object key must defer");
+
+            let s_heap_str = crate::Value::set_empty();
+            s_heap_str
+                .set_add(crate::PyKey::Str(crate::Value::string(
+                    "longer_heap_string_key",
+                )))
+                .unwrap();
+            let q_before = trash_q_len();
+            drop(s_heap_str);
+            assert_eq!(trash_q_len(), q_before + 1, "Set heap str key must defer");
+
+            let (inst_entry, _) = crate::Value::py_instance_plain_tracked(Rc::clone(&cls));
+            inst_entry
+                .as_py_instance_rc()
+                .unwrap()
+                .borrow_mut()
+                .attrs
+                .insert("x", child.clone());
+            let before = child.refcount();
+            drop(inst_entry);
+            assert_eq!(child.refcount(), before, "PyInstance entry must defer");
+
+            let (inst_dict_ref, _) = crate::Value::py_instance_plain_tracked(Rc::clone(&cls));
+            inst_dict_ref
+                .as_py_instance_rc()
+                .unwrap()
+                .borrow_mut()
+                .attrs
+                .set_dict_ref(child.clone());
+            let before = child.refcount();
+            drop(inst_dict_ref);
+            assert_eq!(child.refcount(), before, "PyInstance dict_ref must defer");
+
+            let (inst_bdata, _) = crate::Value::py_instance_aux_tracked(Rc::clone(&cls));
+            inst_bdata
+                .as_py_instance_rc()
+                .unwrap()
+                .borrow_mut()
+                .attrs
+                .set_builtin_data(child.clone());
+            let before = child.refcount();
+            drop(inst_bdata);
+            assert_eq!(
+                child.refcount(),
+                before,
+                "PyInstance builtin_data must defer"
+            );
+
+            let (inst_member, _) = crate::Value::py_instance_aux_tracked(Rc::clone(&cls));
+            inst_member
+                .as_py_instance_rc()
+                .unwrap()
+                .borrow_mut()
+                .attrs
+                .insert_member_slot(crate::MemberSlotId::fresh(), child.clone());
+            let before = child.refcount();
+            drop(inst_member);
+            assert_eq!(
+                child.refcount(),
+                before,
+                "PyInstance member_slot must defer"
+            );
+
+            let (inst_exc_child, _) = crate::Value::py_instance_exc_base_tracked(
+                Rc::clone(&cls),
+                &args_key,
+                &tb_key,
+                crate::Value::tuple_from_slice(std::slice::from_ref(&child)),
+                2,
+            );
+            let before = child.refcount();
+            drop(inst_exc_child);
+            assert_eq!(
+                super::pool_instance_exc_len(),
+                0,
+                "PyInstance with drop-needing native_slots must defer before recycling"
+            );
+            assert_eq!(
+                child.refcount(),
+                before,
+                "PyInstance native_slots must defer"
+            );
+
+            let (inst_builtin_state, _) = crate::Value::py_instance_aux_tracked(Rc::clone(&cls));
+            inst_builtin_state
+                .as_py_instance_rc()
+                .unwrap()
+                .borrow_mut()
+                .attrs
+                .set_native_state(child.clone());
+            let before = child.refcount();
+            drop(inst_builtin_state);
+            assert_eq!(
+                child.refcount(),
+                before,
+                "PyInstance Builtin native_state must defer"
+            );
+
+            let inline_state: Rc<RefCell<dyn std::any::Any>> = Rc::new(RefCell::new(7_u64));
+            let (inst_inline_state, _) = crate::Value::py_instance_aux_tracked(Rc::clone(&cls));
+            inst_inline_state
+                .as_py_instance_rc()
+                .unwrap()
+                .borrow_mut()
+                .attrs
+                .set_native_state_inline(Rc::clone(&inline_state));
+            drop(inst_inline_state);
+            assert_eq!(
+                Rc::strong_count(&inline_state),
+                2,
+                "PyInstance Inline native_state must defer"
+            );
+
+            let traced_cell: crate::InlineOpsStateRc =
+                Rc::new(crate::InlineOpsCell::new(&TRACED_OPS, 9_u64));
+            let (inst_traced, _) = crate::Value::py_instance_aux_tracked(Rc::clone(&cls));
+            inst_traced
+                .as_py_instance_rc()
+                .unwrap()
+                .borrow_mut()
+                .attrs
+                .set_native_state_inline_ops(Rc::clone(&traced_cell));
+            drop(inst_traced);
+            assert_eq!(
+                Rc::strong_count(&traced_cell),
+                2,
+                "PyInstance traced InlineOps must defer"
+            );
+
+            let mut sole_attrs = indexmap::IndexMap::new();
+            sole_attrs.insert("hold".to_string(), child.clone());
+            let sole_cls = Rc::new(RefCell::new(crate::PyClass::new(
+                "Sole", "Sole", None, sole_attrs,
+            )));
+            let (inst_sole_cls, _) = crate::Value::py_instance_plain_tracked(sole_cls);
+            let before = child.refcount();
+            drop(inst_sole_cls);
+            assert_eq!(
+                child.refcount(),
+                before,
+                "PyInstance with sole-owned class must defer"
+            );
+
+            // Releasing the trash guards drains all deferred payloads cleanly.
+            drop(guards);
+            assert_eq!(trash_q_len(), 0);
+            assert_eq!(child.refcount(), 1);
+            assert_eq!(Rc::strong_count(&inline_state), 1);
+            assert_eq!(Rc::strong_count(&traced_cell), 1);
+
+            // Below TRASH_LIMIT, containers with drop children must still
+            // recycle through `*_recycle_with_trash -> *_recycle_unguarded`.
+            while super::pool_dict_take().is_some() {}
+            while super::pool_set_take().is_some() {}
+            while super::pool_instance_take_plain().is_some() {}
+            while super::pool_instance_take_exc().is_some() {}
+
+            let d_recycle =
+                crate::Value::dict_from_inline_int_pairs(&[crate::Value::int(1), child.clone()]);
+            drop(d_recycle);
+            assert_eq!(super::pool_dict_len(), 1);
+
+            let s_recycle = crate::Value::set_empty();
+            s_recycle
+                .set_add(crate::PyKey::Object {
+                    hash: 1,
+                    value: child.clone(),
+                })
+                .unwrap();
+            drop(s_recycle);
+            assert_eq!(super::pool_set_len(), 1);
+
+            let (plain_recycle, _) = crate::Value::py_instance_plain_tracked(Rc::clone(&cls));
+            plain_recycle
+                .as_py_instance_rc()
+                .unwrap()
+                .borrow_mut()
+                .attrs
+                .insert("x", child.clone());
+            drop(plain_recycle);
+            assert_eq!(super::pool_instance_plain_len(), 1);
+
+            let (exc_recycle, _) = crate::Value::py_instance_exc_base_tracked(
+                Rc::clone(&cls),
+                &args_key,
+                &tb_key,
+                crate::Value::tuple_from_slice(std::slice::from_ref(&child)),
+                2,
+            );
+            drop(exc_recycle);
+            assert_eq!(super::pool_instance_exc_len(), 1);
+            assert_eq!(child.refcount(), 1);
+        })
+        .join()
+        .expect("leaf/recursive opaque trash test thread");
+    }
+
+    #[test]
+    fn deep_nested_1_tuple_and_exception_chain_drop_on_512k_stack() {
+        std::thread::Builder::new()
+            .stack_size(512 * 1024)
+            .spawn(|| {
+                let cls = std::rc::Rc::new(std::cell::RefCell::new(crate::PyClass::new(
+                    "Chain",
+                    "Chain",
+                    None,
+                    indexmap::IndexMap::new(),
+                )));
+                let args_key = crate::intern_attr_key("args");
+                let tb_key = crate::intern_attr_key("__traceback__");
+                let mut t1 = crate::Value::none();
+                let mut exc = crate::Value::py_instance_exc_base_tracked(
+                    std::rc::Rc::clone(&cls),
+                    &args_key,
+                    &tb_key,
+                    crate::Value::tuple_from_slice(&[crate::Value::int(0)]),
+                    2,
+                )
+                .0;
+                let mut inst = crate::Value::none();
+                for _ in 0..100_000 {
+                    t1 = crate::Value::tuple_from_slice(&[t1]);
+                    exc = crate::Value::py_instance_exc_base_tracked(
+                        std::rc::Rc::clone(&cls),
+                        &args_key,
+                        &tb_key,
+                        crate::Value::tuple_from_slice(&[exc]),
+                        2,
+                    )
+                    .0;
+                    let (next_inst, _) =
+                        crate::Value::py_instance_plain_tracked(std::rc::Rc::clone(&cls));
+                    next_inst
+                        .as_py_instance_rc()
+                        .unwrap()
+                        .borrow_mut()
+                        .attrs
+                        .insert("nxt", inst);
+                    inst = next_inst;
+                }
+                drop(t1);
+                drop(exc);
+                drop(inst);
+            })
+            .unwrap()
+            .join()
+            .unwrap();
     }
 }
