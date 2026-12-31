@@ -8,11 +8,12 @@
 //! Python sees only at its boundaries: an index argument, a returned end
 //! index, or an error position ([`Doc`]).
 
+use std::borrow::Cow;
 use std::cell::RefCell;
-use std::collections::HashMap;
 use std::rc::Rc;
 
 use pyrust_core::{cesu8_next_codepoint, push_codepoint, value_from_bigint};
+use rustc_hash::FxHashMap;
 
 use crate::error::{PyError, Result};
 use crate::interpreter::Interpreter;
@@ -294,10 +295,10 @@ pub(crate) enum Piece {
 }
 
 impl Piece {
-    pub(crate) fn as_str<'a>(&'a self, text: &'a str) -> &'a str {
+    fn into_cow(self, text: &str) -> Cow<'_, str> {
         match self {
-            Piece::Slice(a, b) => &text[*a..*b],
-            Piece::Owned(s) => s,
+            Piece::Slice(a, b) => Cow::Borrowed(&text[a..b]),
+            Piece::Owned(s) => Cow::Owned(s),
         }
     }
 
@@ -338,22 +339,15 @@ pub(crate) fn scanstring_c(
     let mut out: Option<String> = None;
     let mut end = start;
     loop {
-        let mut next = end;
-        let mut terminator = None;
-        while next < len {
-            let d = b[next];
-            if d == b'"' || d == b'\\' {
-                terminator = Some(d);
-                break;
-            }
-            if d <= 0x1f && strict {
-                return Err(doc.error_at_byte(interp, "Invalid control character at", next));
-            }
-            next += 1;
+        let found = memchr::memchr2(b'"', b'\\', &b[end..]);
+        let mut next = found.map_or(len, |off| end + off);
+        if strict && let Some(ctrl) = b[end..next].iter().position(|&d| d <= 0x1f) {
+            return Err(doc.error_at_byte(interp, "Invalid control character at", end + ctrl));
         }
-        let Some(terminator) = terminator else {
+        if next == len {
             return Err(unterminated(interp));
-        };
+        }
+        let terminator = b[next];
         if terminator == b'"' && out.is_none() {
             return Ok((Piece::Slice(end, next), next + 1));
         }
@@ -601,7 +595,7 @@ struct Scanner<'a> {
     float_fast: bool,
     int_fast: bool,
     /// `PyDict_SetDefault(memo, key, key)`: equal keys share one object.
-    memo: HashMap<String, Value>,
+    memo: FxHashMap<Cow<'a, str>, Value>,
     depth: usize,
 }
 
@@ -625,13 +619,13 @@ pub(crate) fn scan_once(
         doc,
         float_fast,
         int_fast,
-        memo: HashMap::new(),
+        memo: FxHashMap::default(),
         depth: 0,
     };
     scanner.scan(start)
 }
 
-impl Scanner<'_> {
+impl<'a> Scanner<'a> {
     fn error(&mut self, msg: &str, byte: usize) -> ScanError {
         ScanError::Raised(self.doc.error_at_byte(self.interp, msg, byte))
     }
@@ -679,13 +673,14 @@ impl Scanner<'_> {
     }
 
     fn key(&mut self, start: usize) -> std::result::Result<(Value, usize), ScanError> {
-        let (piece, end) = scanstring_c(self.interp, self.doc, start, self.cfg.strict)?;
-        let text = piece.as_str(self.doc.text());
-        if let Some(key) = self.memo.get(text) {
+        let doc = self.doc;
+        let (piece, end) = scanstring_c(self.interp, doc, start, self.cfg.strict)?;
+        let cow = piece.into_cow(doc.text());
+        if let Some(key) = self.memo.get(cow.as_ref()) {
             return Ok((key.clone(), end));
         }
-        let key = Value::string(text);
-        self.memo.insert(text.to_owned(), key.clone());
+        let key = Value::string(cow.as_ref());
+        self.memo.insert(cow, key.clone());
         Ok((key, end))
     }
 
@@ -846,4 +841,25 @@ fn parse_decimal_int(numstr: &str) -> Result<Value> {
     PyBigInt::parse_bytes(numstr.as_bytes(), 10)
         .map(value_from_bigint)
         .ok_or_else(|| PyError::runtime(format!("json: malformed integer {numstr:?}")))
+}
+
+#[cfg(test)]
+mod tests {
+    use std::borrow::Cow;
+
+    use super::Piece;
+
+    #[test]
+    fn piece_into_cow_borrows_slices_and_owns_escaped_strings() {
+        let doc = r#"{"alpha":"beta"}"#;
+        let borrowed = Piece::Slice(2, 7).into_cow(doc);
+        assert!(matches!(borrowed, Cow::Borrowed("alpha")));
+        let base = doc.as_ptr() as usize;
+        let ptr = borrowed.as_ptr() as usize;
+        assert_eq!(ptr, base + 2);
+
+        let owned_src = String::from("a\nb");
+        let owned = Piece::Owned(owned_src).into_cow(doc);
+        assert!(matches!(owned, Cow::Owned(ref s) if s == "a\nb"));
+    }
 }
