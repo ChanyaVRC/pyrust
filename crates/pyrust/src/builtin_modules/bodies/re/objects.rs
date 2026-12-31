@@ -113,9 +113,7 @@ fn descriptor_error(method: &str, tp_name: &str, value: &Value) -> PyError {
 /// The state of a `re.Pattern` instance.
 #[inline]
 pub(super) fn pattern_data(value: &Value) -> Option<Rc<PatternData>> {
-    let ValueKind::PyInstance(inst_rc) = value.kind() else {
-        return None;
-    };
+    let inst_rc = value.as_py_instance_rc()?;
     let inst = inst_rc.borrow();
     let state = inst.attrs.native_state_inline()?;
     let borrow = state.try_borrow().ok()?;
@@ -139,6 +137,7 @@ fn ensure_match_fast_methods_installed() {
         DirectNativeMethod::install_fast_method("re.Pattern.search", pattern_search_fast);
         DirectNativeMethod::install_fast_method("re.Pattern.match", pattern_match_fast);
         DirectNativeMethod::install_fast_method("re.Pattern.fullmatch", pattern_fullmatch_fast);
+        DirectNativeMethod::install_fast_method("re.Pattern.finditer", pattern_finditer_fast);
     });
 }
 
@@ -553,21 +552,28 @@ const POOL_MATCH_DATA_CAP: usize = 16;
 /// large regexes never pin oversized heap buffers in `POOL_MATCH_DATA`.
 const POOL_MATCH_MAX_REGS_CAP: usize = 32;
 
+struct MatchPool {
+    cells: Vec<InlineOpsStateRc>,
+    dummy: Option<Rc<RefCell<dyn std::any::Any>>>,
+}
+
 // Thread-local justification:
 // (a) Why `thread_local!`: Parked `InlineOpsCell<MatchData>` cells hold cleared
 //     `regs`/`uregs` scratch storage with zero Python-observable references,
 //     reused purely as an allocator optimization on the `re.Match` hot path.
-//     `DUMMY_INLINE_STATE` is an immutable unit sentinel used only to obtain an
-//     untracked pooled `PyInstance` from `POOL_INSTANCE_AUX` before installing
-//     `InlineOps`.
+//     `dummy` is an immutable unit sentinel folded into the same `const` TLS
+//     slot to obtain an untracked pooled `PyInstance` from `POOL_INSTANCE_AUX`
+//     before installing `InlineOps` with a single TLS lookup per match.
 // (b) Multi-interpreter / multi-threaded impact: Interpreters on one thread
 //     safely share the bounded scratch pool; each OS thread owns an independent
 //     pool drained cleanly on exit.
 thread_local! {
-    static POOL_MATCH_DATA: RefCell<Vec<InlineOpsStateRc>> =
-        const { RefCell::new(Vec::new()) };
-    static DUMMY_INLINE_STATE: Rc<RefCell<dyn std::any::Any>> =
-        Rc::new(RefCell::new(()));
+    static POOL_MATCH_DATA: RefCell<MatchPool> = const {
+        RefCell::new(MatchPool {
+            cells: Vec::new(),
+            dummy: None,
+        })
+    };
 }
 
 static MATCH_DATA_OPS: InlineNativeStateOps = InlineNativeStateOps {
@@ -587,11 +593,16 @@ fn is_match_ops(ops: &'static InlineNativeStateOps) -> bool {
 }
 
 #[inline]
-fn pool_match_data_take() -> Option<InlineOpsStateRc> {
+fn pool_match_data_take() -> (Option<InlineOpsStateRc>, Rc<RefCell<dyn std::any::Any>>) {
     POOL_MATCH_DATA
-        .try_with(|pool| pool.try_borrow_mut().ok().and_then(|mut p| p.pop()))
+        .try_with(|pool| {
+            let mut pool = pool.try_borrow_mut().ok()?;
+            let dummy = Rc::clone(pool.dummy.get_or_insert_with(|| Rc::new(RefCell::new(()))));
+            Some((pool.cells.pop(), dummy))
+        })
         .ok()
         .flatten()
+        .unwrap_or_else(|| (None, Rc::new(RefCell::new(()))))
 }
 
 #[inline(never)]
@@ -636,9 +647,9 @@ fn match_data_recycle(state: InlineOpsStateRc) {
     drop(old);
     let _ = POOL_MATCH_DATA.try_with(move |pool| {
         if let Ok(mut pool) = pool.try_borrow_mut()
-            && pool.len() < POOL_MATCH_DATA_CAP
+            && pool.cells.len() < POOL_MATCH_DATA_CAP
         {
-            pool.push(state);
+            pool.cells.push(state);
         }
     });
 }
@@ -659,7 +670,8 @@ fn build_pooled_match(
     pos: usize,
     endpos: usize,
 ) -> Result<Value> {
-    let cell = pool_match_data_take()
+    let (cell_opt, dummy) = pool_match_data_take();
+    let cell = cell_opt
         .unwrap_or_else(|| Rc::new(InlineOpsCell::new(&MATCH_DATA_OPS, MatchData::empty())));
     {
         // SAFETY: `cell` is always tagged with private `MATCH_DATA_OPS`
@@ -687,20 +699,22 @@ fn build_pooled_match(
         data.lastindex = machine.lastindex;
         *data.regs_value.get_mut() = Value::unset();
     }
-    wrap_match(match_class, cell)
+    wrap_match(match_class, cell, dummy)
 }
 
 /// Wrap `InlineOpsCell<MatchData>` in a new `re.Match` instance using the
 /// pattern's cached class, reusing a parked shell from `POOL_INSTANCE_AUX`
 /// without GC-slab churn (#4159) and recycling `MatchData` on drop.
 #[inline]
-fn wrap_match(match_class: Rc<RefCell<PyClass>>, state: InlineOpsStateRc) -> Result<Value> {
-    let dummy = DUMMY_INLINE_STATE
-        .try_with(Rc::clone)
-        .unwrap_or_else(|_| Rc::new(RefCell::new(())));
+fn wrap_match(
+    match_class: Rc<RefCell<PyClass>>,
+    state: InlineOpsStateRc,
+    dummy: Rc<RefCell<dyn std::any::Any>>,
+) -> Result<Value> {
     let instance = Value::py_instance_native_state_inline(match_class, dummy);
-    if let ValueKind::PyInstance(inst) = instance.kind() {
-        let _ = inst.borrow_mut().attrs.set_native_state_inline_ops(state);
+    if let Some(inst) = instance.as_py_instance_rc() {
+        let replaced = inst.borrow_mut().attrs.set_native_state_inline_ops(state);
+        drop(replaced);
     }
     Ok(instance)
 }
@@ -982,30 +996,24 @@ fn fast_ssize(value: &Value) -> Option<isize> {
 }
 
 #[inline]
-fn pattern_match_mode_fast(this: &Value, args: &[Value], mode: MatchMode) -> Result<Option<Value>> {
-    let Some(pat) = pattern_data(this) else {
-        return Ok(None);
-    };
+fn parse_fast_scan_args(
+    this: &Value,
+    args: &[Value],
+) -> Option<(Rc<PatternData>, Subject, isize, isize)> {
+    let pat = pattern_data(this)?;
     let (string, pos, endpos) = match args {
         [s] => (s, 0isize, isize::MAX),
-        [s, p] => {
-            let Some(pos) = fast_ssize(p) else {
-                return Ok(None);
-            };
-            (s, pos, isize::MAX)
-        }
-        [s, p, e] => {
-            let Some(pos) = fast_ssize(p) else {
-                return Ok(None);
-            };
-            let Some(endpos) = fast_ssize(e) else {
-                return Ok(None);
-            };
-            (s, pos, endpos)
-        }
-        _ => return Ok(None),
+        [s, p] => (s, fast_ssize(p)?, isize::MAX),
+        [s, p, e] => (s, fast_ssize(p)?, fast_ssize(e)?),
+        _ => return None,
     };
-    let Some(subj) = Subject::try_new_exact(&pat, string) else {
+    let subj = Subject::try_new_exact(&pat, string)?;
+    Some((pat, subj, pos, endpos))
+}
+
+#[inline]
+fn pattern_match_mode_fast(this: &Value, args: &[Value], mode: MatchMode) -> Result<Option<Value>> {
+    let Some((pat, subj, pos, endpos)) = parse_fast_scan_args(this, args) else {
         return Ok(None);
     };
     match_once(pat, this, subj, pos, endpos, mode).map(Some)
@@ -1787,6 +1795,20 @@ fn advance_finditer(
     }
 }
 
+fn pattern_finditer_fast(
+    _interp: &mut Interpreter,
+    this: &Value,
+    args: &[Value],
+) -> Result<Option<Value>> {
+    let Some((pat, subj, pos, endpos)) = parse_fast_scan_args(this, args) else {
+        return Ok(None);
+    };
+    Ok(Some(finditer_from_scan(
+        this.clone(),
+        Scan::new(pat, subj, pos, endpos),
+    )))
+}
+
 /// `Pattern.finditer(string, pos=0, endpos=sys.maxsize)`:
 /// `iter(self.scanner(...).search, None)`, as one lazy iterator that steps
 /// the scanner directly.
@@ -1996,8 +2018,8 @@ pub(super) fn class_getitem(
 // Match objects
 // ---------------------------------------------------------------------------
 
-/// The spans of a match: the whole match and up to 3 groups fit inline (#4159).
-type Regs = SmallVec<[(isize, isize); 4]>;
+/// The spans of a match: the whole match and up to 7 groups fit inline (#4159, #4378).
+type Regs = SmallVec<[(isize, isize); 8]>;
 /// The UTF-8 unit spans of a wide match: allocated lazily only for non-ASCII `str` subjects.
 type URegs = SmallVec<[(usize, usize); 4]>;
 
@@ -2071,9 +2093,7 @@ impl MatchData {
 /// Only use on pure-Rust paths that do not invoke Python callbacks.
 #[inline]
 fn with_match_data_direct<R>(value: &Value, f: impl FnOnce(&MatchData) -> R) -> Option<R> {
-    let ValueKind::PyInstance(inst_rc) = value.kind() else {
-        return None;
-    };
+    let inst_rc = value.as_py_instance_rc()?;
     let inst = inst_rc.borrow();
     let state = inst.attrs.native_state_inline_ops()?;
     if !is_match_ops(state.ops) {
@@ -2595,13 +2615,13 @@ mod layout_tests {
     use crate::value::ValueKind;
 
     fn pool_len() -> usize {
-        POOL_MATCH_DATA.with(|pool| pool.borrow().len())
+        POOL_MATCH_DATA.with(|pool| pool.borrow().cells.len())
     }
 
     #[test]
     fn match_data_compact_size() {
         assert!(
-            std::mem::size_of::<MatchData>() <= 176,
+            std::mem::size_of::<MatchData>() <= 240,
             "MatchData grew to {} bytes",
             std::mem::size_of::<MatchData>()
         );
@@ -2621,6 +2641,7 @@ mod layout_tests {
                 ("search", "re.Pattern.search"),
                 ("match", "re.Pattern.match"),
                 ("fullmatch", "re.Pattern.fullmatch"),
+                ("finditer", "re.Pattern.finditer"),
             ] {
                 let attr = crate::interpreter::lookup_class_attr(pat_cls, method).expect(method);
                 assert!(
@@ -2651,5 +2672,46 @@ mod layout_tests {
         })
         .join()
         .expect("match_data pool test thread");
+    }
+
+    #[test]
+    fn pattern_finditer_fast_lane_and_inline_8_regs() {
+        let mut interp = Interpreter::default();
+        let (stmts, _) = Interpreter::parse_source_to_stmts_with_linenos(concat!(
+            "import re\n",
+            "def call_fi(p, s):\n",
+            "    return list(p.finditer(s))\n",
+            "p7 = re.compile(r'(a)(b)(c)(d)(e)(f)(g)')\n",
+            "p8 = re.compile(r'(a)(b)(c)(d)(e)(f)(g)(h)')\n",
+            "for _ in range(3):\n",
+            "    assert len(call_fi(p7, 'abcdefg')) == 1\n",
+            "m7 = p7.search('abcdefg')\n",
+            "m8 = p8.search('abcdefgh')\n",
+        ))
+        .expect("parse finditer test");
+        interp
+            .exec_program(&stmts, false)
+            .expect("exec finditer test");
+
+        let p7 = interp.lookup_name("p7").expect("p7 lookup").expect("p7");
+        let s = crate::value::Value::string("abcdefg");
+        let fi = super::pattern_finditer_fast(&mut interp, &p7, &[s])
+            .expect("fast call ok")
+            .expect("exact str handled by fast lane");
+        assert!(matches!(fi.kind(), ValueKind::Generator(_)));
+
+        let m7 = interp.lookup_name("m7").expect("m7 lookup").expect("m7");
+        let (len7, spilled7) =
+            super::with_match_data_direct(&m7, |d| (d.regs.len(), d.regs.spilled()))
+                .expect("m7 MatchData");
+        assert_eq!(len7, 8);
+        assert!(!spilled7, "7 capture groups (8 spans) must fit inline");
+
+        let m8 = interp.lookup_name("m8").expect("m8 lookup").expect("m8");
+        let (len8, spilled8) =
+            super::with_match_data_direct(&m8, |d| (d.regs.len(), d.regs.spilled()))
+                .expect("m8 MatchData");
+        assert_eq!(len8, 9);
+        assert!(spilled8, "8 capture groups (9 spans) must spill");
     }
 }

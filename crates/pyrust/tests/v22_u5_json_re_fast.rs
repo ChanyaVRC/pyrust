@@ -8,6 +8,9 @@ use std::env;
 use std::path::{Path, PathBuf};
 use std::process::Command;
 
+const STATS_ENV_VAR: &str = "PYRUST_REGISTRY_STATS";
+const STATS_PREFIX: &str = "pyrust-registry: ";
+
 fn apply_no_window(cmd: &mut Command) {
     #[cfg(windows)]
     {
@@ -241,4 +244,208 @@ for label, opener, closer in [("arr", "[", "]"), ("obj_wrap", '{"a":', "}")]:
         print(f"nest_{label}:{type(exc).__name__}:{exc}")
 "#;
     assert_differential_parity(script);
+}
+
+fn run_registry_stats(args: &[&str]) -> (usize, usize, usize) {
+    let mut cmd = Command::new(pyrust_bin());
+    apply_no_window(&mut cmd);
+    cmd.env(STATS_ENV_VAR, "1")
+        .env("PYTHONHASHSEED", "0")
+        .args(args);
+    let output = cmd.output().expect("run pyrust with PYRUST_REGISTRY_STATS");
+    let stderr = String::from_utf8_lossy(&output.stderr).replace("\r\n", "\n");
+    assert!(
+        output.status.success(),
+        "pyrust {args:?} failed:\nstderr:\n{stderr}"
+    );
+    let line = stderr
+        .lines()
+        .find_map(|ln| ln.strip_prefix(STATS_PREFIX))
+        .unwrap_or_else(|| panic!("no registry stats line for {args:?}:\n{stderr}"));
+    let parse_count = |key: &str| -> usize {
+        line.split(' ')
+            .find_map(|part| part.strip_prefix(key)?.strip_prefix('='))
+            .unwrap_or_else(|| panic!("missing `{key}` in stats line: {line}"))
+            .parse()
+            .unwrap_or_else(|_| panic!("non-numeric `{key}` in stats line: {line}"))
+    };
+    (
+        parse_count("tier1_callables"),
+        parse_count("lazy_modules"),
+        parse_count("lazy_callables"),
+    )
+}
+
+#[test]
+fn re_pattern_finditer_and_match_regs_differential_parity() {
+    let script = r#"
+import re
+
+
+def outcome(label, fn):
+    try:
+        res = fn()
+        print(f"{label}:OK:{res!r}")
+    except BaseException as exc:
+        print(f"{label}:{type(exc).__name__}:{exc}")
+
+
+def snap(it):
+    out = []
+    for m in it:
+        out.append((
+            m.regs,
+            m.lastindex,
+            m.lastgroup,
+            m.pos,
+            m.endpos,
+            m.span(),
+            m.start(),
+            m.end(),
+            m.group(),
+            m.groups(),
+            sorted(m.groupdict().items()),
+        ))
+    return out
+
+
+class Idx:
+    def __init__(self, v):
+        self.v = v
+
+    def __index__(self):
+        return self.v
+
+    def __repr__(self):
+        return f"Idx({self.v})"
+
+
+class StrSub(str):
+    pass
+
+
+class BytesSub(bytes):
+    pass
+
+
+# 1. Direct, bound, and unbound finditer across warmed loops (hits DirectNativeMethod fast lane).
+p_tok = re.compile(r"\s*(?:(?P<num>\d+)|(?P<word>\w+)|(?P<sym>.))")
+src_tok = "x = 12 + foo(bar, 3) * 45"
+fi_bound = p_tok.finditer
+r_direct = r_bound = r_unbound = None
+for _ in range(20):
+    r_direct = snap(p_tok.finditer(src_tok))
+    r_bound = snap(fi_bound(src_tok))
+    r_unbound = snap(re.Pattern.finditer(p_tok, src_tok))
+assert r_direct == r_bound == r_unbound
+print("tok_count:", len(r_direct), "sample:", r_direct[:4])
+
+# 2. Subjects: str (ASCII & wide UTF-8), bytes, bytearray, memoryview (incl. sliced), subclasses.
+p_str = re.compile(r"(?P<w>\w+)")
+for label, subj in [
+    ("ascii", "one two three"),
+    ("wide", "\u00e9\u00e0 \u4e2d\u6587 \U0001f600 abc"),
+    ("str_sub", StrSub("alpha beta")),
+]:
+    print(f"str_{label}:", snap(p_str.finditer(subj)))
+    print(f"str_{label}_slice:", snap(p_str.finditer(subj, 1, 7)))
+
+p_bytes = re.compile(rb"(?P<w>[a-z]+)")
+for label, subj in [
+    ("bytes", b"ab 12 cd"),
+    ("bytearray", bytearray(b"ab 12 cd")),
+    ("mv", memoryview(b"ab 12 cd")),
+    ("mv_slice", memoryview(b"xxab 12 cdyy")[2:10]),
+    ("bytes_sub", BytesSub(b"ab 12 cd")),
+]:
+    print(f"bytes_{label}:", snap(p_bytes.finditer(subj)))
+    print(f"bytes_{label}_slice:", snap(p_bytes.finditer(subj, 1, 7)))
+
+# 3. pos / endpos positional (incl. negative, clamped, bool, __index__, overflow) and keywords.
+p_ab = re.compile(r"a+")
+for pos, endpos in [
+    (-5, 100),
+    (0, 0),
+    (1, 1),
+    (3, 1),
+    (1, 4),
+    (False, True),
+    (True, 5),
+    (Idx(1), Idx(4)),
+]:
+    outcome(f"pos_{type(pos).__name__}_{pos}_{endpos}", lambda pos=pos, endpos=endpos: snap(p_ab.finditer("baaabaa", pos, endpos)))
+    if isinstance(pos, int) and not isinstance(pos, bool):
+        outcome(f"pos_kw_{pos}_{endpos}", lambda pos=pos, endpos=endpos: snap(p_ab.finditer(string="baaabaa", pos=pos, endpos=endpos)))
+
+outcome("pos_only_2arg", lambda: snap(p_ab.finditer("baaabaa", 2)))
+outcome("pos_kw_only", lambda: snap(p_ab.finditer("baaabaa", pos=2)))
+outcome("endpos_kw_only", lambda: snap(p_ab.finditer("baaabaa", endpos=4)))
+outcome("pos_overflow", lambda: p_ab.finditer("aaa", 2**100))
+outcome("endpos_overflow", lambda: p_ab.finditer("aaa", 0, 2**100))
+
+# 4. Zero-width / empty matches.
+print("empty_a_star:", snap(re.compile(r"a*").finditer("aba", 0, 3)))
+print("empty_a_star_slice:", snap(re.compile(r"a*").finditer("aba", 1, 2)))
+print("empty_ml:", snap(re.compile(r"^|$", re.M).finditer("a\nb")))
+
+# 5. Capture groups across SmallVec inline boundary (0, 1, 3, 4, 7, 8, 12, 35 > POOL_MATCH_MAX_REGS_CAP).
+for ng in (0, 1, 3, 4, 7, 8, 12, 35):
+    if ng == 0:
+        pat = re.compile(r"a")
+        subj = "a"
+    else:
+        pat = re.compile("".join(f"(?P<g{i}>a)" if i % 2 == 0 else "(b?)" for i in range(ng)))
+        subj = "a" * ((ng + 1) // 2)
+    rows = snap(pat.finditer(subj))
+    print(f"groups_{ng}:", rows)
+    # Force recycle across > 32 cap and verify subsequent small match is clean.
+    small_rows = snap(re.compile(r"(?P<x>\d+)").finditer("42 7"))
+    assert len(small_rows) == 2 and small_rows[0][0] == ((0, 2), (0, 2))
+
+# 6. Error precedence vs CPython 3.12.3.
+for label, fn in [
+    ("no_args", lambda: p_ab.finditer()),
+    ("too_many_args", lambda: p_ab.finditer("a", 0, 1, 2)),
+    ("bad_kw", lambda: p_ab.finditer("a", bad=1)),
+    ("missing_string_kw", lambda: p_ab.finditer(pos=1)),
+    ("str_pat_bytes", lambda: p_ab.finditer(b"a")),
+    ("str_pat_bytearray", lambda: p_ab.finditer(bytearray(b"a"))),
+    ("str_pat_mv", lambda: p_ab.finditer(memoryview(b"a"))),
+    ("bytes_pat_str", lambda: p_bytes.finditer("a")),
+    ("non_str", lambda: p_ab.finditer(123)),
+    ("non_str_bad_pos", lambda: p_ab.finditer(123, "bad_pos")),
+    ("bad_receiver", lambda: re.Pattern.finditer(object(), "a")),
+]:
+    outcome(f"err_{label}", fn)
+"#;
+    assert_differential_parity(script);
+}
+
+#[test]
+fn startup_diet_unchanged() {
+    let s_stats = run_registry_stats(&["-S", "-c", "pass"]);
+    assert_eq!(s_stats.0, 252, "unexpected tier1_callables under -S");
+    assert_eq!(
+        (s_stats.1, s_stats.2),
+        (0, 0),
+        "expected zero lazy modules/callables under -S"
+    );
+
+    let re_base = run_registry_stats(&["-c", "import re; p = re.compile(r'(\\w+)')"]);
+    let re_finditer = run_registry_stats(&[
+        "-c",
+        "import re; p = re.compile(r'(\\w+)'); list(p.finditer('a b'))",
+    ]);
+    assert_eq!(
+        re_finditer, re_base,
+        "Pattern.finditer fast lane must not register extra modules or callables"
+    );
+
+    if cfg!(windows) {
+        assert_eq!(run_registry_stats(&["-c", "pass"]), (252, 2, 163));
+        assert_eq!(
+            run_registry_stats(&["-c", "import pydoc, json; pydoc.render_doc(json)"]),
+            (252, 31, 2244),
+        );
+    }
 }
