@@ -158,6 +158,137 @@ impl Drop for Value {
     }
 }
 
+/// True iff `opaque` owns no heap buffers, `Rc`s, or drop-needing values,
+/// so destroying it requires neither `drop_in_place` nor `trash_enter()`.
+#[inline(always)]
+fn opaque_is_zero_drop(opaque: &Opaque) -> bool {
+    match opaque {
+        Opaque::SmallBytes { .. }
+        | Opaque::Range { .. }
+        | Opaque::PyInt64(_)
+        | Opaque::Complex(_, _) => true,
+        Opaque::SmallTuple1 { items: [a], .. } => !Value::bits_need_drop(a.0),
+        Opaque::SmallTuple2 { items: [a, b], .. } => {
+            !Value::bits_need_drop(a.0) && !Value::bits_need_drop(b.0)
+        }
+        Opaque::SmallTuple3 {
+            items: [a, b, c], ..
+        } => {
+            !Value::bits_need_drop(a.0)
+                && !Value::bits_need_drop(b.0)
+                && !Value::bits_need_drop(c.0)
+        }
+        _ => false,
+    }
+}
+
+/// True iff dropping `v` can drop child values or containers.
+#[inline(always)]
+fn value_needs_trash(v: &Value) -> bool {
+    if !Value::bits_need_drop(v.0) {
+        return false;
+    }
+    if top16(v.0) == TAG_OPAQUE {
+        // SAFETY: `top16(v.0) == TAG_OPAQUE` guarantees `v` points to a
+        // live, aligned, initialized `OpaqueSlot`.
+        return !opaque_is_zero_drop(unsafe { &*v.opaque_ptr() });
+    }
+    true
+}
+
+/// True iff dropping `key` releases heap memory or decrements a refcount.
+#[inline(always)]
+fn pykey_needs_drop(key: &PyKey) -> bool {
+    match key {
+        PyKey::Int(_)
+        | PyKey::Float(_)
+        | PyKey::Bool(_)
+        | PyKey::None
+        | PyKey::Ellipsis
+        | PyKey::NotImplemented
+        | PyKey::Complex(_, _) => false,
+        PyKey::Str(v) => Value::bits_need_drop(v.0),
+        PyKey::BigInt(_)
+        | PyKey::FrozenSet(_)
+        | PyKey::Tuple(_)
+        | PyKey::Bytes(_)
+        | PyKey::Object { .. } => true,
+    }
+}
+
+impl PyDict {
+    /// True iff dropping or clearing this dict releases any heap key or value.
+    #[inline(always)]
+    pub(crate) fn has_drop_children(&self) -> bool {
+        self.entries
+            .iter()
+            .any(|(k, v)| pykey_needs_drop(k) || Value::bits_need_drop(v.0))
+    }
+}
+
+impl PySet {
+    /// True iff dropping or clearing this set releases any heap key.
+    #[inline(always)]
+    pub(crate) fn has_drop_children(&self) -> bool {
+        self.entries.iter().any(pykey_needs_drop)
+    }
+}
+
+#[inline(never)]
+fn native_state_non_none_needs_trash(state: &NativeStatePayload) -> bool {
+    match state {
+        NativeStatePayload::None => false,
+        NativeStatePayload::InlineOps(cell) => cell.ops.gc_traverse.is_some(),
+        NativeStatePayload::Inline(_) | NativeStatePayload::Builtin(_) => true,
+    }
+}
+
+impl PyInstance {
+    /// True iff recycling this uniquely-owned instance can drop child values
+    /// or a uniquely-owned class.
+    #[inline(always)]
+    pub(crate) fn has_trash_children(&self) -> bool {
+        if Rc::strong_count(&self.class) == 1 || Value::bits_need_drop(self.attrs.dict_ref.0) {
+            return true;
+        }
+        if !self.attrs.entries.is_empty()
+            && self
+                .attrs
+                .entries
+                .iter()
+                .any(|(_, v)| Value::bits_need_drop(v.0))
+        {
+            return true;
+        }
+        let Some(aux) = self.attrs.aux.as_deref() else {
+            return false;
+        };
+        if Value::bits_need_drop(aux.builtin_data.0) {
+            return true;
+        }
+        if !aux.member_slots.is_empty()
+            && aux
+                .member_slots
+                .iter()
+                .any(|(_, v)| Value::bits_need_drop(v.0))
+        {
+            return true;
+        }
+        let slots = aux.native_slots.as_slice();
+        let mut i = 0;
+        while i < slots.len() {
+            if value_needs_trash(&slots[i].1) {
+                return true;
+            }
+            i += 1;
+        }
+        match &aux.native_state {
+            NativeStatePayload::None => false,
+            other => native_state_non_none_needs_trash(other),
+        }
+    }
+}
+
 /// Destroy the `Opaque` payload of a dying `OpaqueSlot`, routing uniquely
 /// owned `Dict` (#3589), `Bytes` (#4166), and non-finalizable `PyInstance`
 /// (#4146) bodies into their bounded per-thread pools.
@@ -168,27 +299,56 @@ impl Drop for Value {
 /// via `Rc::weak_count > 0` or `Rc::strong_count > 1`.
 #[inline(never)]
 unsafe fn recycle_opaque_body(slot_ptr: *mut OpaqueSlot) {
+    // SAFETY: `(*slot_ptr).strong` transitioned `1 -> 0` in caller; `value` is
+    // initialized and exclusively owned by this teardown.
     let opaque_ptr = unsafe { std::ptr::addr_of_mut!((*slot_ptr).value).cast::<Opaque>() };
-    if matches!(
-        unsafe { &*opaque_ptr },
-        Opaque::SmallBytes { .. } | Opaque::Range { .. }
-    ) {
-        return;
-    }
-    // Trashcan (#4325): past the depth limit, park the payload for the
-    // outermost teardown instead of recursing through nested containers.
-    let Some(_trash) = crate::pool::trash_enter() else {
-        // SAFETY: `strong` is already 0, so nothing reads `value` again and
-        // the caller only frees the slot memory; the payload moves out once.
-        crate::pool::trash_defer(crate::pool::Trash::Opaque(unsafe {
-            std::ptr::read(opaque_ptr)
-        }));
-        return;
-    };
+    // SAFETY: `opaque_ptr` is valid, aligned, and initialized.
     match unsafe { &*opaque_ptr } {
+        Opaque::SmallBytes { .. }
+        | Opaque::Range { .. }
+        | Opaque::PyInt64(_)
+        | Opaque::Complex(_, _) => return,
+        Opaque::SmallTuple1 { items: [a], .. } if !Value::bits_need_drop(a.0) => return,
+        Opaque::SmallTuple2 { items: [a, b], .. }
+            if !Value::bits_need_drop(a.0) && !Value::bits_need_drop(b.0) =>
+        {
+            return;
+        }
+        Opaque::SmallTuple3 {
+            items: [a, b, c], ..
+        } if !Value::bits_need_drop(a.0)
+            && !Value::bits_need_drop(b.0)
+            && !Value::bits_need_drop(c.0) =>
+        {
+            return;
+        }
+        Opaque::Bytes(rc)
+            if Rc::strong_count(rc) == 1
+                && Rc::weak_count(rc) == 0
+                // SAFETY: `slot_ptr` is the valid dying `OpaqueSlot`.
+                && unsafe { (*slot_ptr).weak.get() == 1 } =>
+        {
+            // SAFETY: `(*slot_ptr).strong` is already 0 and `rc` is uniquely
+            // owned (`strong == 1, weak == 0, slot.weak == 1`); moving `rc` out
+            // transfers sole ownership to `pool_bytes_recycle` (#4166).
+            let body = unsafe {
+                match std::ptr::read(opaque_ptr) {
+                    Opaque::Bytes(rc) => rc,
+                    _ => unreachable!(),
+                }
+            };
+            crate::pool::pool_bytes_recycle(body);
+            return;
+        }
+        Opaque::Bytes(_) | Opaque::PyBigInt(_) | Opaque::BigRange(_) => {
+            // SAFETY: Leaf heap opaques hold no child values; `opaque_ptr` is
+            // valid and exclusively owned by this teardown.
+            unsafe { std::ptr::drop_in_place(opaque_ptr) };
+            return;
+        }
         Opaque::Dict(rc) if Rc::strong_count(rc) == 1 && Rc::weak_count(rc) == 0 => {
             // SAFETY: `(*slot_ptr).strong` is already 0 so no reader can
-            // observe `(*slot_ptr).value` again; moving the `Rc` straight out
+            // observe `(*slot_ptr).value` again; moving `rc` straight out
             // avoids bouncing strong_count 1 -> 2 -> 1.
             let body = unsafe {
                 match std::ptr::read(opaque_ptr) {
@@ -199,21 +359,15 @@ unsafe fn recycle_opaque_body(slot_ptr: *mut OpaqueSlot) {
             pool_dict_recycle(body);
             return;
         }
-        Opaque::SmallTuple2 { items: [a, b], .. }
-            if !Value::bits_need_drop(a.0) && !Value::bits_need_drop(b.0) =>
-        {
-            return;
-        }
         Opaque::Set(rc)
             if Rc::strong_count(rc) == 1
                 && Rc::weak_count(rc) == 0
+                // SAFETY: `slot_ptr` is the valid dying `OpaqueSlot`.
                 && unsafe { (*slot_ptr).weak.get() == 1 } =>
         {
-            // SAFETY: `(*slot_ptr).strong` is already 0 so no reader can
-            // observe `(*slot_ptr).value` again; `rc` is uniquely owned
-            // (`strong == 1, weak == 0`) with no weakref/iterator-watch or
-            // `WeakOpaqueSlot` (`slot.weak == 1`), so moving `rc` out transfers
-            // sole ownership to `pool_set_recycle` (#4206).
+            // SAFETY: `(*slot_ptr).strong` is already 0 and `rc` is uniquely
+            // owned (`strong == 1, weak == 0, slot.weak == 1`); moving `rc` out
+            // transfers sole ownership to `pool_set_recycle` (#4206).
             let body = unsafe {
                 match std::ptr::read(opaque_ptr) {
                     Opaque::Set(rc) => rc,
@@ -223,49 +377,10 @@ unsafe fn recycle_opaque_body(slot_ptr: *mut OpaqueSlot) {
             crate::pool::pool_set_recycle(body);
             return;
         }
-        Opaque::Bytes(rc)
-            if Rc::strong_count(rc) == 1
-                && Rc::weak_count(rc) == 0
-                && unsafe { (*slot_ptr).weak.get() == 1 } =>
-        {
-            // SAFETY: `(*slot_ptr).strong` is already 0 so no reader can
-            // observe `(*slot_ptr).value` again; `rc` is uniquely owned
-            // (`strong == 1, weak == 0`) and no `WeakOpaqueSlot` exists
-            // (`slot.weak == 1`), so moving `rc` out transfers sole ownership
-            // to `pool_bytes_recycle` with zero aliasing and stable `id()`
-            // while alive (#4166).
-            let body = unsafe {
-                match std::ptr::read(opaque_ptr) {
-                    Opaque::Bytes(rc) => rc,
-                    _ => unreachable!(),
-                }
-            };
-            crate::pool::pool_bytes_recycle(body);
-            return;
-        }
-        Opaque::UserFunction(rc)
-            if matches!(rc.kind, UserFunctionKind::Regular)
-                && Rc::strong_count(rc) == 1
-                && Rc::weak_count(rc) == 0
-                && unsafe { (*slot_ptr).weak.get() == 1 } =>
-        {
-            // SAFETY: `(*slot_ptr).strong` is already 0 so no reader can
-            // observe `(*slot_ptr).value` again; `rc` is uniquely owned
-            // (`strong == 1, weak == 0`) with no weakrefs or `WeakOpaqueSlot`
-            // (`slot.weak == 1`), so moving `rc` out transfers sole ownership
-            // to `pool_user_function_recycle` (#4208).
-            let body = unsafe {
-                match std::ptr::read(opaque_ptr) {
-                    Opaque::UserFunction(rc) => rc,
-                    _ => unreachable!(),
-                }
-            };
-            crate::pool::pool_user_function_recycle(body);
-            return;
-        }
         Opaque::PyInstance(rc)
             if Rc::strong_count(rc) == 1
                 && Rc::weak_count(rc) == 0
+                // SAFETY: `slot_ptr` is the valid dying `OpaqueSlot`.
                 && unsafe { (*slot_ptr).weak.get() == 1 } =>
         {
             let hooks = drop_hooks_active();
@@ -294,6 +409,36 @@ unsafe fn recycle_opaque_body(slot_ptr: *mut OpaqueSlot) {
         }
         _ => {}
     }
+    // Trashcan (#4325): past the depth limit, park the payload for the
+    // outermost teardown instead of recursing through nested containers.
+    let Some(_trash) = crate::pool::trash_enter() else {
+        // SAFETY: `strong` is already 0, so nothing reads `value` again and
+        // the caller only frees the slot memory; the payload moves out once.
+        crate::pool::trash_defer(crate::pool::Trash::Opaque(unsafe {
+            std::ptr::read(opaque_ptr)
+        }));
+        return;
+    };
+    if let Opaque::UserFunction(rc) = unsafe { &*opaque_ptr }
+        && matches!(rc.kind, UserFunctionKind::Regular)
+        && Rc::strong_count(rc) == 1
+        && Rc::weak_count(rc) == 0
+        // SAFETY: `slot_ptr` is the valid dying `OpaqueSlot`.
+        && unsafe { (*slot_ptr).weak.get() == 1 }
+    {
+        // SAFETY: `(*slot_ptr).strong` is already 0 and `rc` is uniquely owned
+        // (`strong == 1, weak == 0, slot.weak == 1`); moving `rc` out transfers
+        // sole ownership to `pool_user_function_recycle` (#4208).
+        let body = unsafe {
+            match std::ptr::read(opaque_ptr) {
+                Opaque::UserFunction(rc) => rc,
+                _ => unreachable!(),
+            }
+        };
+        crate::pool::pool_user_function_recycle(body);
+        return;
+    }
+    // SAFETY: `opaque_ptr` is valid, aligned, initialized, and exclusively owned.
     unsafe { std::ptr::drop_in_place(opaque_ptr) };
 }
 
@@ -392,8 +537,13 @@ impl Value {
     /// - `TAG_STR` (heap Layout A/B), `TAG_TUPLE`, `TAG_LIST`, `TAG_OPAQUE`
     ///   -> `true`
     #[inline(always)]
-    fn bits_need_drop(bits: u64) -> bool {
+    pub(crate) fn bits_need_drop(bits: u64) -> bool {
         bits >= TAG_STR_BITS && !(top16(bits) == TAG_STR && str_is_inline_bits(bits))
+    }
+
+    #[inline(always)]
+    pub(crate) fn needs_drop(&self) -> bool {
+        Self::bits_need_drop(self.0)
     }
 
     /// Overwrite `self` with the canonical Python `bool` `b` (#4248).
