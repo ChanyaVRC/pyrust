@@ -26,7 +26,7 @@ impl Interpreter {
         // `vm_read`'s exact error path.
         let site_pc = pc - 1;
         let mut handled = false;
-        let mut displaced: Option<Value> = None;
+        let mut displaced = std::mem::ManuallyDrop::new(Value::unset());
         if !val_ref.is_unset()
             && let Some(inst_rc) = obj_ref.as_py_instance_rc()
         {
@@ -41,10 +41,10 @@ impl Interpreter {
                             entry.epoch,
                         )
                     {
-                        displaced = inst.attrs.insert_hinted_keyed(
+                        displaced = inst.attrs.set_attr_hinted_keyed(
                             &entry.key,
                             entry.key_interned,
-                            val_ref.clone(),
+                            val_ref.clone_inline_fast(),
                             &entry.index_hint,
                             &entry.reserve_hint,
                         );
@@ -66,7 +66,10 @@ impl Interpreter {
                             entry.epoch,
                         )
                     {
-                        displaced = inst.attrs.insert_member_slot(slot_id, val_ref.clone());
+                        displaced = Value::take_displaced_if_needs_drop(
+                            inst.attrs
+                                .insert_member_slot(slot_id, val_ref.clone_inline_fast()),
+                        );
                         handled = true;
                     }
                 }
@@ -84,14 +87,21 @@ impl Interpreter {
                         match shape.map(|shape| &shape.storage) {
                             Some(crate::bytecode::PolyAttrStorage::Dict(index_hint)) => {
                                 if let Some(name) = code.names.get(name_idx as usize) {
-                                    displaced =
-                                        inst.attrs.insert_hinted(name, val_ref.clone(), index_hint);
+                                    displaced = Value::take_displaced_if_needs_drop(
+                                        inst.attrs.insert_hinted(
+                                            name,
+                                            val_ref.clone_inline_fast(),
+                                            index_hint,
+                                        ),
+                                    );
                                     handled = true;
                                 }
                             }
                             Some(crate::bytecode::PolyAttrStorage::Slot(slot_id)) => {
-                                displaced =
-                                    inst.attrs.insert_member_slot(*slot_id, val_ref.clone());
+                                displaced = Value::take_displaced_if_needs_drop(
+                                    inst.attrs
+                                        .insert_member_slot(*slot_id, val_ref.clone_inline_fast()),
+                                );
                                 handled = true;
                             }
                             // Native exception slots are read shapes only.
@@ -103,7 +113,9 @@ impl Interpreter {
             }
         }
         if handled {
-            drop(displaced);
+            if !displaced.is_unset() {
+                drop(std::mem::ManuallyDrop::into_inner(displaced));
+            }
             return Ok(());
         }
         self.exec_set_attr_slow(regs, code, site_pc, obj, name_idx, val, num_locals)

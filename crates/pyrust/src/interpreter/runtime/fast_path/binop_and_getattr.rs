@@ -934,10 +934,14 @@ impl Interpreter {
                                 == entry.metaclass_ptr
                         };
                         if valid {
-                            entry
-                                .value
-                                .upgrade()
-                                .map_or(AttrFastResult::Miss, AttrFastResult::Hit)
+                            if !entry.inline_immediate.is_unset() {
+                                AttrFastResult::Hit(entry.inline_immediate.clone_inline_fast())
+                            } else {
+                                entry
+                                    .value
+                                    .upgrade()
+                                    .map_or(AttrFastResult::Miss, AttrFastResult::Hit)
+                            }
                         } else {
                             AttrFastResult::Miss
                         }
@@ -1036,7 +1040,7 @@ impl Interpreter {
         };
         match fast {
             AttrFastResult::Hit(result) => {
-                regs[dst as usize] = result;
+                regs[dst as usize].assign_fast(result);
                 return Ok(None);
             }
             AttrFastResult::Property(fget, receiver) => return Ok(Some((fget, receiver))),
@@ -1198,7 +1202,7 @@ impl Interpreter {
 
         match cold {
             ColdAttrResult::Hit(result) => {
-                regs[dst as usize] = result;
+                regs[dst as usize].assign_fast(result);
                 Ok(true)
             }
             ColdAttrResult::NativeProperty(dispatch, receiver) => {

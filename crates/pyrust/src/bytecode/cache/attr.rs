@@ -272,6 +272,10 @@ pub struct ClassObjAttrCacheEntry {
     /// The value `Cls.name` resolves to (a plain value or a `Regular`
     /// `UserFunction`), cache-safe weak handle.
     pub value: pyrust_core::WeakValueCache,
+    /// Direct inline immediate (`int` / `bool` / `None` / `float`) served on a
+    /// `ClassObjAttr` read hit without `WeakValueCache::upgrade()`, or
+    /// `Value::unset()` for heap / non-immediate values (#4377).
+    pub inline_immediate: Value,
     /// Direct weak handle when `value` is a trampolinable `Regular`
     /// `UserFunction` with `self_bind.is_none()` (#4228), avoiding the
     /// `WeakValueCache -> WeakOpaqueSlot -> Opaque` indirection and per-call
@@ -778,6 +782,7 @@ impl AttrCacheEntry {
             epoch,
             metaclass_ptr: class_metaclass_ptr(&class.borrow()),
             value: cached_value,
+            inline_immediate: inline_immediate_class_obj_value(value),
             tramp_func,
         }))
     }
@@ -818,6 +823,15 @@ pub(crate) fn class_metaclass_ptr(class: &pyrust_core::PyClass) -> usize {
         .metatype
         .as_ref()
         .map_or(0, |meta| std::rc::Rc::as_ptr(meta) as *const () as usize)
+}
+
+#[inline]
+fn inline_immediate_class_obj_value(value: &Value) -> Value {
+    if value.is_none() || value.is_bool() || value.as_inline_int().is_some() || value.is_float() {
+        value.clone_inline_fast()
+    } else {
+        Value::unset()
+    }
 }
 
 impl std::fmt::Debug for AttrCacheEntry {
@@ -947,6 +961,71 @@ impl std::fmt::Debug for AttrCacheEntry {
                     watched.get()
                 )
             }
+        }
+    }
+}
+
+#[cfg(test)]
+mod v22_u2_attr_tests {
+    use std::cell::RefCell;
+    use std::rc::Rc;
+
+    use indexmap::IndexMap;
+    use pyrust_core::{PyClass, Value};
+
+    use super::AttrCacheEntry;
+
+    #[test]
+    fn class_obj_attr_inline_immediate_covers_scalars_and_excludes_heap_and_str() {
+        let class = Rc::new(RefCell::new(PyClass::new("C", "C", None, IndexMap::new())));
+
+        for val in [
+            Value::none(),
+            Value::bool_(false),
+            Value::bool_(true),
+            Value::int(0),
+            Value::int(42),
+            Value::int(-7),
+            Value::int((1i64 << 47) - 1),
+            Value::int(-(1i64 << 47)),
+            Value::float(0.0),
+            Value::float(-0.0),
+            Value::float(3.5),
+            Value::float(f64::INFINITY),
+            Value::float(f64::NAN),
+        ] {
+            let entry = AttrCacheEntry::class_obj_attr(&class, 1, 2, &val);
+            let AttrCacheEntry::ClassObjAttr(payload) = entry else {
+                panic!("scalar class attribute must cache as ClassObjAttr");
+            };
+            assert!(!payload.inline_immediate.is_unset());
+            assert_eq!(payload.inline_immediate.is_none(), val.is_none());
+            assert_eq!(payload.inline_immediate.is_bool(), val.is_bool());
+            assert_eq!(
+                payload.inline_immediate.as_inline_int(),
+                val.as_inline_int()
+            );
+            assert_eq!(payload.inline_immediate.is_float(), val.is_float());
+            if val.is_float() {
+                assert_eq!(
+                    payload.inline_immediate.as_float_raw().to_bits(),
+                    val.as_float_raw().to_bits()
+                );
+            }
+        }
+
+        // Non-immediate values stay in `WeakValueCache` with `inline_immediate == unset`.
+        for non_imm in [
+            Value::int(1i64 << 50),
+            Value::list(vec![]),
+            Value::string("hi"),
+        ] {
+            let entry = AttrCacheEntry::class_obj_attr(&class, 1, 2, &non_imm);
+            let AttrCacheEntry::ClassObjAttr(payload) = entry else {
+                panic!("non-immediate class attribute must cache as ClassObjAttr");
+            };
+            assert!(payload.inline_immediate.is_unset());
+            assert!(payload.value.upgrade().is_some());
         }
     }
 }

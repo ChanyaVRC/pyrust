@@ -1803,6 +1803,64 @@ impl InstanceAttrs {
         None
     }
 
+    /// Like [`Self::insert_hinted_keyed`] for `Insn::SetAttr`'s `SetInstanceAttr`
+    /// fast path (#4377), skipping displaced-value return/drop when overwriting
+    /// an immediate scalar (`!Value::bits_need_drop`).
+    ///
+    /// Returns [`Value::unset()`] (wrapped in [`std::mem::ManuallyDrop`]) when
+    /// no destructor needs to run, or the displaced heap [`Value`] so the
+    /// caller drops it after releasing `PyInstance` and `attr_cache` borrows.
+    #[inline]
+    pub fn set_attr_hinted_keyed(
+        &mut self,
+        key: &Rc<str>,
+        key_interned: bool,
+        value: Value,
+        hint: &std::cell::Cell<u16>,
+        reserve_hint: &std::cell::Cell<u16>,
+    ) -> std::mem::ManuallyDrop<Value> {
+        if !self.is_dict_backed() {
+            let hint_idx = usize::from(hint.get());
+            let len = self.entries.len();
+            if hint_idx < len {
+                let (k, slot) = &mut self.entries[hint_idx];
+                if Rc::ptr_eq(k, key) || (!key_interned && k.as_ref() == key.as_ref()) {
+                    let flags = self.dict_gc_flags.get();
+                    if (flags & INSTANCE_DICT_BITS) == INSTANCE_DICT_EXPOSED_BIT
+                        && value_gc_may_be_tracked(&value)
+                    {
+                        self.dict_gc_flags.set(flags | INSTANCE_DICT_TRACKED_BIT);
+                    }
+                    let old_bits = slot.0;
+                    let new_bits = value.0;
+                    std::mem::forget(value);
+                    slot.0 = new_bits;
+                    if Value::bits_need_drop(old_bits) {
+                        return std::mem::ManuallyDrop::new(Value::from_bits(old_bits));
+                    }
+                    return std::mem::ManuallyDrop::new(Value::unset());
+                }
+            } else if len == 0 {
+                if hint_idx != 0 {
+                    hint.set(0);
+                }
+                self.append_first_inline_keyed(key, value, usize::from(reserve_hint.get()));
+                return std::mem::ManuallyDrop::new(Value::unset());
+            } else if hint_idx == len && len < INDEX_THRESHOLD && key_interned {
+                return Value::take_displaced_if_needs_drop(
+                    self.append_at_hint_interned(key, value, hint),
+                );
+            }
+        }
+        Value::take_displaced_if_needs_drop(self.insert_hinted_keyed_slow(
+            key,
+            key_interned,
+            value,
+            hint,
+            reserve_hint,
+        ))
+    }
+
     /// Remove `name`, shifting later entries down to preserve insertion order
     /// (matching `IndexMap::shift_remove`).  Returns the removed value.
     /// Dict-backed instances (#1981) remove from the live `__dict__`.
@@ -2071,5 +2129,107 @@ mod v22_u2_storage_tests {
         );
         backed.set_dict_ref(Value::dict(PyDict::default()));
         assert!(backed.get_hinted_keyed(&kx, true, &backed_hint).is_none());
+    }
+
+    #[test]
+    fn set_attr_hinted_keyed_and_fast_replace_preserve_refcounts_and_gc_tracking() {
+        let kx = intern_attr_key("x");
+        let hint = Cell::new(0);
+        let reserve = Cell::new(4);
+
+        let mut attrs = InstanceAttrs::new();
+        let d1 = attrs.set_attr_hinted_keyed(&kx, true, Value::int(1), &hint, &reserve);
+        assert!(d1.is_unset());
+        let d2 = attrs.set_attr_hinted_keyed(&kx, true, Value::int(2), &hint, &reserve);
+        assert!(d2.is_unset());
+
+        let lst = Value::list(vec![Value::int(9)]);
+        assert_eq!(lst.refcount(), 1);
+        let d3 = attrs.set_attr_hinted_keyed(&kx, true, lst.clone(), &hint, &reserve);
+        assert!(d3.is_unset());
+        assert_eq!(lst.refcount(), 2);
+
+        // Overwriting a heap object returns the displaced value for deferred drop.
+        let d4 = attrs.set_attr_hinted_keyed(&kx, true, Value::int(3), &hint, &reserve);
+        assert!(!d4.is_unset());
+        assert_eq!(lst.refcount(), 2);
+        drop(std::mem::ManuallyDrop::into_inner(d4));
+        assert_eq!(lst.refcount(), 1);
+
+        // Exposed __dict__ stays untracked for immediates, then flips tracked on heap container.
+        attrs.mark_dict_exposed();
+        assert!(!attrs.is_dict_tracked());
+        let d5 = attrs.set_attr_hinted_keyed(&kx, true, Value::int(4), &hint, &reserve);
+        assert!(d5.is_unset());
+        assert!(!attrs.is_dict_tracked());
+        let d6 = attrs.set_attr_hinted_keyed(&kx, true, lst.clone(), &hint, &reserve);
+        assert!(d6.is_unset());
+        assert!(attrs.is_dict_tracked());
+        assert_eq!(lst.refcount(), 2);
+        drop(attrs);
+        assert_eq!(lst.refcount(), 1);
+
+        // `Value::assign_fast` and `Value::take_displaced_if_needs_drop`.
+        let mut slot = Value::int(10);
+        slot.assign_fast(Value::int(20));
+        assert_eq!(slot.as_int(), Some(20));
+        slot.assign_fast(lst.clone());
+        assert_eq!(lst.refcount(), 2);
+        slot.assign_fast(Value::bool_(true));
+        assert!(slot.is_bool() && slot.as_bool());
+        assert_eq!(lst.refcount(), 1);
+
+        assert!(Value::take_displaced_if_needs_drop(None).is_unset());
+        assert!(Value::take_displaced_if_needs_drop(Some(Value::int(5))).is_unset());
+        let kept = Value::take_displaced_if_needs_drop(Some(lst.clone()));
+        assert!(!kept.is_unset());
+        assert_eq!(lst.refcount(), 2);
+        drop(std::mem::ManuallyDrop::into_inner(kept));
+        assert_eq!(lst.refcount(), 1);
+
+        // Dict-backed instance (`obj.__dict__ = d`) routes writes to live dict.
+        let mut backed_set = InstanceAttrs::new();
+        backed_set.append_first_inline_keyed(&kx, Value::int(1), 4);
+        let live_dict = Value::dict(PyDict::default());
+        backed_set.set_dict_ref(live_dict);
+        let ds = backed_set.set_attr_hinted_keyed(&kx, true, Value::int(99), &hint, &reserve);
+        assert!(ds.is_unset());
+        assert_eq!(backed_set.inline_get("x").and_then(Value::as_int), Some(1));
+        assert_eq!(
+            backed_set.get_cloned("x").as_ref().and_then(Value::as_int),
+            Some(99)
+        );
+    }
+}
+
+impl Value {
+    /// Overwrite `self` with `new_val`, skipping `Drop::drop` inline when the
+    /// previous slot held an immediate or inline string (`!bits_need_drop`) and
+    /// routing heap-owned values to `drop_bits_cold` (#4377).
+    #[inline(always)]
+    pub fn assign_fast(&mut self, new_val: Value) {
+        let old = self.0;
+        let new_bits = new_val.0;
+        std::mem::forget(new_val);
+        self.0 = new_bits;
+        if Self::bits_need_drop(old) {
+            drop_bits_cold(old);
+        }
+    }
+
+    /// Convert an `Option<Value>` displaced from attribute/slot storage into a
+    /// [`std::mem::ManuallyDrop<Value>`] carrying [`Value::unset()`] when no
+    /// destructor work is needed (`None` or `!bits_need_drop`), keeping hot
+    /// write paths free of `Option<Value>` drop glue (#4377).
+    #[inline(always)]
+    pub fn take_displaced_if_needs_drop(displaced: Option<Value>) -> std::mem::ManuallyDrop<Value> {
+        if let Some(old) = displaced {
+            let old_bits = old.0;
+            std::mem::forget(old);
+            if Self::bits_need_drop(old_bits) {
+                return std::mem::ManuallyDrop::new(Value::from_bits(old_bits));
+            }
+        }
+        std::mem::ManuallyDrop::new(Value::unset())
     }
 }
