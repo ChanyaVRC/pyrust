@@ -381,6 +381,10 @@ impl Interpreter {
         src: crate::bytecode::Reg,
         num_locals: crate::bytecode::Reg,
     ) -> Result<Value> {
+        let slot = &regs[src as usize];
+        if !slot.is_unset() && slot.is_str() {
+            return Ok(slot.clone_inline_fast());
+        }
         let val = vm_read(regs, src, num_locals)?;
         self.format_value_default(&val)
     }

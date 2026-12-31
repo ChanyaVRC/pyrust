@@ -257,3 +257,89 @@ unset_val UnboundLocalError
 ";
     assert_parity_with_cpython(script, expected);
 }
+
+#[test]
+fn v22_u3_format_value_exact_str_and_subclass_parity() {
+    let script = r#"
+for s in ["", "ab", "-", "hello", "a" * 50, "日本語🎉"]:
+    print("single", repr(f"{s}"), type(f"{s}").__name__)
+
+a, b = "ab", "-"
+print("multi", repr(f"{a}{b}{a}"))
+
+class S(str):
+    def __format__(self, spec):
+        return "custom" if not spec else f"S:{spec}"
+
+sx = S("x")
+print("sub_fmt", f"{sx}", f"<{sx}>", f"{sx:>4}")
+
+class S2(str):
+    def __str__(self):
+        return "from_str"
+
+s2 = S2("raw")
+print("sub_str", f"{s2}", f"{s2!s}", f"{s2!r}", f"{s2:5}")
+
+def unset_single(flag):
+    if flag:
+        x = "ok"
+    return f"{x}"
+
+def unset_multi(flag):
+    if flag:
+        x = "ok"
+    return f"prefix-{x}-suffix"
+
+for label, fn in [("unset_single", unset_single), ("unset_multi", unset_multi)]:
+    try:
+        fn(False)
+        print(label, "NO_ERROR")
+    except UnboundLocalError:
+        print(label, "UnboundLocalError")
+    except Exception as exc:
+        print(label, type(exc).__name__, exc)
+
+for v in [0, 42, -7, 1 << 100, 1.5, True, False, None, [1, 2]]:
+    print("non_str", f"{v}")
+
+n = 12
+t = "hi"
+print("conv", f"{t!r}", f"{t!s}", f"{t!a}", f"{n:04d}", f"{n=}")
+
+class BadFmt:
+    def __format__(self, spec):
+        return 123
+
+try:
+    _ = f"{BadFmt()}"
+    print("bad_fmt", "NO_ERROR")
+except TypeError:
+    print("bad_fmt", "TypeError")
+"#;
+    let expected = "\
+single '' str
+single 'ab' str
+single '-' str
+single 'hello' str
+single 'aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa' str
+single '日本語🎉' str
+multi 'ab-ab'
+sub_fmt custom <custom> S:>4
+sub_str from_str from_str 'raw' raw  
+unset_single UnboundLocalError
+unset_multi UnboundLocalError
+non_str 0
+non_str 42
+non_str -7
+non_str 1267650600228229401496703205376
+non_str 1.5
+non_str True
+non_str False
+non_str None
+non_str [1, 2]
+conv 'hi' hi 'hi' 0012 n=12
+bad_fmt TypeError
+";
+    assert_parity_with_cpython(script, expected);
+}
