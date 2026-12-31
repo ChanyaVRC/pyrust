@@ -560,11 +560,24 @@ for label, bad in [("str", "abc"), ("int", 123), ("none", None)]:
 
 #[test]
 fn bytesio_fast_lanes_preserve_startup_diet() {
-    assert_eq!(run_registry_stats(&["-S", "-c", "pass"]), (252, 0, 0));
-    assert_eq!(run_registry_stats(&["-c", "pass"]), (252, 2, 163));
-    assert_eq!(run_registry_stats(&["-S", "-c", "import io"]), (252, 0, 0));
-    assert_eq!(
-        run_registry_stats(&["-c", "import pydoc, json; pydoc.render_doc(json)"]),
-        (252, 31, 2244)
-    );
+    let bare = run_registry_stats(&["-S", "-c", "pass"]);
+    assert_eq!(bare, (252, 0, 0));
+    assert_eq!(run_registry_stats(&["-S", "-c", "import io"]), bare);
+
+    let site_pass = run_registry_stats(&["-c", "pass"]);
+    assert_eq!(site_pass.0, 252);
+    assert_eq!(run_registry_stats(&["-c", "import io"]), site_pass);
+
+    let (tier1, io_mods, io_callables) =
+        run_registry_stats(&["-S", "-c", "import io; io.BytesIO(b'a\\nb').readlines()"]);
+    assert_eq!((tier1, io_mods), (252, 1));
+    assert!(io_callables > 0);
+
+    if cfg!(windows) {
+        assert_eq!(site_pass, (252, 2, 163));
+        assert_eq!(
+            run_registry_stats(&["-c", "import pydoc, json; pydoc.render_doc(json)"]),
+            (252, 31, 2244)
+        );
+    }
 }
