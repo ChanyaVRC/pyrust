@@ -12,6 +12,7 @@ const STATS_ENV_VAR: &str = "PYRUST_REGISTRY_STATS";
 const STATS_PREFIX: &str = "pyrust-registry: ";
 
 fn apply_no_window(cmd: &mut Command) {
+    cmd.env("PYTHONIOENCODING", "utf-8").env("PYTHONUTF8", "1");
     #[cfg(windows)]
     {
         use std::os::windows::process::CommandExt;
@@ -236,6 +237,11 @@ class Sub(Base):
 class Other:
     pass
 
+class OtherWithProp:
+    @property
+    def x(self):
+        return "other_prop"
+
 class DataDesc:
     def __init__(self, tag):
         self.tag = tag
@@ -313,6 +319,18 @@ o6.__class__ = Other
 print("cls_other:", read_x(o6))
 del o6.x
 print("cls_other_del:", outcome(lambda: read_x(o6)))
+
+class PlainA:
+    pass
+
+def read_x_cls_swap(o):
+    return o.x
+
+o7 = PlainA()
+o7.x = 55
+print("cls_prop_warm:", [read_x_cls_swap(o7) for _ in range(3)])
+o7.__class__ = OtherWithProp
+print("cls_other_prop:", read_x_cls_swap(o7))
 
 # 5. Repeated uncacheable special name reads (__class__, __dict__, __new__).
 u = Sub()
@@ -430,8 +448,13 @@ for _ in range(5):
     fb_res.append(fb(b"\x01\x00", "big"))
 print("native_cm_fk:", fk_res[0], len(fk_res))
 print("native_cm_fb:", fb_res)
+try:
+    get_fromkeys(123)
+    print("native_cm_miss:UNEXPECTED_OK")
+except AttributeError:
+    print("native_cm_miss:AttributeError")
 
-# 5. ModuleAttr (math.pi / math.sqrt + custom module mutate/delete/refill).
+# 5. ModuleAttr (math.pi / math.sqrt + native mutate/restore + custom module mutate/delete/refill).
 def read_pi(m):
     return m.pi
 
@@ -439,6 +462,13 @@ def read_sqrt(m):
     return m.sqrt
 
 print("math_pi:", [read_pi(math) for _ in range(5)])
+orig_pi = math.pi
+try:
+    math.pi = 42.5
+    print("math_pi_mut:", [read_pi(math) for _ in range(3)])
+finally:
+    math.pi = orig_pi
+print("math_pi_restored:", round(read_pi(math), 5))
 print("math_sqrt:", [read_sqrt(math)(9) for _ in range(5)])
 
 mod = types.ModuleType("u2_dyn_mod")
@@ -457,6 +487,270 @@ except AttributeError:
     print("mod_del:AttributeError")
 mod.val = 30
 print("mod_refill:", [read_mod_val(mod) for _ in range(4)])
+"##;
+    assert_differential_parity(script);
+}
+
+#[test]
+fn class_obj_attr_inline_immediates_mutation_inheritance_and_liveness_parity() {
+    let script = r##"
+import gc
+import math
+
+events = []
+
+class Payload:
+    def __init__(self, tag):
+        self.tag = tag
+    def __del__(self):
+        events.append(self.tag)
+
+class Base:
+    i_zero = 0
+    i_pos = 42
+    i_neg = -7
+    i_max48 = (1 << 47) - 1
+    i_min48 = -(1 << 47)
+    i_i64 = 1 << 50
+    i_big = 1 << 100
+    b_true = True
+    b_false = False
+    n_none = None
+    f_pos_zero = 0.0
+    f_neg_zero = -0.0
+    f_val = 3.5
+    f_inf = float("inf")
+    f_nan = float("nan")
+    x = 1
+
+class Sub(Base):
+    pass
+
+def read_cls_x(c):
+    return c.x
+
+def read_identities():
+    return (
+        Base.i_zero,
+        Base.i_pos,
+        Base.i_neg,
+        Base.i_max48,
+        Base.i_min48,
+        Base.i_i64,
+        Base.i_big,
+        Base.b_true is True,
+        type(Base.b_true).__name__,
+        Base.b_false is False,
+        type(Base.b_false).__name__,
+        Base.i_pos is not True,
+        type(Base.i_pos).__name__,
+        Base.n_none is None,
+        math.copysign(1.0, Base.f_pos_zero),
+        math.copysign(1.0, Base.f_neg_zero),
+        Base.f_val,
+        math.isinf(Base.f_inf),
+        math.isnan(Base.f_nan),
+    )
+
+print("ident:", [read_identities() for _ in range(3)][-1])
+
+# Check `1` vs `True` identity strictly.
+Base.one = 1
+def read_one():
+    return Base.one
+one_vals = [read_one() for _ in range(4)]
+print("one_vs_true:", one_vals[-1] == 1, one_vals[-1] is not True, type(one_vals[-1]).__name__)
+
+# Mutation lifecycle: 1 -> 2 -> heap obj -> True -> del.
+print("cls_x_1:", [read_cls_x(Base) for _ in range(3)])
+Base.x = 2
+print("cls_x_2:", [read_cls_x(Base) for _ in range(3)])
+Base.x = Payload("cls_drop_1")
+print("cls_x_obj:", [read_cls_x(Base).tag for _ in range(3)])
+Base.x = True
+gc.collect()
+print("cls_x_true:", [read_cls_x(Base) for _ in range(3)], read_cls_x(Base) is True, "events:", events)
+Base.x = Payload("cls_drop_2")
+_ = read_cls_x(Base).tag
+del Base.x
+gc.collect()
+try:
+    read_cls_x(Base)
+    print("cls_x_del:UNEXPECTED_OK")
+except AttributeError:
+    print("cls_x_del:AttributeError", "events:", events)
+
+# Subclass inheritance, shadowing, and unshadowing.
+Base.x = 10
+print("sub_inherit:", [read_cls_x(Sub) for _ in range(3)])
+Sub.x = 99
+print("sub_shadow:", [read_cls_x(Sub) for _ in range(3)])
+Base.x = 77
+print("base_mut_shadowed:", read_cls_x(Sub), read_cls_x(Base))
+del Sub.x
+print("sub_unshadow:", [read_cls_x(Sub) for _ in range(3)])
+
+# Metaclass data descriptor overrides plain class attribute.
+class Meta(type):
+    @property
+    def x(cls):
+        return f"meta:{cls.__name__}"
+
+class MetaCls(metaclass=Meta):
+    x = 5
+
+print("meta_prop:", [read_cls_x(MetaCls) for _ in range(3)])
+
+# Re-entrant __del__ when overwriting dst register on ClassObjAttr / InstanceAttr read.
+class Holder:
+    pass
+
+holder = Holder()
+reenter_log = []
+
+class ReadVictim:
+    def __init__(self, tag):
+        self.tag = tag
+    def __del__(self):
+        reenter_log.append(("del", self.tag, read_cls_x(Base)))
+
+def read_cls_overwrite_dst(v):
+    v = read_cls_x(Base)
+    return v
+
+print("reenter_cls:", read_cls_overwrite_dst(ReadVictim("rv1")), reenter_log)
+
+holder.k = 123
+def read_inst_x(o):
+    return o.k
+
+def read_inst_overwrite_dst(o, v):
+    v = read_inst_x(o)
+    return v
+
+class ReadInstVictim:
+    def __del__(self):
+        reenter_log.append(("inst_del", read_inst_x(holder)))
+
+print("reenter_inst:", read_inst_overwrite_dst(holder, ReadInstVictim()), reenter_log)
+"##;
+    assert_differential_parity(script);
+}
+
+#[test]
+fn set_instance_attr_immediate_replace_drop_order_gc_and_descriptors_parity() {
+    let script = r##"
+import gc
+
+log = []
+
+class Node:
+    pass
+
+def set_x(o, v):
+    o.x = v
+
+def read_x(o):
+    return o.x
+
+class Victim:
+    def __init__(self, tag, owner):
+        self.tag = tag
+        self.owner = owner
+    def __del__(self):
+        # Owner.x must already hold the new value before displaced Victim.__del__ runs.
+        log.append(("del", self.tag, self.owner.x if not isinstance(self.owner.x, Victim) else self.owner.x.tag))
+        # Re-enter set_x on a separate object to verify attr_cache borrow is released.
+        scratch = Node()
+        set_x(scratch, 777)
+        self.owner.y = scratch.x
+
+# 1. Transitions across immediate and heap values with drop-order verification.
+o = Node()
+o.y = 0
+for val in [1, 2, 3.5, True, False, None]:
+    set_x(o, val)
+print("imm_seq:", o.x, o.x is None)
+
+set_x(o, Victim("v1", o))
+set_x(o, 42)  # heap -> immediate: o.x must be 42 inside Victim.__del__
+print("after_v1:", o.x, o.y, log)
+
+set_x(o, Victim("v2", o))
+set_x(o, Victim("v3", o))  # heap -> heap: o.x must be v3 inside v2.__del__
+print("after_v2:", o.x.tag, o.y, log)
+set_x(o, 99)
+print("after_v3:", o.x, o.y, log)
+
+# 2. INSTANCE_DICT_TRACKED_BIT: expose __dict__ while storing immediates, then store cycle.
+gc.collect()
+cycle_events = []
+
+class CycleObj:
+    def __del__(self):
+        cycle_events.append("collected")
+
+co = CycleObj()
+d = co.__dict__
+set_x(co, 1)
+set_x(co, 2)
+cyc = []
+cyc.append(co)
+set_x(co, cyc)
+del co, d, cyc
+gc.collect()
+print("cycle_collected:", cycle_events)
+
+# 3. __dict__ replacement after warming SetInstanceAttr routes writes to replacement dict.
+rd = Node()
+set_x(rd, 1)
+set_x(rd, 2)
+custom = {}
+rd.__dict__ = custom
+set_x(rd, 555)
+print("dict_replaced:", custom.get("x"), rd.x)
+
+# 4. Data descriptor (__set__) added on class or base invalidates SetInstanceAttr.
+class BaseD:
+    pass
+
+class SubD(BaseD):
+    pass
+
+desc_log = []
+class PropDesc:
+    def __get__(self, obj, owner=None):
+        if obj is None:
+            return self
+        return obj.__dict__.get("x")
+    def __set__(self, obj, val):
+        desc_log.append(val)
+        obj.__dict__["x"] = val * 10
+
+sd = SubD()
+for i in range(4):
+    set_x(sd, i)
+BaseD.x = PropDesc()
+set_x(sd, 6)
+print("desc_after_base:", sd.x, desc_log)
+del BaseD.x
+set_x(sd, 7)
+print("desc_after_del:", sd.x, desc_log)
+
+# 5. __slots__ write (SetSlotAttr) and polymorphic write (PolySetAttr) immediate/heap swaps.
+class Slotted:
+    __slots__ = ("x", "y")
+
+def set_poly(obj, val):
+    obj.x = val
+
+sl = Slotted()
+sl.y = 0
+set_poly(sl, 1)
+set_poly(o, 1)
+set_poly(sl, Victim("sv1", sl))
+set_poly(sl, 88)
+print("slot_poly:", sl.x, sl.y, log)
 "##;
     assert_differential_parity(script);
 }
