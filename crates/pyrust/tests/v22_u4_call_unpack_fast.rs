@@ -447,6 +447,127 @@ test_try_and_hooks()
 }
 
 #[test]
+fn module_native_init_fast_zero_copy_parity() {
+    let script = r##"
+import collections
+import datetime
+import io
+import sys
+
+def make_bio_zero():
+    return io.BytesIO()
+
+def make_bio_arg0(data):
+    return io.BytesIO(data)
+
+def make_bio_arg1(pad, data):
+    return io.BytesIO(data)
+
+def make_bio_alias(data):
+    data = io.BytesIO(data)
+    return data
+
+out = []
+for i in range(6):
+    b0 = make_bio_zero()
+    b1 = make_bio_arg0(b"abc")
+    b2 = make_bio_arg1(i, bytearray(b"xyz"))
+    b3 = make_bio_alias(b"alias")
+    s0 = io.StringIO("hi")
+    q0 = collections.deque([1, i])
+    d0 = datetime.date(2024, 2, 29)
+    out.append((b0.getvalue(), b1.getvalue(), b2.getvalue(), b3.getvalue(), s0.getvalue(), list(q0), str(d0)))
+print("warm:", len(out), out[0], out[-1])
+
+# Unset argument register raises UnboundLocalError before entering native init.
+def unset_arg0(flag):
+    if flag:
+        d = b"ok"
+    return io.BytesIO(d)
+
+def unset_arg1(flag):
+    pad = 0
+    if flag:
+        d = b"ok"
+    return io.BytesIO(d)
+
+for fn in (unset_arg0, unset_arg1):
+    try:
+        fn(False)
+        raise AssertionError(f"expected UnboundLocalError from {fn.__name__}")
+    except UnboundLocalError as exc:
+        print("mod_unset:", fn.__name__, type(exc).__name__)
+
+# Invalid argument errors, closed stream ValueError, and keyword call fallback.
+for call in (
+    lambda: io.BytesIO(123),
+    lambda: io.BytesIO(b"a", b"b"),
+):
+    try:
+        call()
+        raise AssertionError("expected TypeError")
+    except TypeError as exc:
+        print("mod_err:", type(exc).__name__)
+
+closed = io.BytesIO(b"closed")
+closed.close()
+try:
+    closed.getvalue()
+    raise AssertionError("expected ValueError on closed BytesIO")
+except ValueError as exc:
+    print("mod_closed:", type(exc).__name__, str(exc))
+
+kw_bio = io.BytesIO(initial_bytes=b"kw-ok")
+print("mod_kw:", kw_bio.getvalue())
+
+# Re-entrant __iter__ mutating module attribute during collections.deque init.
+orig_deque = collections.deque
+class ReentrantIter:
+    def __iter__(self):
+        collections.deque = lambda xs: ("swapped", list(xs))
+        yield 1
+        yield 2
+try:
+    q = collections.deque(ReentrantIter())
+    print("reentrant_deque:", list(q))
+finally:
+    collections.deque = orig_deque
+
+# Trace / profile hooks remain active on module NativeInitFast sites.
+events = []
+def tracer(frame, event, arg):
+    if event in ("call", "return"):
+        events.append((event, frame.f_code.co_name))
+    return tracer
+
+def prof(frame, event, arg):
+    if event in ("call", "return"):
+        events.append((event, frame.f_code.co_name))
+    elif event in ("c_call", "c_return"):
+        events.append((event, getattr(arg, "__name__", str(arg))))
+
+sys.settrace(tracer)
+try:
+    tr = make_bio_arg0(b"traced").getvalue()
+finally:
+    sys.settrace(None)
+
+events_prof = []
+def prof2(frame, event, arg):
+    if event in ("call", "return"):
+        events_prof.append((event, frame.f_code.co_name))
+sys.setprofile(prof2)
+try:
+    pr = make_bio_arg1(0, b"profiled").getvalue()
+finally:
+    sys.setprofile(None)
+
+print("mod_hooks:", tr, pr, ("call", "make_bio_arg0") in events, ("call", "make_bio_arg1") in events_prof)
+"##;
+    assert_differential_parity(script);
+}
+
+#[test]
 fn call_unpack_fast_lanes_preserve_startup_diet() {
     let bare = run_registry_stats(&["-S", "-c", "pass"]);
     assert_eq!(bare, (252, 0, 0));

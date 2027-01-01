@@ -1019,11 +1019,13 @@ impl Interpreter {
                             ModuleCallTarget::PlainClass(CallBuiltinCacheEntry::PlainClass(
                                 plan,
                             )) => match entry.callee.upgrade() {
-                                Some(callee) => match callee.kind() {
-                                    ValueKind::PyClass(class) => ResolvedModuleCall::PlainClass {
-                                        class: Rc::clone(class),
-                                        plan: Rc::clone(plan),
-                                    },
+                                Some(callee) => match callee.as_some().and_then(Value::as_opaque) {
+                                    Some(pyrust_core::Opaque::PyClass(class)) => {
+                                        ResolvedModuleCall::PlainClass {
+                                            class: Rc::clone(class),
+                                            plan: Rc::clone(plan),
+                                        }
+                                    }
                                     _ => ResolvedModuleCall::ResetEmpty,
                                 },
                                 None => ResolvedModuleCall::ResetEmpty,
@@ -1137,6 +1139,56 @@ impl Interpreter {
         code: &crate::bytecode::FnCode,
         call_site_pc: usize,
     ) -> Result<Value> {
+        if plan.has_reg_window_fast_path() && !plan.is_allocation_only() {
+            let base = args_base as usize;
+            let count = nargs as usize;
+            if let Some(end) = base.checked_add(count)
+                && end <= regs.len()
+            {
+                let arg_slice = &(**regs)[base..end];
+                if arg_slice.iter().any(Value::is_unset) {
+                    for i in 0..crate::bytecode::Reg::from(nargs) {
+                        if regs[(args_base + i) as usize].is_unset() {
+                            vm_read(regs, args_base + i, num_locals)?;
+                        }
+                    }
+                }
+                let fast_result = if args_base >= 1 {
+                    self.construct_planned_native_from_regs(
+                        regs,
+                        num_locals,
+                        args_base - 1,
+                        nargs,
+                        class,
+                        plan,
+                    )?
+                } else if nargs == 0 && !regs.is_empty() {
+                    self.construct_planned_native_from_regs(regs, num_locals, 0, 0, class, plan)?
+                } else if args_base == 0 && count <= 7 {
+                    let mut win = [
+                        Value::unset(),
+                        Value::unset(),
+                        Value::unset(),
+                        Value::unset(),
+                        Value::unset(),
+                        Value::unset(),
+                        Value::unset(),
+                        Value::unset(),
+                    ];
+                    for (dst, src) in win[1..=count].iter_mut().zip(arg_slice.iter()) {
+                        *dst = src.clone_inline_fast();
+                    }
+                    // SAFETY: `win` stays live and unaliased for the duration of `win_slice`.
+                    let win_slice = unsafe { RegSlice::from_raw(win.as_mut_ptr(), 1 + count) };
+                    self.construct_planned_native_from_regs(&win_slice, 0, 0, nargs, class, plan)?
+                } else {
+                    None
+                };
+                if let Some(instance) = fast_result {
+                    return Ok(instance);
+                }
+            }
+        }
         let cur_line = code.line_at(call_site_pc);
         if nargs == 0 {
             if cur_line != 0 {
@@ -1617,5 +1669,88 @@ over.__exit__ = lambda t, v, tb: True
         assert_eq!(resolve(&global(&interpreter, "over")), [None, None, None]);
         // A non-instance receiver never resolves.
         assert_eq!(resolve(&Value::int(1)), [None, None, None]);
+    }
+}
+
+#[cfg(test)]
+mod v22_u4_module_native_init_tests {
+    use super::{Interpreter, RegSlice, Value, ValueKind};
+    use crate::bytecode::{FnCode, Insn};
+
+    #[test]
+    fn module_native_init_fast_skips_call_arg_buf_staging() {
+        let mut interp = Interpreter::default();
+        interp
+            .exec_source(
+                "import io\ndef make_a(pad, d):\n    return io.BytesIO(d)\ndef make_zero(d):\n    return io.BytesIO(d)\nfor _ in range(5):\n    make_a(0, b'abc')\n    make_zero(b'abc')\n",
+                None,
+                None,
+            )
+            .expect("warmup must succeed");
+
+        for (fn_name, arg_slot, arg_val) in [
+            ("make_a", 1usize, Value::bytes_from_slice(b"xyz")),
+            ("make_zero", 0usize, Value::bytes_from_slice(b"uvw")),
+        ] {
+            let func = interp.lookup_name(fn_name).unwrap().expect("fn global");
+            let ValueKind::UserFunction(uf) = func.kind() else {
+                panic!("expected UserFunction");
+            };
+            let code = uf
+                .precompiled_code
+                .as_deref()
+                .and_then(|any| any.downcast_ref::<FnCode>())
+                .expect("FnCode");
+            let Some((call_pc, dst, obj, args_base, nargs)) = code
+                .insns
+                .iter()
+                .enumerate()
+                .find_map(|(pc, insn)| match insn {
+                    Insn::CallMethod {
+                        dst,
+                        obj,
+                        args_base,
+                        nargs,
+                        ..
+                    } if *nargs == 1 => Some((pc, *dst, *obj, *args_base, *nargs)),
+                    _ => None,
+                })
+            else {
+                panic!("expected 1-arg CallMethod in {fn_name}");
+            };
+            let io_mod = interp.lookup_name("io").unwrap().expect("io module");
+            let mut regs = vec![Value::unset(); code.num_regs as usize];
+            regs[obj as usize] = io_mod;
+            regs[arg_slot] = arg_val.clone();
+            // Reset scratch buffer capacity so any staging push allocates visibly.
+            interp.call_arg_buf = Vec::new();
+            // SAFETY: `regs` remains allocated and unaliased for the duration of `reg_slice`.
+            let mut reg_slice = unsafe { RegSlice::from_raw(regs.as_mut_ptr(), regs.len()) };
+            let outcome = interp
+                .try_exec_module_call_method(
+                    &mut reg_slice,
+                    code.num_locals,
+                    dst,
+                    obj,
+                    args_base,
+                    nargs,
+                    code,
+                    call_pc,
+                )
+                .expect("warm module NativeInitFast must succeed");
+            assert_eq!(
+                interp.call_arg_buf.capacity(),
+                0,
+                "{fn_name} (args_base={args_base}) must not stage into call_arg_buf"
+            );
+            let super::ModuleCallMethodOutcome::Done(bio) = outcome else {
+                panic!("{fn_name} must hit ModuleCallMethodOutcome::Done");
+            };
+            let gv = interp.get_attr(&bio, "getvalue").expect("getvalue");
+            let out = interp
+                .call_function_expanded(gv, &[])
+                .expect("call getvalue");
+            assert_eq!(out.as_bytes(), arg_val.as_bytes());
+        }
     }
 }
