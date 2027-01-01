@@ -1458,21 +1458,29 @@ impl Interpreter {
             DirectContainerRoute::Set(spec)
                 if matches!(spec.method(), pyrust_builtins::set::Method::Add) =>
             {
-                // Check inline `int` and `str` fast lanes first before falling
-                // back to full `as_int()` / generic `PyKey` conversion. A set
+                // Check inline `int`, `str`, and `bool` fast lanes separately so
+                // fat LTO constant-folds hash/drop glue per variant. A set
                 // holding an Object key (`Decimal(1)`, user `__eq__`) takes
-                // the general deduplicating path (#3714).
-                let key = if let Some(i) = arg.as_inline_int() {
-                    PyKey::Int(i)
-                } else if arg.is_str() {
-                    PyKey::Str(arg.clone())
-                } else {
-                    return Ok(None);
-                };
-                Ok(receiver
-                    .set_add_unless_crossing(key)?
-                    .is_none()
-                    .then(Value::none))
+                // the general deduplicating path (#3714, #4379).
+                if let Some(i) = arg.as_inline_int() {
+                    return Ok(receiver
+                        .set_add_unless_crossing(PyKey::Int(i))?
+                        .is_none()
+                        .then(Value::none));
+                }
+                if arg.is_str() {
+                    return Ok(receiver
+                        .set_add_unless_crossing(PyKey::Str(arg.clone_inline_fast()))?
+                        .is_none()
+                        .then(Value::none));
+                }
+                if arg.is_bool() {
+                    return Ok(receiver
+                        .set_add_unless_crossing(PyKey::Bool(arg.as_bool()))?
+                        .is_none()
+                        .then(Value::none));
+                }
+                Ok(None)
             }
             DirectContainerRoute::Str(DirectStrMethod::Join) => {
                 pyrust_builtins::string::try_join_exact_seq(receiver, arg)
@@ -1802,22 +1810,24 @@ impl Interpreter {
                 if let [arg] = args
                     && !arg.is_unset()
                 {
-                    // Check inline `int` and `str` fast lanes first before
-                    // falling back to full `as_int()` / generic `PyKey`
-                    // conversion. A set holding an Object key (`Decimal(1)`,
-                    // user `__eq__`) takes the general deduplicating path
-                    // (#3714).
-                    let key = if let Some(i) = arg.as_inline_int() {
-                        PyKey::Int(i)
-                    } else if arg.is_str() {
-                        PyKey::Str(arg.clone())
-                    } else {
-                        return Ok(None);
-                    };
-                    return Ok(receiver
-                        .set_add_unless_crossing(key)?
-                        .is_none()
-                        .then(Value::none));
+                    if let Some(i) = arg.as_inline_int() {
+                        return Ok(receiver
+                            .set_add_unless_crossing(PyKey::Int(i))?
+                            .is_none()
+                            .then(Value::none));
+                    }
+                    if arg.is_str() {
+                        return Ok(receiver
+                            .set_add_unless_crossing(PyKey::Str(arg.clone_inline_fast()))?
+                            .is_none()
+                            .then(Value::none));
+                    }
+                    if arg.is_bool() {
+                        return Ok(receiver
+                            .set_add_unless_crossing(PyKey::Bool(arg.as_bool()))?
+                            .is_none()
+                            .then(Value::none));
+                    }
                 }
                 Ok(None)
             }
@@ -2050,34 +2060,41 @@ impl Interpreter {
     /// and exact-`str` bound methods so
     /// `try_call_direct_bound_method_fast_1arg_state_verified` stays compact
     /// and register-lean for `list.append`, `deque.append`, and `set.add`
-    /// (#4243).
+    /// (#4243, #4379). Returns `Value::unset()` on miss so `Result<Value>`
+    /// stays `16 B` in registers.
     #[inline(never)]
     fn try_call_direct_bound_method_fast_1arg_other(
         handle: DirectBoundMethod,
         receiver: &Value,
         arg: &Value,
-    ) -> Result<Option<Value>> {
-        match handle {
+    ) -> Result<Value> {
+        let opt = match handle {
             DirectBoundMethod::DequeAppendLeft => {
-                Ok(Self::try_call_direct_deque_push(receiver, arg, true))
+                Self::try_call_direct_deque_push(receiver, arg, true)
             }
-            DirectBoundMethod::DictGet => Ok(try_pure_dict_get(receiver, arg, None)),
+            DirectBoundMethod::DictGet => try_pure_dict_get(receiver, arg, None),
             DirectBoundMethod::StrStrip
             | DirectBoundMethod::StrSplit
             | DirectBoundMethod::StrRSplit
             | DirectBoundMethod::StrJoin
             | DirectBoundMethod::StrStartsWith
             | DirectBoundMethod::StrEndsWith
-            | DirectBoundMethod::StrFind => {
-                Self::try_call_direct_bound_str_fast_op(handle, receiver, std::slice::from_ref(arg))
-            }
-            _ => Ok(None),
-        }
+            | DirectBoundMethod::StrFind => Self::try_call_direct_bound_str_fast_op(
+                handle,
+                receiver,
+                std::slice::from_ref(arg),
+            )?,
+            _ => None,
+        };
+        Ok(opt.unwrap_or_else(Value::unset))
     }
 
     /// Lean 1-arg bound-method fast lane operating on a verified
     /// `BoundMethodState` cell under a single `RefCell` borrow without
-    /// `&[Value]` slice staging or a full 25-arm jump table (#4243).
+    /// `&[Value]` slice staging or a full 25-arm jump table (#4243, #4379).
+    ///
+    /// Returns `Value::unset()` on miss so `Result<Value>` fits in `16 B`
+    /// (two machine registers, zero `sret` slot).
     ///
     /// # Safety
     /// Caller must guarantee (via a verified weak `BoundMethodState` cache
@@ -2088,38 +2105,64 @@ impl Interpreter {
         handle: DirectBoundMethod,
         state: &std::cell::RefCell<Box<dyn std::any::Any>>,
         arg: &Value,
-    ) -> Result<Option<Value>> {
+    ) -> Result<Value> {
         debug_assert!(!arg.is_unset());
+        if matches!(handle, DirectBoundMethod::SetAdd) {
+            if let Some(i) = arg.as_inline_int() {
+                // SAFETY: Caller guarantees `state` holds `BoundMethodState`.
+                let crossed = unsafe {
+                    pyrust_builtins::bound_method::with_bound_state_unchecked(state, |bound| {
+                        bound.receiver.set_add_unless_crossing(PyKey::Int(i))
+                    })
+                }?;
+                return Ok(if crossed.is_none() {
+                    Value::none()
+                } else {
+                    Value::unset()
+                });
+            }
+            if arg.is_str() {
+                let s = arg.clone_inline_fast();
+                // SAFETY: Caller guarantees `state` holds `BoundMethodState`.
+                let crossed = unsafe {
+                    pyrust_builtins::bound_method::with_bound_state_unchecked(state, |bound| {
+                        bound.receiver.set_add_unless_crossing(PyKey::Str(s))
+                    })
+                }?;
+                return Ok(if crossed.is_none() {
+                    Value::none()
+                } else {
+                    Value::unset()
+                });
+            }
+            if arg.is_bool() {
+                let b = arg.as_bool();
+                // SAFETY: Caller guarantees `state` holds `BoundMethodState`.
+                let crossed = unsafe {
+                    pyrust_builtins::bound_method::with_bound_state_unchecked(state, |bound| {
+                        bound.receiver.set_add_unless_crossing(PyKey::Bool(b))
+                    })
+                }?;
+                return Ok(if crossed.is_none() {
+                    Value::none()
+                } else {
+                    Value::unset()
+                });
+            }
+            return Ok(Value::unset());
+        }
         // SAFETY: Caller guarantees `state` holds `BoundMethodState`.
         unsafe {
             pyrust_builtins::bound_method::with_bound_state_unchecked(state, |bound| match handle {
                 DirectBoundMethod::ListAppend => Ok(bound
                     .receiver
                     .list_with_mut(|items| items.push(arg.clone()))
-                    .map(|()| Value::none())),
-                DirectBoundMethod::DequeAppend => Ok(Self::try_call_direct_deque_push(
-                    &bound.receiver,
-                    arg,
-                    false,
-                )),
-                DirectBoundMethod::SetAdd => {
-                    // Check inline `int` and `str` fast lanes first before
-                    // falling back to full `as_int()` / generic `PyKey`
-                    // conversion. A set holding an Object key (`Decimal(1)`,
-                    // user `__eq__`) takes the general deduplicating path
-                    // (#3714).
-                    let key = if let Some(i) = arg.as_inline_int() {
-                        PyKey::Int(i)
-                    } else if arg.is_str() {
-                        PyKey::Str(arg.clone())
-                    } else {
-                        return Ok(None);
-                    };
-                    Ok(bound
-                        .receiver
-                        .set_add_unless_crossing(key)?
-                        .is_none()
-                        .then(Value::none))
+                    .map_or_else(Value::unset, |()| Value::none())),
+                DirectBoundMethod::DequeAppend => {
+                    Ok(
+                        Self::try_call_direct_deque_push(&bound.receiver, arg, false)
+                            .unwrap_or_else(Value::unset),
+                    )
                 }
                 _ => {
                     Self::try_call_direct_bound_method_fast_1arg_other(handle, &bound.receiver, arg)
@@ -2917,5 +2960,33 @@ for _ in range(3):
                 other => panic!("{fn_name} expected NativeMethod cache entry, got {other:?}"),
             }
         }
+    }
+
+    #[test]
+    fn set_add_1arg_state_verified_returns_value_for_int_str_and_bool() {
+        let s = Value::set(pyrust_core::PySet::default());
+        let bm = pyrust_builtins::bound_method::bound_method("add", s.clone());
+        let ValueKind::BuiltinObject { state, .. } = bm.kind() else {
+            panic!("expected BuiltinObject");
+        };
+        for arg in [
+            Value::int(7),
+            Value::string("alpha"),
+            Value::string("a_very_long_heap_string_for_set_add_parity_test"),
+            Value::bool_(true),
+            Value::bool_(false),
+        ] {
+            // SAFETY: `bm` is a `BoundMethodState` created by `bound_method`.
+            let out = unsafe {
+                Interpreter::try_call_direct_bound_method_fast_1arg_state_verified(
+                    super::DirectBoundMethod::SetAdd,
+                    state,
+                    &arg,
+                )
+            }
+            .expect("set.add fast path must succeed");
+            assert_eq!(out, Value::none(), "expected Value::none() for {arg:?}");
+        }
+        assert_eq!(s.set_with(|items| items.len()), Some(5));
     }
 }
