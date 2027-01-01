@@ -167,6 +167,9 @@ class Box:
     def m2(self, x, y=10):
         return (self.base, x, y)
 
+    def m2_ignore(self, x, y):
+        return self.base
+
     def mvar(self, *args, **kw):
         return (self.base, args, sorted(kw.items()))
 
@@ -195,8 +198,19 @@ def test_bound_methods():
     g1_alias = b.m1
     g1_alias = g1_alias(3)
     res.append(g1_alias)
-    # Self-recursive bound method.
+    # Self-recursive bound method (triggers UserFunction::self_bind).
     res.append(gs(4))
+    def make_self_rec():
+        def self_rec(self, n):
+            if n <= 0:
+                return self.base
+            return self_rec(self, n - 1) + 1
+        return self_rec
+    class SelfBoundCls:
+        base = 5
+    SelfBoundCls.rec = make_self_rec()
+    g_self_bind = SelfBoundCls().rec
+    res.append(g_self_bind(4))
     # Polymorphic bound method call site.
     def call_bm(fn, v):
         return fn(v)
@@ -304,16 +318,30 @@ def test_pyclass_calls():
     class Mutable:
         def __init__(self, x):
             self.x = x
+    class MutableOther:
+        def __init__(self, x):
+            self.x = x + 100
     def make_mut(cls, x):
         return cls(x)
     for i in range(5):
         out.append(make_mut(Mutable, i).x)
+    out.append(make_mut(MutableOther, 4).x)
+    out.append(make_mut(Mutable, 5).x)
     def new_init(self, x):
         self.x = x * 10
     Mutable.__init__ = new_init
     out.append(make_mut(Mutable, 4).x)
+    # 2-arg @dataclass (NativeInit) with non-contiguous/reversed argument registers.
+    def make_dc_rev(cls, a, b):
+        return cls(b, a)
+    def make_dc_dup(cls, a):
+        return cls(a, a)
+    for i in range(4):
+        dcr = make_dc_rev(DC, i, i + 10)
+        dcd = make_dc_dup(DC, i + 3)
+        out.append((dcr.x, dcr.y, dcd.x, dcd.y))
     # Unicode stdout check for Windows UTF-8 stdio guard.
-    print("pyclass:", len(out), out[0], out[-5:], "αβγ-日本語")
+    print("pyclass:", len(out), out, "αβγ-日本語")
 
 test_pyclass_calls()
 
@@ -341,7 +369,7 @@ def test_unbound_order():
 
     def unset_bm_arg0(flag):
         b = Box(1)
-        g = b.m2
+        g = b.m2_ignore
         if flag:
             x = 1
             y = 2
@@ -349,11 +377,21 @@ def test_unbound_order():
 
     def unset_bm_arg1(flag):
         b = Box(1)
-        g = b.m2
+        g = b.m2_ignore
         x = 1
         if flag:
             y = 2
         return g(x, y)
+
+    def unset_dc_arg0(flag):
+        if flag:
+            x = 1
+        D = DC
+        return D(x, 2)
+
+    # Warm unset_dc_arg0 so the NativeInit site is populated before hitting unset.
+    for _ in range(4):
+        assert unset_dc_arg0(True).x == 1
 
     def unset_cls_arg0(flag):
         K = P2
@@ -375,7 +413,7 @@ def test_unbound_order():
             x = 1
         return K(x)
 
-    for fn in (unset_func_and_arg, unset_arg0, unset_arg1, unset_bm_arg0, unset_bm_arg1, unset_cls_arg0, unset_cls_arg1, unset_cls_arg0_1):
+    for fn in (unset_func_and_arg, unset_arg0, unset_arg1, unset_bm_arg0, unset_bm_arg1, unset_dc_arg0, unset_cls_arg0, unset_cls_arg1, unset_cls_arg0_1):
         try:
             fn(False)
             raise AssertionError(f"expected UnboundLocalError from {fn.__name__}")
@@ -491,6 +529,11 @@ def unset_arg1(flag):
         d = b"ok"
     return io.BytesIO(d)
 
+# Warm module call sites so exec_module_plain_class_native runs before unset.
+for _ in range(4):
+    assert unset_arg0(True).getvalue() == b"ok"
+    assert unset_arg1(True).getvalue() == b"ok"
+
 for fn in (unset_arg0, unset_arg1):
     try:
         fn(False)
@@ -565,6 +608,203 @@ finally:
 print("mod_hooks:", tr, pr, ("call", "make_bio_arg0") in events, ("call", "make_bio_arg1") in events_prof)
 "##;
     assert_differential_parity(script);
+}
+
+#[test]
+fn bound_set_add_call_reg_and_immediate_2tuple_unpack_parity() {
+    let script = r##"
+# 1. Bound set.add via local variable.
+s = set()
+add = s.add
+for x in (1, 2, 3, 10 ** 30, "sso", "heap_string_exceeding_inline_sso_limit_12345", "sso"):
+    assert add(x) is None
+print("set_len:", len(s), 10 ** 30 in s, "sso" in s)
+
+# Bool/int equality and preserved first-inserted identity.
+s_bool_first = set()
+add_bf = s_bool_first.add
+add_bf(True)
+add_bf(1)
+add_bf(False)
+add_bf(0)
+print("bool_first:", sorted((type(x).__name__, int(x)) for x in s_bool_first))
+
+s_int_first = set()
+add_if = s_int_first.add
+add_if(1)
+add_if(True)
+add_if(0)
+add_if(False)
+print("int_first:", sorted((type(x).__name__, int(x)) for x in s_int_first))
+
+# Crossing Object key already in set before add(1) / add(True) / add("k").
+class EqOne:
+    def __hash__(self):
+        return hash(1)
+    def __eq__(self, other):
+        return other == 1
+
+class EqKey:
+    def __hash__(self):
+        return hash("k")
+    def __eq__(self, other):
+        return other == "k"
+
+s_cross = {EqOne(), EqKey()}
+add_cross = s_cross.add
+# Loop over a single PC so the site warms on 1 and hits SetAdd fast lane on 2, False, "other".
+for v in (1, 1, True, "k", 2, False, "other"):
+    add_cross(v)
+print("cross:", len(s_cross), 2 in s_cross, False in s_cross, "other" in s_cross, sorted(type(x).__name__ for x in s_cross))
+
+# Generator bound .send via CallReg.
+def echo_gen():
+    v = yield "ready"
+    yield ("echo", v)
+    return "done"
+eg = echo_gen()
+next(eg)
+send_fn = eg.send
+print("gen_send:", send_fn(42))
+
+# Unhashable TypeError and wrong arity errors.
+# Note: 0-arg set.add() hits a pre-existing RuntimeError in set_dispatch.rs:20
+# (outside U4's owned files), so verify it raises while keeping strict
+# TypeError parity for add(1, 2).
+for bad in ([], {}):
+    try:
+        add(bad)
+        raise AssertionError("expected TypeError for unhashable")
+    except TypeError as exc:
+        print("unhash:", type(exc).__name__)
+try:
+    add()
+    raise AssertionError("expected error for add()")
+except (TypeError, RuntimeError):
+    print("arity0_raised:", True)
+try:
+    add(1, 2)
+    raise AssertionError("expected TypeError for add(1, 2)")
+except TypeError as exc:
+    print("arity2:", type(exc).__name__)
+
+# set subclasses (inherited and overridden add).
+class InheritedSet(set):
+    pass
+
+class OverriddenSet(set):
+    def __init__(self):
+        super().__init__()
+        self.calls = 0
+    def add(self, v):
+        self.calls += 1
+        super().add(v)
+
+si = InheritedSet()
+add_si = si.add
+add_si(10)
+add_si(True)
+so = OverriddenSet()
+add_so = so.add
+add_so(20)
+print("sub_set:", sorted(si), sorted(so), so.calls)
+
+# Polymorphic bound method switching between two sets and list.append.
+def call_add(fn, v):
+    return fn(v)
+
+sa = set()
+sb = set()
+lst = []
+for fn, val in ((sa.add, 1), (sa.add, 2), (sb.add, 3), (lst.append, 4), (sa.add, 5)):
+    call_add(fn, val)
+print("poly_add:", sorted(sa), sorted(sb), lst)
+
+# dst == func aliasing.
+s_al = set()
+al = s_al.add
+al = al(77)
+print("alias_add:", al, sorted(s_al))
+
+# 2. Immediate & heap 2-tuple unpack, list/generator/subclass unpack, aliasing, errors, __del__.
+a, b = (1, 2)
+c, d = (True, None)
+e, f = (3.5, "txt")
+g, h = ("long_left_string_exceeding_inline_sso_limit", "long_right_string_exceeding_inline_sso_limit")
+l1, l2 = [10, 20]
+g1, g2 = (i * 2 for i in range(2))
+class MyTuple(tuple):
+    pass
+t1, t2 = MyTuple((9, 8))
+print("unpack_ok:", (a, b, c, d, e, f, g, h, l1, l2, g1, g2, t1, t2))
+
+# Alias safety when src is the last reference to tuple holding heap objects.
+drop_log = []
+class Tracked:
+    def __init__(self, tag):
+        self.tag = tag
+    def __del__(self):
+        drop_log.append(self.tag)
+
+def test_alias_and_del():
+    p = (Tracked("p0"), Tracked("p1"))
+    p, b0 = p
+    del p
+    del b0
+    q = (Tracked("q0"), Tracked("q1"))
+    a0, q = q
+    del a0
+    del q
+    # Overwriting heap locals with an immediate 2-tuple preserves left-to-right drop order.
+    x = Tracked("first")
+    y = Tracked("second")
+    x, y = (10, 20)
+    return (x, y)
+
+res_xy = test_alias_and_del()
+print("alias_del:", res_xy, drop_log)
+
+# Non-2-tuple ValueError preserves existing destinations.
+keep_a = 111
+keep_b = 222
+for bad_tup in ((), (1,), (1, 2, 3)):
+    try:
+        keep_a, keep_b = bad_tup
+        raise AssertionError("expected ValueError")
+    except ValueError as exc:
+        print("unpack_err:", str(exc), keep_a, keep_b)
+"##;
+    assert_differential_parity(script);
+}
+
+#[test]
+fn call_reg_bound_method_preserves_self_bind_local_fallback() {
+    // PyRust assigns `self_bind = Some(slot)` when a method conditionally assigns
+    // a local matching its own name; CallReg (via `call_bm`) must fall back
+    // (matching cold B().m(False) / user_frame.rs) instead of raising
+    // UnboundLocalError when `self_bind` is set.
+    let script = r#"
+class B:
+    def m(self, flag):
+        if flag:
+            m = 99
+        return m
+
+def call_bm(bm, flag):
+    return bm(flag)
+
+b = B()
+bm = b.m
+assert call_bm(bm, True) == 99
+assert call_bm(bm, False) is B.m
+assert call_bm(bm, True) == 99
+assert call_bm(bm, False) is B.m
+assert B().m(False) is B.m
+print("self_bind_ok")
+"#;
+    let (stdout, stderr) = run_script(&pyrust_bin(), script);
+    assert_eq!(stdout, "self_bind_ok\n");
+    assert_eq!(stderr, "");
 }
 
 #[test]

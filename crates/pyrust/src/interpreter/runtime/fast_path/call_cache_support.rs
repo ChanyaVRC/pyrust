@@ -936,11 +936,12 @@ impl Interpreter {
                         if a0.is_unset() {
                             None
                         } else {
-                            unsafe {
+                            let val = unsafe {
                                 Self::try_call_direct_bound_method_fast_1arg_state_verified(
                                     handle, state_ref, a0,
                                 )
-                            }?
+                            }?;
+                            (!val.is_unset()).then_some(val)
                         }
                     }
                     0 => unsafe {
@@ -1963,6 +1964,59 @@ impl Interpreter {
         let arg0 = ((ops >> 16) & 0xFFFF) as u32;
         let arg1 = ((ops >> 32) & 0xFFFF) as u32;
         let argc = ((ops >> 48) & 0xFF) as u8;
+        if argc == 1 {
+            let mono_handle = {
+                let cache = code.call_builtin_cache.borrow();
+                match cache.get(call_site_pc) {
+                    Some(CallBuiltinCacheEntry::BoundMethod(entry))
+                        if entry.state_ptr.as_ptr() == state_ptr && entry.native.is_none() =>
+                    {
+                        Some(entry.handle)
+                    }
+                    _ => None,
+                }
+            };
+            if let Some(handle) = mono_handle {
+                if handle.is_gen_send() {
+                    return Ok(BoundObjectRegStatus::GenSend);
+                }
+                let done = {
+                    let regs_ref: &RegSlice = &*regs;
+                    // SAFETY: `regs_ref[func_reg]` holds the live `Rc<BuiltinState>` for
+                    // `state_ptr` and is immutable for the duration of this block.
+                    let state_ref = unsafe { &*state_ptr };
+                    let a0 = &regs_ref[arg0 as usize];
+                    let value = if a0.is_unset() {
+                        Value::unset()
+                    } else {
+                        // SAFETY: `entry.state_ptr == state_ptr` verified `BoundMethodState`,
+                        // and `!a0.is_unset()` was checked above.
+                        unsafe {
+                            Self::try_call_direct_bound_method_fast_1arg_state_verified(
+                                handle, state_ref, a0,
+                            )
+                        }?
+                    };
+                    if !value.is_unset() {
+                        value
+                    } else {
+                        self.exec_bound_direct_call_reg_slow(
+                            regs_ref,
+                            num_locals,
+                            func_reg,
+                            arg0,
+                            arg1,
+                            argc,
+                            handle,
+                            code,
+                            call_site_pc,
+                        )?
+                    }
+                };
+                regs[dst as usize].assign_fast(done);
+                return Ok(BoundObjectRegStatus::Done);
+            }
+        }
         let result = {
             let regs_ref: &RegSlice = &*regs;
             // SAFETY: `regs_ref[func_reg]` holds the live `Rc<BuiltinState>` for
@@ -2032,11 +2086,12 @@ impl Interpreter {
                                 None
                             } else {
                                 // SAFETY: Verified `BoundMethodState` and initialized `a0`.
-                                unsafe {
+                                let val = unsafe {
                                     Self::try_call_direct_bound_method_fast_1arg_state_verified(
                                         handle, state_ref, a0,
                                     )
-                                }?
+                                }?;
+                                (!val.is_unset()).then_some(val)
                             }
                         }
                         0 => {

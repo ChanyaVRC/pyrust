@@ -48,29 +48,33 @@ fn try_unpack_exact_inline(
         return false;
     }
     let source = &regs[src as usize];
+    if count == 2 {
+        if let Some(pyrust_core::Opaque::SmallTuple2 {
+            items: [i0, i1], ..
+        }) = source.as_some().and_then(Value::as_opaque)
+        {
+            let a = i0.clone_inline_fast();
+            let b = i1.clone_inline_fast();
+            regs[base_idx].assign_fast(a);
+            regs[base_idx + 1].assign_fast(b);
+            return true;
+        }
+    } else if count == 3
+        && let Some(pyrust_core::Opaque::SmallTuple3 {
+            items: [i0, i1, i2],
+            ..
+        }) = source.as_some().and_then(Value::as_opaque)
+    {
+        let a = i0.clone_inline_fast();
+        let b = i1.clone_inline_fast();
+        let c = i2.clone_inline_fast();
+        regs[base_idx].assign_fast(a);
+        regs[base_idx + 1].assign_fast(b);
+        regs[base_idx + 2].assign_fast(c);
+        return true;
+    }
     if source.is_unset() {
         return false;
-    }
-    if let Some(items) = source.as_tuple() {
-        if items.len() != count {
-            return false;
-        }
-        if count == 2 {
-            let a = items[0].clone();
-            let b = items[1].clone();
-            regs[base_idx] = a;
-            regs[base_idx + 1] = b;
-            return true;
-        }
-        if count == 3 {
-            let a = items[0].clone();
-            let b = items[1].clone();
-            let c = items[2].clone();
-            regs[base_idx] = a;
-            regs[base_idx + 1] = b;
-            regs[base_idx + 2] = c;
-            return true;
-        }
     }
     try_unpack_exact_general(regs, base_idx, src as usize, count)
 }
@@ -185,5 +189,81 @@ impl Interpreter {
                 callable_error_name(&unbound)
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod v22_u4_unpack_tests {
+    use super::{RegSlice, Value, try_unpack_exact_inline};
+
+    #[test]
+    fn unpack_small_tuple2_and_3_handles_aliasing_lengths_and_bounds() {
+        // Immediate 2-tuple + src == base aliasing.
+        let mut regs = vec![
+            Value::tuple_from_slice(&[Value::int(11), Value::int(22)]),
+            Value::int(99),
+        ];
+        // SAFETY: `regs` stays allocated and unaliased for the duration of `slice`.
+        let mut slice = unsafe { RegSlice::from_raw(regs.as_mut_ptr(), regs.len()) };
+        assert!(try_unpack_exact_inline(&mut slice, 0, 0, 2));
+        assert_eq!(regs[0].as_int(), Some(11));
+        assert_eq!(regs[1].as_int(), Some(22));
+
+        // Heap 2-tuple + src == base + 1 aliasing.
+        let s1 = Value::string("first_heap_element_exceeding_inline_sso_limit");
+        let s2 = Value::string("second_heap_element_exceeding_inline_sso_limit");
+        let mut regs2 = vec![
+            Value::int(0),
+            Value::tuple_from_slice(&[s1.clone(), s2.clone()]),
+        ];
+        // SAFETY: `regs2` stays allocated and unaliased for the duration of `slice2`.
+        let mut slice2 = unsafe { RegSlice::from_raw(regs2.as_mut_ptr(), regs2.len()) };
+        assert!(try_unpack_exact_inline(&mut slice2, 0, 1, 2));
+        assert_eq!(regs2[0], s1);
+        assert_eq!(regs2[1], s2);
+
+        // 3-tuple unpack.
+        let mut regs3 = vec![
+            Value::tuple_from_slice(&[Value::int(1), Value::bool_(true), Value::none()]),
+            Value::int(0),
+            Value::int(0),
+        ];
+        // SAFETY: `regs3` stays allocated and unaliased for the duration of `slice3`.
+        let mut slice3 = unsafe { RegSlice::from_raw(regs3.as_mut_ptr(), regs3.len()) };
+        assert!(try_unpack_exact_inline(&mut slice3, 0, 0, 3));
+        assert_eq!(regs3[0].as_int(), Some(1));
+        assert!(regs3[1].is_bool() && regs3[1].as_bool());
+        assert!(regs3[2].is_none());
+
+        // Wrong lengths and out-of-bounds leave destinations untouched.
+        let mut bad = vec![
+            Value::tuple_from_slice(&[Value::int(1)]),
+            Value::int(77),
+            Value::int(88),
+        ];
+        // SAFETY: `bad` stays allocated and unaliased for the duration of `bad_slice`.
+        let mut bad_slice = unsafe { RegSlice::from_raw(bad.as_mut_ptr(), bad.len()) };
+        assert!(!try_unpack_exact_inline(&mut bad_slice, 1, 0, 2));
+        assert_eq!(bad[1].as_int(), Some(77));
+        assert_eq!(bad[2].as_int(), Some(88));
+        // Out-of-bounds SmallTuple2 (base + 2 > regs.len()) must return false without panicking.
+        let mut oob = vec![
+            Value::tuple_from_slice(&[Value::int(3), Value::int(4)]),
+            Value::int(77),
+            Value::int(88),
+        ];
+        // SAFETY: `oob` stays allocated and unaliased for the duration of `oob_slice`.
+        let mut oob_slice = unsafe { RegSlice::from_raw(oob.as_mut_ptr(), oob.len()) };
+        assert!(!try_unpack_exact_inline(&mut oob_slice, 2, 0, 2));
+        assert_eq!(oob[2].as_int(), Some(88));
+
+        // Unset source returns false.
+        let mut unset_regs = vec![Value::unset(), Value::int(5), Value::int(6)];
+        // SAFETY: `unset_regs` stays allocated and unaliased for `unset_slice`.
+        let mut unset_slice =
+            unsafe { RegSlice::from_raw(unset_regs.as_mut_ptr(), unset_regs.len()) };
+        assert!(!try_unpack_exact_inline(&mut unset_slice, 1, 0, 2));
+        assert_eq!(unset_regs[1].as_int(), Some(5));
+        assert_eq!(unset_regs[2].as_int(), Some(6));
     }
 }
