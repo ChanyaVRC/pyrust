@@ -1611,159 +1611,203 @@ impl Interpreter {
     }
 
     /// Unified single-borrow fast path for `PyClass` callees at fused
-    /// `Insn::CallReg` sites (`argc <= 2`, #4221).
+    /// `Insn::CallReg` sites (`argc <= 2`, #4221, #4379).
+    ///
+    /// Returns a 1-byte [`PyClassRegStatus`] (so `Result<PyClassRegStatus>`
+    /// stays `16 B` in registers with zero `sret` slot) and writes the
+    /// constructed value directly into `regs[dst]` after dropping all borrows
+    /// into `regs`.
     #[inline(never)]
     #[allow(clippy::too_many_arguments)]
     pub(super) fn try_exec_py_class_call_reg(
         &mut self,
-        regs: &RegSlice,
-        num_locals: crate::bytecode::Reg,
+        regs: &mut RegSlice,
+        ops: u64,
         func_reg: crate::bytecode::Reg,
-        arg0: crate::bytecode::Reg,
-        arg1: crate::bytecode::Reg,
-        argc: u8,
+        num_locals: crate::bytecode::Reg,
         code: &crate::bytecode::FnCode,
         call_site_pc: usize,
-    ) -> Result<PyClassCallOutcome> {
-        let ValueKind::PyClass(class) = regs[func_reg as usize].kind() else {
-            return Ok(PyClassCallOutcome::Miss);
-        };
-        enum ClassCacheHit {
-            BaseExc,
-            StopIterExc,
-            AllocOnly(Rc<crate::interpreter::PlainClassPlan>),
-            NativeInit(Rc<crate::interpreter::PlainClassPlan>),
-            PythonInit(Rc<crate::interpreter::PlainClassPlan>),
-            PrimitiveVector(BuiltinVectorcallDispatch),
-            Miss,
-        }
-        let hit = {
-            let cache = code.call_builtin_cache.borrow();
-            match cache.get(call_site_pc) {
-                Some(CallBuiltinCacheEntry::PlainClass(plan))
-                    if plan.is_for_class(class) && plan.is_current(class) =>
-                {
-                    if plan.is_allocation_only() {
-                        if plan.is_exception_layout() {
-                            if plan.is_base_layout_exception() {
-                                ClassCacheHit::BaseExc
+        out_plan: &mut Option<Rc<crate::interpreter::PlainClassPlan>>,
+    ) -> Result<PyClassRegStatus> {
+        let dst = (ops & 0xFFFF) as u32;
+        let arg0 = ((ops >> 16) & 0xFFFF) as u32;
+        let arg1 = ((ops >> 32) & 0xFFFF) as u32;
+        let argc = ((ops >> 48) & 0xFF) as u8;
+        let value = {
+            let regs_ref: &RegSlice = &*regs;
+            let Some(pyrust_core::Opaque::PyClass(class)) = regs_ref[func_reg as usize]
+                .as_some()
+                .and_then(Value::as_opaque)
+            else {
+                return Ok(PyClassRegStatus::Miss);
+            };
+            enum ClassCacheHit {
+                BaseExc,
+                StopIterExc,
+                AllocOnly(Rc<crate::interpreter::PlainClassPlan>),
+                NativeInit(Rc<crate::interpreter::PlainClassPlan>),
+                PythonInit(Rc<crate::interpreter::PlainClassPlan>),
+                PrimitiveVector(BuiltinVectorcallDispatch),
+                Miss,
+            }
+            let hit = {
+                let cache = code.call_builtin_cache.borrow();
+                match cache.get(call_site_pc) {
+                    Some(CallBuiltinCacheEntry::PlainClass(plan))
+                        if plan.is_for_class(class) && plan.is_current(class) =>
+                    {
+                        if plan.is_allocation_only() {
+                            if plan.is_exception_layout() {
+                                if plan.is_base_layout_exception() {
+                                    ClassCacheHit::BaseExc
+                                } else {
+                                    ClassCacheHit::StopIterExc
+                                }
+                            } else if argc == 0 {
+                                ClassCacheHit::AllocOnly(Rc::clone(plan))
                             } else {
-                                ClassCacheHit::StopIterExc
+                                ClassCacheHit::Miss
                             }
-                        } else if argc == 0 {
-                            ClassCacheHit::AllocOnly(Rc::clone(plan))
+                        } else if plan.is_python_init() {
+                            ClassCacheHit::PythonInit(Rc::clone(plan))
+                        } else if plan.has_reg_window_fast_path() {
+                            ClassCacheHit::NativeInit(Rc::clone(plan))
                         } else {
                             ClassCacheHit::Miss
                         }
-                    } else if plan.is_python_init() {
-                        ClassCacheHit::PythonInit(Rc::clone(plan))
-                    } else if plan.has_reg_window_fast_path() {
-                        ClassCacheHit::NativeInit(Rc::clone(plan))
-                    } else {
-                        ClassCacheHit::Miss
                     }
-                }
-                Some(CallBuiltinCacheEntry::Cached(entry))
-                    if matches!(
-                        &entry.key,
-                        super::formatting::CallBuiltinCacheKey::PrimitiveClass(cached_class)
-                            if cached_class.as_ptr() == Rc::as_ptr(class)
-                    ) =>
-                {
-                    if let Some((fast, min_a, max_a)) = entry.fast
-                        && (min_a..=max_a).contains(&argc)
+                    Some(CallBuiltinCacheEntry::Cached(entry))
+                        if matches!(
+                            &entry.key,
+                            super::formatting::CallBuiltinCacheKey::PrimitiveClass(cached_class)
+                                if cached_class.as_ptr() == Rc::as_ptr(class)
+                        ) =>
                     {
-                        ClassCacheHit::PrimitiveVector(fast)
-                    } else {
-                        ClassCacheHit::Miss
+                        if let Some((fast, min_a, max_a)) = entry.fast
+                            && (min_a..=max_a).contains(&argc)
+                        {
+                            ClassCacheHit::PrimitiveVector(fast)
+                        } else {
+                            ClassCacheHit::Miss
+                        }
                     }
+                    _ => ClassCacheHit::Miss,
                 }
-                _ => ClassCacheHit::Miss,
-            }
-        };
-        match hit {
-            ClassCacheHit::BaseExc | ClassCacheHit::StopIterExc => self
-                .construct_planned_exception_call_reg(
-                    regs,
-                    num_locals,
-                    arg0,
-                    arg1,
-                    argc,
-                    class,
-                    matches!(hit, ClassCacheHit::StopIterExc),
-                )
-                .map(PyClassCallOutcome::Done),
-            ClassCacheHit::AllocOnly(plan) => Ok(PyClassCallOutcome::Done(
-                self.allocate_plain_instance(class, &plan),
-            )),
-            ClassCacheHit::NativeInit(plan) => match argc {
-                0 => match self.construct_planned_native_init_positional(class, &plan, &[])? {
-                    Some(value) => Ok(PyClassCallOutcome::Done(value)),
-                    None => Ok(PyClassCallOutcome::Miss),
-                },
-                1 => {
-                    let a0 = &regs[arg0 as usize];
-                    if a0.is_unset() {
-                        return Ok(PyClassCallOutcome::Miss);
-                    }
-                    match self.construct_planned_native_init_positional(
+            };
+            match hit {
+                ClassCacheHit::BaseExc | ClassCacheHit::StopIterExc => self
+                    .construct_planned_exception_call_reg(
+                        regs_ref,
+                        num_locals,
+                        arg0,
+                        arg1,
+                        argc,
                         class,
-                        &plan,
-                        std::slice::from_ref(a0),
-                    )? {
-                        Some(value) => Ok(PyClassCallOutcome::Done(value)),
-                        None => Ok(PyClassCallOutcome::Miss),
-                    }
-                }
-                _ => {
-                    let a0 = &regs[arg0 as usize];
-                    let a1 = &regs[arg1 as usize];
-                    if a0.is_unset() || a1.is_unset() {
-                        return Ok(PyClassCallOutcome::Miss);
-                    }
-                    let result = if arg1 == arg0 + 1 {
-                        self.construct_planned_native_init_positional(
-                            class,
-                            &plan,
-                            &(**regs)[arg0 as usize..=arg1 as usize],
-                        )?
-                    } else {
-                        let pair = [a0.clone(), a1.clone()];
-                        self.construct_planned_native_init_positional(class, &plan, &pair)?
+                        matches!(hit, ClassCacheHit::StopIterExc),
+                    )?,
+                ClassCacheHit::AllocOnly(plan) => self.allocate_plain_instance(class, &plan),
+                ClassCacheHit::NativeInit(plan) => {
+                    let result = match argc {
+                        0 => {
+                            if regs_ref.is_empty() {
+                                None
+                            } else {
+                                self.construct_planned_native_from_regs(
+                                    regs_ref, num_locals, 0, 0, class, &plan,
+                                )?
+                            }
+                        }
+                        1 => {
+                            let a0 = &regs_ref[arg0 as usize];
+                            if a0.is_unset() {
+                                return Ok(PyClassRegStatus::Miss);
+                            }
+                            if arg0 >= 1 {
+                                self.construct_planned_native_from_regs(
+                                    regs_ref,
+                                    num_locals,
+                                    arg0 - 1,
+                                    1,
+                                    class,
+                                    &plan,
+                                )?
+                            } else {
+                                let mut win = [Value::unset(), a0.clone_inline_fast()];
+                                // SAFETY: `win` stays live and unaliased across the call below.
+                                let win_slice =
+                                    unsafe { RegSlice::from_raw(win.as_mut_ptr(), win.len()) };
+                                self.construct_planned_native_from_regs(
+                                    &win_slice, 0, 0, 1, class, &plan,
+                                )?
+                            }
+                        }
+                        _ => {
+                            let a0 = &regs_ref[arg0 as usize];
+                            let a1 = &regs_ref[arg1 as usize];
+                            if a0.is_unset() || a1.is_unset() {
+                                return Ok(PyClassRegStatus::Miss);
+                            }
+                            if arg0 >= 1 && arg1 == arg0 + 1 {
+                                self.construct_planned_native_from_regs(
+                                    regs_ref,
+                                    num_locals,
+                                    arg0 - 1,
+                                    2,
+                                    class,
+                                    &plan,
+                                )?
+                            } else {
+                                let mut win = [
+                                    Value::unset(),
+                                    a0.clone_inline_fast(),
+                                    a1.clone_inline_fast(),
+                                ];
+                                // SAFETY: `win` stays live and unaliased across the call below.
+                                let win_slice =
+                                    unsafe { RegSlice::from_raw(win.as_mut_ptr(), win.len()) };
+                                self.construct_planned_native_from_regs(
+                                    &win_slice, 0, 0, 2, class, &plan,
+                                )?
+                            }
+                        }
                     };
                     match result {
-                        Some(value) => Ok(PyClassCallOutcome::Done(value)),
-                        None => Ok(PyClassCallOutcome::Miss),
+                        Some(val) => val,
+                        None => return Ok(PyClassRegStatus::Miss),
                     }
                 }
-            },
-            ClassCacheHit::PythonInit(plan) => Ok(PyClassCallOutcome::PythonInit(plan)),
-            ClassCacheHit::PrimitiveVector(fast) => match argc {
-                0 => fast(self, &[]).map(PyClassCallOutcome::Done),
-                1 => {
-                    let a0 = &regs[arg0 as usize];
-                    if a0.is_unset() {
-                        return Ok(PyClassCallOutcome::Miss);
-                    }
-                    fast(self, std::slice::from_ref(a0)).map(PyClassCallOutcome::Done)
+                ClassCacheHit::PythonInit(plan) => {
+                    *out_plan = Some(plan);
+                    return Ok(PyClassRegStatus::PythonInit);
                 }
-                _ => {
-                    let a0 = &regs[arg0 as usize];
-                    let a1 = &regs[arg1 as usize];
-                    if a0.is_unset() || a1.is_unset() {
-                        return Ok(PyClassCallOutcome::Miss);
+                ClassCacheHit::PrimitiveVector(fast) => match argc {
+                    0 => fast(self, &[])?,
+                    1 => {
+                        let a0 = &regs_ref[arg0 as usize];
+                        if a0.is_unset() {
+                            return Ok(PyClassRegStatus::Miss);
+                        }
+                        fast(self, std::slice::from_ref(a0))?
                     }
-                    if arg1 == arg0 + 1 {
-                        fast(self, &(**regs)[arg0 as usize..=arg1 as usize])
-                            .map(PyClassCallOutcome::Done)
-                    } else {
-                        let pair = [a0.clone(), a1.clone()];
-                        fast(self, &pair).map(PyClassCallOutcome::Done)
+                    _ => {
+                        let a0 = &regs_ref[arg0 as usize];
+                        let a1 = &regs_ref[arg1 as usize];
+                        if a0.is_unset() || a1.is_unset() {
+                            return Ok(PyClassRegStatus::Miss);
+                        }
+                        if arg1 == arg0 + 1 {
+                            fast(self, &(**regs_ref)[arg0 as usize..=arg1 as usize])?
+                        } else {
+                            let pair = [a0.clone(), a1.clone()];
+                            fast(self, &pair)?
+                        }
                     }
-                }
-            },
-            ClassCacheHit::Miss => Ok(PyClassCallOutcome::Miss),
-        }
+                },
+                ClassCacheHit::Miss => return Ok(PyClassRegStatus::Miss),
+            }
+        };
+        regs[dst as usize].assign_fast(value);
+        Ok(PyClassRegStatus::Done)
     }
 
     /// Single-borrow warm hit dispatcher for `ValueKind::BuiltinFunction`
@@ -1879,7 +1923,7 @@ impl Interpreter {
         handle: crate::interpreter::DirectBoundMethod,
         code: &crate::bytecode::FnCode,
         call_site_pc: usize,
-    ) -> Result<BoundObjectCallOutcome> {
+    ) -> Result<Value> {
         let mut args = smallvec::SmallVec::<[Value; 4]>::new();
         if argc >= 1 {
             args.push(vm_read(regs, arg0, num_locals)?);
@@ -1887,264 +1931,281 @@ impl Interpreter {
         if argc >= 2 {
             args.push(vm_read(regs, arg1, num_locals)?);
         }
-        let result = self.exec_bound_builtin_method_slow(
+        self.exec_bound_builtin_method_slow(
             regs,
             &regs[func_reg as usize],
             args,
             handle,
             code,
             call_site_pc,
-        )?;
-        Ok(BoundObjectCallOutcome::Done(result))
+        )
     }
 
     /// Single-borrow warm hit dispatcher for `ValueKind::BuiltinObject` bound
-    /// methods at `Insn::CallReg` sites (`argc <= 2`, #4221, #4243).
+    /// methods at `Insn::CallReg` sites (`argc <= 2`, #4221, #4243, #4379).
     ///
-    /// Eliminates `Move` refcount traffic and intermediate slice allocations
-    /// on `add(x)` (`set.add`), `ap(x)` (`list.append` / `deque.append`),
-    /// `pp()` (`deque.pop`), `sio.readline()`, `g.send(x)`, etc.
+    /// Returns a 1-byte [`BoundObjectRegStatus`] (zero `sret` slot) and writes
+    /// the result directly into `regs[dst]` after dropping all borrows into
+    /// `regs`.
     #[inline(never)]
     #[allow(clippy::too_many_arguments)]
     pub(super) fn try_exec_bound_object_call_reg(
         &mut self,
-        regs: &RegSlice,
-        num_locals: crate::bytecode::Reg,
+        regs: &mut RegSlice,
+        ops: u64,
         func_reg: crate::bytecode::Reg,
-        arg0: crate::bytecode::Reg,
-        arg1: crate::bytecode::Reg,
-        argc: u8,
+        num_locals: crate::bytecode::Reg,
         state_ptr: *const std::cell::RefCell<Box<dyn std::any::Any>>,
         code: &crate::bytecode::FnCode,
         call_site_pc: usize,
-    ) -> Result<BoundObjectCallOutcome> {
-        // SAFETY: `regs[func_reg]` holds the live `Rc<BuiltinState>` for
-        // `state_ptr` and is immutable for the duration of this borrow.
-        let state_ref = unsafe { &*state_ptr };
-        #[derive(Clone, Copy)]
-        enum BoundCacheHit {
-            Direct(crate::interpreter::DirectBoundMethod),
-            Native {
-                registration: &'static crate::builtin_registry::BuiltinReg,
-                fast_method: Option<crate::interpreter::builtin_methods::DirectNativeMethodFastFn>,
-                publishes_vm_line: bool,
-            },
-            GenSend,
-            Miss,
-        }
-        let hit = {
-            let cache = code.call_builtin_cache.borrow();
-            match cache.get(call_site_pc) {
-                Some(CallBuiltinCacheEntry::BoundMethod(entry))
-                    if entry.state_ptr.as_ptr() == state_ptr
-                        || Self::bound_method_entry_matches_poly(
-                            entry.handle,
-                            &regs[func_reg as usize],
-                            entry.native.as_deref(),
-                        ) =>
-                {
-                    match &entry.native {
-                        None => {
-                            if !entry.handle.is_gen_send() {
-                                BoundCacheHit::Direct(entry.handle)
-                            } else if argc == 1 {
-                                BoundCacheHit::GenSend
-                            } else {
-                                BoundCacheHit::Miss
-                            }
-                        }
-                        Some(route) => {
-                            // SAFETY: `entry.state_ptr == state_ptr` or
-                            // `bound_method_entry_matches_poly` proved
-                            // `state_ref` holds `BoundMethodState`.
-                            match unsafe { route.validate_no_clone_from_verified_state(state_ref) }
-                            {
-                                Some(Some((registration, fast_method, publishes_vm_line))) => {
-                                    BoundCacheHit::Native {
-                                        registration,
-                                        fast_method,
-                                        publishes_vm_line,
-                                    }
+    ) -> Result<BoundObjectRegStatus> {
+        let dst = (ops & 0xFFFF) as u32;
+        let arg0 = ((ops >> 16) & 0xFFFF) as u32;
+        let arg1 = ((ops >> 32) & 0xFFFF) as u32;
+        let argc = ((ops >> 48) & 0xFF) as u8;
+        let result = {
+            let regs_ref: &RegSlice = &*regs;
+            // SAFETY: `regs_ref[func_reg]` holds the live `Rc<BuiltinState>` for
+            // `state_ptr` and is immutable for the duration of this borrow.
+            let state_ref = unsafe { &*state_ptr };
+            #[derive(Clone, Copy)]
+            enum BoundCacheHit {
+                Direct(crate::interpreter::DirectBoundMethod),
+                Native {
+                    registration: &'static crate::builtin_registry::BuiltinReg,
+                    fast_method:
+                        Option<crate::interpreter::builtin_methods::DirectNativeMethodFastFn>,
+                    publishes_vm_line: bool,
+                },
+                GenSend,
+                Miss,
+            }
+            let hit = {
+                let cache = code.call_builtin_cache.borrow();
+                match cache.get(call_site_pc) {
+                    Some(CallBuiltinCacheEntry::BoundMethod(entry))
+                        if entry.state_ptr.as_ptr() == state_ptr
+                            || Self::bound_method_entry_matches_poly(
+                                entry.handle,
+                                &regs_ref[func_reg as usize],
+                                entry.native.as_deref(),
+                            ) =>
+                    {
+                        match &entry.native {
+                            None => {
+                                if !entry.handle.is_gen_send() {
+                                    BoundCacheHit::Direct(entry.handle)
+                                } else if argc == 1 {
+                                    BoundCacheHit::GenSend
+                                } else {
+                                    BoundCacheHit::Miss
                                 }
-                                Some(None) | None => BoundCacheHit::Miss,
+                            }
+                            Some(route) => {
+                                // SAFETY: `entry.state_ptr == state_ptr` or
+                                // `bound_method_entry_matches_poly` proved
+                                // `state_ref` holds `BoundMethodState`.
+                                match unsafe {
+                                    route.validate_no_clone_from_verified_state(state_ref)
+                                } {
+                                    Some(Some((registration, fast_method, publishes_vm_line))) => {
+                                        BoundCacheHit::Native {
+                                            registration,
+                                            fast_method,
+                                            publishes_vm_line,
+                                        }
+                                    }
+                                    Some(None) | None => BoundCacheHit::Miss,
+                                }
                             }
                         }
                     }
+                    _ => BoundCacheHit::Miss,
                 }
-                _ => BoundCacheHit::Miss,
-            }
-        };
-        match hit {
-            BoundCacheHit::Direct(handle) => {
-                let fast_res = match argc {
-                    1 => {
-                        let a0 = &regs[arg0 as usize];
-                        if a0.is_unset() {
-                            None
-                        } else {
-                            // SAFETY: Verified `BoundMethodState` and initialized `a0`.
-                            unsafe {
-                                Self::try_call_direct_bound_method_fast_1arg_state_verified(
-                                    handle, state_ref, a0,
-                                )
-                            }?
-                        }
-                    }
-                    0 => {
-                        // SAFETY: Verified `BoundMethodState`.
-                        unsafe {
-                            Self::try_call_direct_bound_method_fast_0arg_state_verified(
-                                handle, state_ref,
-                            )
-                        }?
-                    }
-                    _ => {
-                        // SAFETY: Verified `BoundMethodState`.
-                        unsafe {
-                            Self::try_exec_bound_direct_call_reg_2arg(
-                                handle, state_ref, regs, arg0, arg1,
-                            )
-                        }?
-                    }
-                };
-                if let Some(result) = fast_res {
-                    return Ok(BoundObjectCallOutcome::Done(result));
-                }
-                self.exec_bound_direct_call_reg_slow(
-                    regs,
-                    num_locals,
-                    func_reg,
-                    arg0,
-                    arg1,
-                    argc,
-                    handle,
-                    code,
-                    call_site_pc,
-                )
-            }
-            BoundCacheHit::Native {
-                registration,
-                fast_method,
-                publishes_vm_line,
-            } => {
-                if let Some(fast_fn) = fast_method
-                    && !publishes_vm_line
-                {
+            };
+            match hit {
+                BoundCacheHit::Direct(handle) => {
                     let fast_res = match argc {
-                        0 => unsafe {
-                            self.call_bound_native_fast_state_verified(fast_fn, state_ref, &[])
-                        }?,
                         1 => {
-                            let a0 = &regs[arg0 as usize];
+                            let a0 = &regs_ref[arg0 as usize];
                             if a0.is_unset() {
                                 None
                             } else {
+                                // SAFETY: Verified `BoundMethodState` and initialized `a0`.
                                 unsafe {
-                                    self.call_bound_native_fast_state_verified(
-                                        fast_fn,
-                                        state_ref,
-                                        std::slice::from_ref(a0),
+                                    Self::try_call_direct_bound_method_fast_1arg_state_verified(
+                                        handle, state_ref, a0,
                                     )
                                 }?
                             }
+                        }
+                        0 => {
+                            // SAFETY: Verified `BoundMethodState`.
+                            unsafe {
+                                Self::try_call_direct_bound_method_fast_0arg_state_verified(
+                                    handle, state_ref,
+                                )
+                            }?
                         }
                         _ => {
-                            let a0 = &regs[arg0 as usize];
-                            let a1 = &regs[arg1 as usize];
-                            if a0.is_unset() || a1.is_unset() {
-                                None
-                            } else if arg1 == arg0 + 1 {
-                                unsafe {
-                                    self.call_bound_native_fast_state_verified(
-                                        fast_fn,
-                                        state_ref,
-                                        &(**regs)[arg0 as usize..=arg1 as usize],
-                                    )
-                                }?
-                            } else {
-                                let pair = [a0.clone(), a1.clone()];
-                                unsafe {
-                                    self.call_bound_native_fast_state_verified(
-                                        fast_fn, state_ref, &pair,
-                                    )
-                                }?
-                            }
+                            // SAFETY: Verified `BoundMethodState`.
+                            unsafe {
+                                Self::try_exec_bound_direct_call_reg_2arg(
+                                    handle, state_ref, regs_ref, arg0, arg1,
+                                )
+                            }?
                         }
                     };
-                    if let Some(result) = fast_res {
-                        return Ok(BoundObjectCallOutcome::Done(result));
+                    if let Some(value) = fast_res {
+                        value
+                    } else {
+                        self.exec_bound_direct_call_reg_slow(
+                            regs_ref,
+                            num_locals,
+                            func_reg,
+                            arg0,
+                            arg1,
+                            argc,
+                            handle,
+                            code,
+                            call_site_pc,
+                        )?
                     }
                 }
-                // SAFETY: `state_ref` holds `BoundMethodState`. Release the
-                // borrow before running generic native dispatch that may
-                // re-enter Python.
-                let receiver = unsafe { Self::clone_bound_receiver_state_verified(state_ref) };
-                if let Some(fast) = registration.fast
-                    && !publishes_vm_line
-                {
-                    let total = argc.saturating_add(1);
-                    if (registration.min_arity..=registration.max_arity).contains(&total) {
-                        let res = match argc {
-                            0 => fast(self, std::slice::from_ref(&receiver)),
+                BoundCacheHit::Native {
+                    registration,
+                    fast_method,
+                    publishes_vm_line,
+                } => {
+                    let mut fast_done = None;
+                    if let Some(fast_fn) = fast_method
+                        && !publishes_vm_line
+                    {
+                        fast_done = match argc {
+                            0 => unsafe {
+                                self.call_bound_native_fast_state_verified(fast_fn, state_ref, &[])
+                            }?,
                             1 => {
-                                let a0 = vm_read(regs, arg0, num_locals)?;
-                                fast(self, &[receiver, a0])
+                                let a0 = &regs_ref[arg0 as usize];
+                                if a0.is_unset() {
+                                    None
+                                } else {
+                                    unsafe {
+                                        self.call_bound_native_fast_state_verified(
+                                            fast_fn,
+                                            state_ref,
+                                            std::slice::from_ref(a0),
+                                        )
+                                    }?
+                                }
                             }
                             _ => {
-                                let a0 = vm_read(regs, arg0, num_locals)?;
-                                let a1 = vm_read(regs, arg1, num_locals)?;
-                                fast(self, &[receiver, a0, a1])
+                                let a0 = &regs_ref[arg0 as usize];
+                                let a1 = &regs_ref[arg1 as usize];
+                                if a0.is_unset() || a1.is_unset() {
+                                    None
+                                } else if arg1 == arg0 + 1 {
+                                    unsafe {
+                                        self.call_bound_native_fast_state_verified(
+                                            fast_fn,
+                                            state_ref,
+                                            &(**regs_ref)[arg0 as usize..=arg1 as usize],
+                                        )
+                                    }?
+                                } else {
+                                    let pair = [a0.clone(), a1.clone()];
+                                    unsafe {
+                                        self.call_bound_native_fast_state_verified(
+                                            fast_fn, state_ref, &pair,
+                                        )
+                                    }?
+                                }
                             }
                         };
-                        return res.map(BoundObjectCallOutcome::Done);
+                    }
+                    if let Some(value) = fast_done {
+                        value
+                    } else {
+                        // SAFETY: `state_ref` holds `BoundMethodState`. Release the
+                        // borrow before running generic native dispatch that may
+                        // re-enter Python.
+                        let receiver =
+                            unsafe { Self::clone_bound_receiver_state_verified(state_ref) };
+                        let mut reg_fast_done = None;
+                        if let Some(fast) = registration.fast
+                            && !publishes_vm_line
+                        {
+                            let total = argc.saturating_add(1);
+                            if (registration.min_arity..=registration.max_arity).contains(&total) {
+                                let res = match argc {
+                                    0 => fast(self, std::slice::from_ref(&receiver)),
+                                    1 => {
+                                        let a0 = vm_read(regs_ref, arg0, num_locals)?;
+                                        fast(self, &[receiver.clone(), a0])
+                                    }
+                                    _ => {
+                                        let a0 = vm_read(regs_ref, arg0, num_locals)?;
+                                        let a1 = vm_read(regs_ref, arg1, num_locals)?;
+                                        fast(self, &[receiver.clone(), a0, a1])
+                                    }
+                                };
+                                reg_fast_done = Some(res?);
+                            }
+                        }
+                        if let Some(value) = reg_fast_done {
+                            value
+                        } else {
+                            // Stack-staged `[ExpandedCallArg; 1..=3]` lane for
+                            // `reg.dispatch`-only bound native methods (`bio.seek`,
+                            // `bio.tell`, `sio.seek`, `bio.read`, `bio.readinto`, etc.,
+                            // #4229), matching `exec_bound_native_validated_hit` without
+                            // bouncing through `#[cold] call_reg_cached_slow`.
+                            debug_assert!(argc <= 2);
+                            let mut stack_args = [
+                                ExpandedCallArg {
+                                    name: None,
+                                    value: receiver,
+                                },
+                                ExpandedCallArg {
+                                    name: None,
+                                    value: Value::unset(),
+                                },
+                                ExpandedCallArg {
+                                    name: None,
+                                    value: Value::unset(),
+                                },
+                            ];
+                            if argc >= 1 {
+                                stack_args[1].value = vm_read(regs_ref, arg0, num_locals)?;
+                                if argc >= 2 {
+                                    stack_args[2].value = vm_read(regs_ref, arg1, num_locals)?;
+                                }
+                            }
+                            let arg_count = 1 + usize::from(argc);
+                            let cur_line = code.line_at(call_site_pc);
+                            if publishes_vm_line {
+                                pyrust_core::set_current_vm_line(cur_line);
+                                pyrust_core::set_current_vm_pc(call_site_pc as u32);
+                            }
+                            if cur_line != 0 {
+                                self.cold
+                                    .call_site_lines
+                                    .push((regs_ref.non_null_ptr().as_ptr(), cur_line));
+                            }
+                            let res = (registration.dispatch)(self, &stack_args[..arg_count]);
+                            if cur_line != 0 {
+                                self.cold.call_site_lines.pop();
+                            }
+                            res?
+                        }
                     }
                 }
-                // Stack-staged `[ExpandedCallArg; 1..=3]` lane for
-                // `reg.dispatch`-only bound native methods (`bio.seek`,
-                // `bio.tell`, `sio.seek`, `bio.read`, `bio.readinto`, etc.,
-                // #4229), matching `exec_bound_native_validated_hit` without
-                // bouncing through `#[cold] call_reg_cached_slow`.
-                debug_assert!(argc <= 2);
-                let mut stack_args = [
-                    ExpandedCallArg {
-                        name: None,
-                        value: receiver,
-                    },
-                    ExpandedCallArg {
-                        name: None,
-                        value: Value::unset(),
-                    },
-                    ExpandedCallArg {
-                        name: None,
-                        value: Value::unset(),
-                    },
-                ];
-                if argc >= 1 {
-                    stack_args[1].value = vm_read(regs, arg0, num_locals)?;
-                    if argc >= 2 {
-                        stack_args[2].value = vm_read(regs, arg1, num_locals)?;
-                    }
-                }
-                let arg_count = 1 + usize::from(argc);
-                let cur_line = code.line_at(call_site_pc);
-                if publishes_vm_line {
-                    pyrust_core::set_current_vm_line(cur_line);
-                    pyrust_core::set_current_vm_pc(call_site_pc as u32);
-                }
-                if cur_line != 0 {
-                    self.cold
-                        .call_site_lines
-                        .push((regs.non_null_ptr().as_ptr(), cur_line));
-                }
-                let result = (registration.dispatch)(self, &stack_args[..arg_count]);
-                if cur_line != 0 {
-                    self.cold.call_site_lines.pop();
-                }
-                Ok(BoundObjectCallOutcome::Done(result?))
+                BoundCacheHit::GenSend => return Ok(BoundObjectRegStatus::GenSend),
+                BoundCacheHit::Miss => return Ok(BoundObjectRegStatus::Miss),
             }
-            BoundCacheHit::GenSend => Ok(BoundObjectCallOutcome::GenSend),
-            BoundCacheHit::Miss => Ok(BoundObjectCallOutcome::Miss),
-        }
+        };
+        regs[dst as usize].assign_fast(result);
+        Ok(BoundObjectRegStatus::Done)
     }
 
     /// Cold fallback for `Insn::CallReg` (`argc <= 2`, #4221): enforces exact
@@ -2220,6 +2281,28 @@ pub(super) enum PyClassCallOutcome {
     Done(Value),
     PythonInit(Rc<crate::interpreter::PlainClassPlan>),
     Miss,
+}
+
+/// Compact 1-byte status for [`Interpreter::try_exec_py_class_call_reg`]
+/// so `Result<PyClassRegStatus>` stays `16 B` in registers with zero `sret`
+/// stack slot (#4379).
+#[repr(u8)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) enum PyClassRegStatus {
+    Done = 0,
+    PythonInit = 1,
+    Miss = 2,
+}
+
+/// Compact 1-byte status for [`Interpreter::try_exec_bound_object_call_reg`]
+/// so `Result<BoundObjectRegStatus>` stays `16 B` in registers with zero
+/// `sret` stack slot (#4379).
+#[repr(u8)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) enum BoundObjectRegStatus {
+    Done = 0,
+    GenSend = 1,
+    Miss = 2,
 }
 
 /// 1-argument vectorcall fast entry for exact `type(x)` (issue #3821).
@@ -2511,5 +2594,78 @@ assert ("c_return", "len") in events
         interp
             .exec_source(source, None, None)
             .expect("profiling + __class__ test must pass");
+    }
+
+    #[test]
+    fn py_class_call_reg_status_handles_native_init_fast_and_aliasing() {
+        let mut interp = Interpreter::default();
+        interp
+            .exec_source(
+                "import io\ndef make(d):\n    cls = io.BytesIO\n    cls = cls(d)\n    return cls\nfor _ in range(5):\n    make(b'abc')\n",
+                None,
+                None,
+            )
+            .expect("warmup must succeed");
+        let make_fn = interp.lookup_name("make").unwrap().expect("make global");
+        let ValueKind::UserFunction(uf) = make_fn.kind() else {
+            panic!("expected UserFunction");
+        };
+        let code = uf
+            .precompiled_code
+            .as_deref()
+            .and_then(|any| any.downcast_ref::<FnCode>())
+            .expect("FnCode");
+        let Some((call_pc, dst, func, arg0, arg1, argc)) =
+            code.insns
+                .iter()
+                .enumerate()
+                .find_map(|(pc, insn)| match insn {
+                    Insn::CallReg {
+                        dst,
+                        func,
+                        arg0,
+                        arg1,
+                        argc,
+                    } => Some((pc, *dst, *func, *arg0, *arg1, *argc)),
+                    _ => None,
+                })
+        else {
+            panic!("expected CallReg inside make()");
+        };
+        let io_mod = interp.lookup_name("io").unwrap().expect("io module");
+        let bytes_io_cls = interp
+            .get_attr(&io_mod, "BytesIO")
+            .expect("io.BytesIO attr");
+        let mut regs = vec![Value::unset(); code.num_regs as usize];
+        regs[func as usize] = bytes_io_cls;
+        regs[arg0 as usize] = Value::bytes_from_slice(b"hello");
+        // SAFETY: `regs` stays allocated and unaliased for the duration of `reg_slice`.
+        let mut reg_slice = unsafe { RegSlice::from_raw(regs.as_mut_ptr(), regs.len()) };
+        let ops = u64::from(dst)
+            | (u64::from(arg0) << 16)
+            | (u64::from(arg1) << 32)
+            | (u64::from(argc) << 48);
+        let mut out_plan = None;
+        let status = interp
+            .try_exec_py_class_call_reg(
+                &mut reg_slice,
+                ops,
+                u32::from(func),
+                code.num_locals,
+                code,
+                call_pc,
+                &mut out_plan,
+            )
+            .expect("CallReg BytesIO must succeed");
+        assert_eq!(status, super::PyClassRegStatus::Done);
+        assert!(out_plan.is_none());
+        assert!(!regs[dst as usize].is_unset());
+        let gv = interp
+            .get_attr(&regs[dst as usize], "getvalue")
+            .expect("getvalue");
+        let out = interp
+            .call_function_expanded(gv, &[])
+            .expect("call getvalue");
+        assert_eq!(out.as_bytes(), Some(b"hello".as_slice()));
     }
 }

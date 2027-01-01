@@ -937,87 +937,85 @@ impl Interpreter {
                     argc,
                 } => {
                     let func_reg = u32::from(*func);
-                    if self.vm_hooks_flags & VM_HOOK_FRAME_EVENTS == 0 {
-                        match regs[usize::from(*func)]
-                            .as_some()
-                            .and_then(Value::as_opaque)
-                        {
-                            Some(pyrust_core::Opaque::UserFunction(f))
-                                if f.trampoline_arity.get()
-                                    < pyrust_core::UserFunction::TRAMPOLINE_PLAIN_LIMIT =>
-                            {
-                                let f = Rc::clone(f);
-                                let ops = u64::from(*dst)
-                                    | (u64::from(*arg0) << 16)
-                                    | (u64::from(*arg1) << 32)
-                                    | (u64::from(*argc) << 48);
-                                tramp_finish!(self.vm_tramp_try_call_reg_user_fn(
-                                    ops,
-                                    func_reg,
-                                    f,
-                                    &mut unwind_state!(),
-                                ));
-                                continue 'vm;
-                            }
-                            Some(pyrust_core::Opaque::BuiltinObject { state, .. }) => {
-                                let state_ptr = Rc::as_ptr(state);
-                                match vm_try!(self.try_exec_bound_object_call_reg(
-                                    &regs,
-                                    num_locals,
-                                    func_reg,
-                                    u32::from(*arg0),
-                                    u32::from(*arg1),
-                                    *argc,
-                                    state_ptr,
-                                    code,
-                                    pc - 1,
-                                )) {
-                                    super::fast_path::BoundObjectCallOutcome::Done(value) => {
-                                        regs[usize::from(*dst)] = value;
-                                        continue 'vm;
-                                    }
-                                    super::fast_path::BoundObjectCallOutcome::GenSend => {
-                                        let ops = u64::from(*dst)
-                                            | (u64::from(*arg0) << 16)
-                                            | (u64::from(*arg1) << 32)
-                                            | (u64::from(*argc) << 48)
-                                            | (1u64 << 56);
-                                        tramp_finish!(self.vm_exec_call_reg(
-                                            ops,
-                                            func_reg,
-                                            &mut type_call_cache,
-                                            &mut unwind_state!(),
-                                        ));
-                                        continue 'vm;
-                                    }
-                                    super::fast_path::BoundObjectCallOutcome::Miss => {}
-                                }
-                            }
-                            Some(pyrust_core::Opaque::PyClass(class)) if *argc == 1 => {
-                                let class_ptr = Rc::as_ptr(class) as usize;
-                                let result = Self::try_call_reg_unary_type_fast(
-                                    &mut type_call_cache,
-                                    class_ptr,
-                                    &regs[usize::from(*arg0)],
-                                );
-                                if !result.is_unset() {
-                                    regs[usize::from(*dst)] = result;
-                                    continue 'vm;
-                                }
-                            }
-                            _ => {}
-                        }
-                    }
-                    let ops = u64::from(*dst)
+                    let mut ops = u64::from(*dst)
                         | (u64::from(*arg0) << 16)
                         | (u64::from(*arg1) << 32)
                         | (u64::from(*argc) << 48);
-                    tramp_finish!(self.vm_exec_call_reg(
-                        ops,
-                        func_reg,
-                        &mut type_call_cache,
-                        &mut unwind_state!(),
-                    ));
+                    let enter = 'call_reg: {
+                        if self.vm_hooks_flags & VM_HOOK_FRAME_EVENTS == 0 {
+                            match regs[usize::from(*func)]
+                                .as_some()
+                                .and_then(Value::as_opaque)
+                            {
+                                Some(pyrust_core::Opaque::UserFunction(f))
+                                    if f.trampoline_arity.get()
+                                        < pyrust_core::UserFunction::TRAMPOLINE_PLAIN_LIMIT =>
+                                {
+                                    let f = Rc::clone(f);
+                                    break 'call_reg self.vm_tramp_try_call_reg_user_fn(
+                                        ops,
+                                        func_reg,
+                                        f,
+                                        &mut unwind_state!(),
+                                    );
+                                }
+                                Some(pyrust_core::Opaque::BoundMethod { .. }) => {
+                                    break 'call_reg self.vm_tramp_try_call_reg_bound_method(
+                                        ops,
+                                        func_reg,
+                                        &mut unwind_state!(),
+                                    );
+                                }
+                                Some(pyrust_core::Opaque::BuiltinObject { state, .. }) => {
+                                    let state_ptr = Rc::as_ptr(state);
+                                    match vm_try!(self.try_exec_bound_object_call_reg(
+                                        &mut regs,
+                                        ops,
+                                        func_reg,
+                                        num_locals,
+                                        state_ptr,
+                                        code,
+                                        pc - 1,
+                                    )) {
+                                        super::fast_path::BoundObjectRegStatus::Done => {
+                                            continue 'vm;
+                                        }
+                                        super::fast_path::BoundObjectRegStatus::GenSend => {
+                                            ops |= 1u64 << 56;
+                                        }
+                                        super::fast_path::BoundObjectRegStatus::Miss => {}
+                                    }
+                                }
+                                Some(pyrust_core::Opaque::PyClass(class)) => {
+                                    if *argc == 1 {
+                                        let class_ptr = Rc::as_ptr(class) as usize;
+                                        let result = Self::try_call_reg_unary_type_fast(
+                                            &mut type_call_cache,
+                                            class_ptr,
+                                            &regs[usize::from(*arg0)],
+                                        );
+                                        if !result.is_unset() {
+                                            regs[usize::from(*dst)].assign_fast(result);
+                                            continue 'vm;
+                                        }
+                                    }
+                                    break 'call_reg self.vm_exec_call_reg_py_class(
+                                        ops,
+                                        func_reg,
+                                        &mut unwind_state!(),
+                                    );
+                                }
+                                _ => {}
+                            }
+                        }
+                        self.vm_exec_call_reg(
+                            ops,
+                            func_reg,
+                            &mut type_call_cache,
+                            &mut unwind_state!(),
+                        )
+                    };
+                    tramp_finish!(enter);
                 }
 
                 Insn::CallMethod {
@@ -2316,8 +2314,11 @@ impl Interpreter {
         plan: &crate::interpreter::PlainClassPlan,
         st: &mut UnwindState,
     ) -> Result<TrampEnter<()>> {
-        let class = match st.regs[func_reg as usize].kind() {
-            ValueKind::PyClass(class) => Rc::clone(class),
+        let class = match st.regs[func_reg as usize]
+            .as_some()
+            .and_then(Value::as_opaque)
+        {
+            Some(pyrust_core::Opaque::PyClass(class)) => Rc::clone(class),
             _ => return Ok(TrampEnter::Fallback(())),
         };
         self.vm_tramp_try_plain_class_init(func_reg, argc, &class, plan, st)
@@ -2489,14 +2490,12 @@ impl Interpreter {
         }
         enum CallRegFastCallee {
             User(Rc<pyrust_core::UserFunction>),
-            BoundMethod,
             Builtin(&'static str),
             PyClass(usize),
             BuiltinObject(*const std::cell::RefCell<Box<dyn std::any::Any>>),
             Other,
         }
         let callee = match st.regs[func_reg as usize].kind() {
-            ValueKind::BoundMethod { .. } => CallRegFastCallee::BoundMethod,
             ValueKind::UserFunction(f) => CallRegFastCallee::User(Rc::clone(f)),
             ValueKind::BuiltinFunction(name) => CallRegFastCallee::Builtin(name),
             ValueKind::PyClass(class) if self.vm_hooks_flags & VM_HOOK_PROFILE == 0 => {
@@ -2510,32 +2509,6 @@ impl Interpreter {
             _ => CallRegFastCallee::Other,
         };
         match callee {
-            CallRegFastCallee::BoundMethod => {
-                match self.vm_exec_call_reg_bound_method(dst, func_reg, arg0, arg1, argc, st)? {
-                    TrampEnter::Fallback(()) => {
-                        if let Some((function, recv_val)) =
-                            st.regs[func_reg as usize].bound_method_parts()
-                            && Self::has_variadic_param(function)
-                        {
-                            let f = Rc::clone(function);
-                            let recv = recv_val.clone();
-                            match self.vm_exec_call_reg_variadic(
-                                dst,
-                                f,
-                                Some(recv),
-                                arg0,
-                                arg1,
-                                argc,
-                                st,
-                            )? {
-                                TrampEnter::Fallback(()) => {}
-                                other => return Ok(other),
-                            }
-                        }
-                    }
-                    other => return Ok(other),
-                }
-            }
             CallRegFastCallee::User(f) => {
                 let raw_arity = f.trampoline_arity.get();
                 if raw_arity < pyrust_core::UserFunction::TRAMPOLINE_PLAIN_LIMIT {
@@ -2626,29 +2599,29 @@ impl Interpreter {
                     st.regs[dst as usize] = result;
                     return Ok(TrampEnter::Fallback(()));
                 }
+                let mut out_plan = None;
                 match self.try_exec_py_class_call_reg(
                     st.regs,
-                    *st.num_locals,
+                    ops,
                     func_reg,
-                    arg0,
-                    arg1,
-                    argc,
+                    *st.num_locals,
                     code,
                     *st.pc - 1,
+                    &mut out_plan,
                 ) {
-                    Ok(super::fast_path::PyClassCallOutcome::Done(value)) => {
-                        st.regs[dst as usize] = value;
+                    Ok(super::fast_path::PyClassRegStatus::Done) => {
                         return Ok(TrampEnter::Fallback(()));
                     }
-                    Ok(super::fast_path::PyClassCallOutcome::PythonInit(plan)) => {
+                    Ok(super::fast_path::PyClassRegStatus::PythonInit) => {
+                        let plan = out_plan.as_ref().expect("PythonInit sets out_plan");
                         match self.vm_exec_call_reg_plain_class_init(
-                            dst, func_reg, arg0, arg1, argc, &plan, st,
+                            dst, func_reg, arg0, arg1, argc, plan, st,
                         )? {
                             TrampEnter::Fallback(()) => {}
                             other => return Ok(other),
                         }
                     }
-                    Ok(super::fast_path::PyClassCallOutcome::Miss) => {}
+                    Ok(super::fast_path::PyClassRegStatus::Miss) => {}
                     Err(err) => return Ok(TrampEnter::VmErr(err)),
                 }
             }
@@ -2666,94 +2639,159 @@ impl Interpreter {
         self.vm_exec_call_reg_slow(code, dst, func_reg, arg0, arg1, argc, st)
     }
 
-    #[inline(always)]
-    #[allow(clippy::too_many_arguments)]
-    fn vm_exec_call_reg_bound_method(
+    /// Direct 1-hop trampoline entry for fused [`crate::bytecode::Insn::CallReg`]
+    /// targeting a `BoundMethod` when `VM_HOOK_FRAME_EVENTS == 0` (#4379).
+    #[inline(never)]
+    fn vm_tramp_try_call_reg_bound_method(
         &mut self,
-        dst: u32,
+        ops: u64,
         func_reg: u32,
-        arg0: u32,
-        arg1: u32,
-        argc: u8,
         st: &mut UnwindState,
     ) -> Result<TrampEnter<()>> {
-        if self.vm_hooks_flags & VM_HOOK_FRAME_EVENTS != 0 || !st.exc_handlers.is_empty() {
-            return Ok(TrampEnter::Fallback(()));
-        }
-        let nsupplied = (argc as usize) + 1;
-        let Some((function, recv_val)) = st.regs[func_reg as usize].bound_method_parts() else {
-            return Ok(TrampEnter::Fallback(()));
-        };
-        if function.self_bind.is_some() {
-            return Ok(TrampEnter::Fallback(()));
-        }
-        let Some((callee_code, base)) = vm_tramp_check_gate(
-            function,
-            st.exc_handlers,
-            nsupplied,
-            0,
-            &mut self.tramp_arena,
-        ) else {
-            return Ok(TrampEnter::Fallback(()));
-        };
-        let num_regs = callee_code.num_regs as usize;
-        let callee_num_locals = callee_code.num_locals;
-        let callee_num_iters = callee_code.num_iters;
-        let callee_is_class_method = callee_code.is_class_method;
-        let callee_code_ptr: *const crate::bytecode::FnCode = callee_code;
-        let arity = function.trampoline_arity.get() as usize;
-        if argc >= 1 {
-            if st.regs[arg0 as usize].is_unset() {
-                let Err(err) = vm_read(st.regs, arg0, *st.num_locals) else {
-                    unreachable!();
-                };
-                return Ok(TrampEnter::VmErr(err));
-            }
-            if argc >= 2 && st.regs[arg1 as usize].is_unset() {
-                let Err(err) = vm_read(st.regs, arg1, *st.num_locals) else {
-                    unreachable!();
-                };
-                return Ok(TrampEnter::VmErr(err));
-            }
-        }
-        let Some(depth_guard) =
-            (unsafe { CallDepthGuard::try_enter_with(st.call_depth_cell, max_call_depth(self)) })
+        debug_assert_eq!(self.vm_hooks_flags & VM_HOOK_FRAME_EVENTS, 0);
+        let dst = (ops & 0xFFFF) as u32;
+        let arg0 = ((ops >> 16) & 0xFFFF) as u32;
+        let arg1 = ((ops >> 32) & 0xFFFF) as u32;
+        let argc = ((ops >> 48) & 0xFF) as u8;
+        let Some(pyrust_core::Opaque::BoundMethod {
+            function, receiver, ..
+        }) = st.regs[func_reg as usize]
+            .as_some()
+            .and_then(Value::as_opaque)
         else {
-            return Ok(TrampEnter::UnwindErr(self.recursion_limit_error()?));
+            let caller_code_ptr = *st.code_ptr;
+            // SAFETY: `caller_code_ptr` borrows the caller's live immutable `FnCode`.
+            let caller_code = unsafe { &*caller_code_ptr };
+            return self.vm_exec_call_reg_slow(caller_code, dst, func_reg, arg0, arg1, argc, st);
         };
-        debug_assert_eq!(self.tramp_arena.len(), base);
-        unsafe {
-            let dst_ptr = self.tramp_arena.as_mut_ptr().add(base);
-            dst_ptr.write(recv_val.clone());
+        let nsupplied = (argc as usize) + 1;
+        if function.self_bind.is_none()
+            && let Some((callee_code, base)) = vm_tramp_check_gate(
+                function,
+                st.exc_handlers,
+                nsupplied,
+                0,
+                &mut self.tramp_arena,
+            )
+        {
+            let num_regs = callee_code.num_regs as usize;
+            let callee_num_locals = callee_code.num_locals;
+            let callee_num_iters = callee_code.num_iters;
+            let callee_is_class_method = callee_code.is_class_method;
+            let callee_code_ptr: *const crate::bytecode::FnCode = callee_code;
+            let arity = function.trampoline_arity.get() as usize;
             if argc >= 1 {
-                dst_ptr.add(1).write(st.regs[arg0 as usize].clone());
-                if argc >= 2 {
-                    dst_ptr.add(2).write(st.regs[arg1 as usize].clone());
+                if st.regs[arg0 as usize].is_unset() {
+                    let Err(err) = vm_read(st.regs, arg0, *st.num_locals) else {
+                        unreachable!();
+                    };
+                    return Ok(TrampEnter::VmErr(err));
+                }
+                if argc >= 2 && st.regs[arg1 as usize].is_unset() {
+                    let Err(err) = vm_read(st.regs, arg1, *st.num_locals) else {
+                        unreachable!();
+                    };
+                    return Ok(TrampEnter::VmErr(err));
                 }
             }
-            if nsupplied < arity {
-                vm_tramp_write_omitted_defaults_uninit(dst_ptr, function, nsupplied, arity);
+            // SAFETY: `st.call_depth_cell` comes from `call_depth_cell()` on this thread.
+            let Some(depth_guard) = (unsafe {
+                CallDepthGuard::try_enter_with(st.call_depth_cell, max_call_depth(self))
+            }) else {
+                return Ok(TrampEnter::UnwindErr(self.recursion_limit_error()?));
+            };
+            debug_assert_eq!(self.tramp_arena.len(), base);
+            // SAFETY: `vm_tramp_check_gate` verified `base + num_regs <= capacity`,
+            // `arity <= num_regs`, and `arg0`/`arg1` were checked initialized above.
+            unsafe {
+                let dst_ptr = self.tramp_arena.as_mut_ptr().add(base);
+                dst_ptr.write(receiver.clone());
+                if argc >= 1 {
+                    dst_ptr.add(1).write(st.regs[arg0 as usize].clone());
+                    if argc >= 2 {
+                        dst_ptr.add(2).write(st.regs[arg1 as usize].clone());
+                    }
+                }
+                if nsupplied < arity {
+                    vm_tramp_write_omitted_defaults_uninit(dst_ptr, function, nsupplied, arity);
+                }
+                for i in arity..num_regs {
+                    dst_ptr.add(i).write(Value::unset());
+                }
+                self.tramp_arena.set_len(base + num_regs);
             }
-            for i in arity..num_regs {
-                dst_ptr.add(i).write(Value::unset());
-            }
-            self.tramp_arena.set_len(base + num_regs);
+            let f = Rc::clone(function);
+            self.vm_tramp_commit_frame(
+                dst,
+                base,
+                num_regs,
+                callee_code_ptr,
+                callee_num_locals,
+                callee_num_iters,
+                callee_is_class_method,
+                f,
+                depth_guard,
+                None,
+                st,
+            );
+            return Ok(TrampEnter::Entered);
         }
-        let f = Rc::clone(function);
-        self.vm_tramp_commit_frame(
-            dst,
-            base,
-            num_regs,
-            callee_code_ptr,
-            callee_num_locals,
-            callee_num_iters,
-            callee_is_class_method,
-            f,
-            depth_guard,
-            None,
-            st,
-        );
-        Ok(TrampEnter::Entered)
+        if Self::has_variadic_param(function) {
+            let f = Rc::clone(function);
+            let recv = receiver.clone();
+            match self.vm_exec_call_reg_variadic(dst, f, Some(recv), arg0, arg1, argc, st)? {
+                TrampEnter::Fallback(()) => {}
+                other => return Ok(other),
+            }
+        }
+        let caller_code_ptr = *st.code_ptr;
+        // SAFETY: `caller_code_ptr` borrows the caller's live immutable `FnCode`.
+        let caller_code = unsafe { &*caller_code_ptr };
+        self.vm_exec_call_reg_slow(caller_code, dst, func_reg, arg0, arg1, argc, st)
+    }
+
+    /// Direct 1-hop dispatcher for fused [`crate::bytecode::Insn::CallReg`]
+    /// targeting a `PyClass` when `VM_HOOK_FRAME_EVENTS == 0` (#4379).
+    #[inline(never)]
+    fn vm_exec_call_reg_py_class(
+        &mut self,
+        ops: u64,
+        func_reg: u32,
+        st: &mut UnwindState,
+    ) -> Result<TrampEnter<()>> {
+        let dst = (ops & 0xFFFF) as u32;
+        let arg0 = ((ops >> 16) & 0xFFFF) as u32;
+        let arg1 = ((ops >> 32) & 0xFFFF) as u32;
+        let argc = ((ops >> 48) & 0xFF) as u8;
+        let caller_code_ptr = *st.code_ptr;
+        // SAFETY: `caller_code_ptr` borrows the caller's live immutable `FnCode`.
+        let caller_code = unsafe { &*caller_code_ptr };
+        let mut out_plan = None;
+        match self.try_exec_py_class_call_reg(
+            st.regs,
+            ops,
+            func_reg,
+            *st.num_locals,
+            caller_code,
+            *st.pc - 1,
+            &mut out_plan,
+        ) {
+            Ok(super::fast_path::PyClassRegStatus::Done) => {
+                return Ok(TrampEnter::Fallback(()));
+            }
+            Ok(super::fast_path::PyClassRegStatus::PythonInit) => {
+                let plan = out_plan.as_ref().expect("PythonInit sets out_plan");
+                match self
+                    .vm_exec_call_reg_plain_class_init(dst, func_reg, arg0, arg1, argc, plan, st)?
+                {
+                    TrampEnter::Fallback(()) => {}
+                    other => return Ok(other),
+                }
+            }
+            Ok(super::fast_path::PyClassRegStatus::Miss) => {}
+            Err(err) => return Ok(TrampEnter::VmErr(err)),
+        }
+        self.vm_exec_call_reg_slow(caller_code, dst, func_reg, arg0, arg1, argc, st)
     }
 
     /// Variadic trampoline entry (`*args` / `**kwargs`) for fused `CallReg`
@@ -2946,8 +2984,11 @@ impl Interpreter {
         else {
             return Ok(TrampEnter::UnwindErr(self.recursion_limit_error()?));
         };
-        let class = match st.regs[func_reg as usize].kind() {
-            ValueKind::PyClass(class) => Rc::clone(class),
+        let class = match st.regs[func_reg as usize]
+            .as_some()
+            .and_then(Value::as_opaque)
+        {
+            Some(pyrust_core::Opaque::PyClass(class)) => Rc::clone(class),
             _ => return Ok(TrampEnter::Fallback(())),
         };
         let instance = self.allocate_plain_instance(&class, plan);
